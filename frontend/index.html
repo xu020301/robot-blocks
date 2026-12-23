@@ -52,6 +52,20 @@
   .blocklyTreeLabel { font-size:14px; font-weight:500; }
   .blocklyMainBackground { stroke:none!important; }
   .blocklyScrollbarHandle { fill:rgba(118,118,128,.4)!important; }
+  /* 功能区模块：全填充背景，选中放大突出 */
+  .blocklyTreeRow { transition:all .18s ease; }
+  .blocklyTreeRow .blocklyTreeLabel { color:#fff!important; font-weight:600; }
+  .blocklyTreeSelected { transform:scale(1.07); box-shadow:0 6px 18px rgba(0,0,0,.22);
+                         outline:2px solid rgba(255,255,255,.9); outline-offset:-2px; }
+  .blocklyTreeSelected .blocklyTreeLabel { font-size:15.5px; }
+  /* 深色模式 */
+  body.dark { background:linear-gradient(160deg,#0b1026 0%,#1c1c1e 50%,#2a1230 100%); color:#f5f5f7; }
+  body.dark header, body.dark .card { background:rgba(28,28,30,.62); border-color:rgba(255,255,255,.14);
+                                      box-shadow:0 8px 32px rgba(0,0,0,.45); }
+  body.dark header p { color:#98989f; }
+  body.dark .btn-ghost { background:rgba(255,255,255,.14); color:#f5f5f7; }
+  body.dark #code { background:#000; }
+  body.dark .blocklyToolboxDiv { background:rgba(28,28,30,.55)!important; }
 </style>
 </head>
 <body>
@@ -59,6 +73,7 @@
   <div class="logo">R</div>
   <div><h1>RobotBlocks</h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
   <div class="spacer"></div>
+  <button class="btn btn-ghost" id="themeBtn" title="切换黑白模式">🌙 深色</button>
   <button class="btn btn-ghost" disabled title="后续版本">连接硬件</button>
   <button class="btn btn-primary" disabled title="后续版本">下载运行</button>
 </header>
@@ -173,7 +188,7 @@ const iosTheme = Blockly.Theme.defineTheme('ios', {
 const workspace = Blockly.inject('blocklyDiv', {
   toolbox: document.getElementById('toolbox'),
   theme: iosTheme,
-  renderer: 'thrasos',
+  renderer: 'zelos',
   trashcan: true,
   zoom: { controls: true, wheel: true, startScale: 0.95 },
   grid: { spacing: 24, length: 2, colour: 'rgba(118,118,128,0.18)', snap: true },
@@ -185,6 +200,39 @@ function refresh() {
 }
 workspace.addChangeListener(refresh);
 refresh();
+
+// 功能区模块全填充：把每个分类的底色刷满整行
+const CAT_COLOURS = ['#0a84ff','#30d158','#ff9f0a','#5e5ce6','#64d2ff','#ff375f'];
+function paintCategories() {
+  document.querySelectorAll('.blocklyTreeRow').forEach((row, i) => {
+    row.style.background = CAT_COLOURS[i % CAT_COLOURS.length];
+    row.style.borderLeft = 'none';
+  });
+}
+new MutationObserver(paintCategories).observe(document.getElementById('blocklyDiv'),
+  { childList:true, subtree:true, attributes:true, attributeFilter:['class'] });
+paintCategories();
+
+// 黑白模式切换
+const darkTheme = Blockly.Theme.defineTheme('iosDark', {
+  base: Blockly.Themes.Classic,
+  componentStyles: {
+    workspaceBackgroundColour: 'transparent',
+    toolboxBackgroundColour: 'transparent',
+    flyoutBackgroundColour: 'rgba(44,44,46,0.92)',
+    scrollbarColour: 'rgba(255,255,255,0.35)',
+    insertionMarkerColour: '#0a84ff',
+  },
+  fontStyle: { family: '-apple-system,"PingFang SC","Microsoft YaHei",sans-serif', weight: '500', size: 13 },
+});
+let dark = false;
+document.getElementById('themeBtn').onclick = () => {
+  dark = !dark;
+  document.body.classList.toggle('dark', dark);
+  workspace.setTheme(dark ? darkTheme : iosTheme);
+  document.getElementById('themeBtn').textContent = dark ? '☀️ 浅色' : '🌙 深色';
+  paintCategories();
+};
 </script>
 </body>
 </html>
