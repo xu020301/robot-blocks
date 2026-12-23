@@ -82,7 +82,6 @@
   .blocklyToolboxContents > div:nth-child(4) .blocklyTreeRow { background:#5e5ce6; }
   .blocklyToolboxContents > div:nth-child(5) .blocklyTreeRow { background:#ff375f; }
   .blocklyToolboxContents > div:nth-child(6) .blocklyTreeRow { background:#30d158; }
-  .blocklyToolboxContents > div:nth-child(6) .blocklyTreeRow { background:#ff375f; }
   .blocklyTreeLabel { text-align:center; margin:0; padding:0; }
   #controls { position:absolute; right:16px; bottom:16px; display:flex; flex-direction:column; gap:8px; z-index:10; }
   .ctl { width:42px; height:42px; border-radius:14px; border:1px solid rgba(255,255,255,.85);
@@ -110,7 +109,7 @@
   body.dark #collapseBtn { background:rgba(255,255,255,.14); color:#f5f5f7; }
 
 
-  /* ===== v0.3.4 简约风 ===== */
+  /* ===== v0.3.8 简约风 ===== */
   body { background:#f5f5f7; color:#1d1d1f; }
   header, .card { background:#fff; border:1px solid #e5e5ea; border-radius:16px;
                   box-shadow:0 1px 3px rgba(0,0,0,.04); backdrop-filter:none; }
@@ -209,12 +208,38 @@
   body.dark #term { color:#f5f5f7; }
   #side.collapsed #runBar, #side.collapsed #output, #side.collapsed #termRow { display:none; }
 
+  .blocklyTreeRow { border-left:none!important; }
+
+  /* ===== 自研功能分类栏（替代 Blockly 工具箱分类条） ===== */
+  #editorCard { display:flex; }
+  #catBar { display:flex; flex-direction:column; gap:8px; padding:12px 8px; flex:0 0 auto;
+            background:#fafafa; border-right:1px solid #e5e5ea; border-radius:16px 0 0 16px; z-index:5; }
+  body.dark #catBar { background:#161617; border-right-color:#2c2c2e; }
+  .catBtn { position:relative; width:100px; height:50px; border:none; border-radius:14px; cursor:pointer;
+            color:#fff; font:inherit; font-size:16px; font-weight:700; letter-spacing:.18em;
+            padding-left:14px; transition:transform .22s cubic-bezier(.34,1.56,.64,1), box-shadow .18s; }
+  .catBtn:hover { transform:scale(1.045); box-shadow:0 6px 18px rgba(0,0,0,.18); }
+  .catBtn:active { transform:scale(.94); transition-duration:.07s; }
+  .catBtn.selected { transform:scale(1.1); box-shadow:0 8px 22px rgba(0,0,0,.25); }
+  .catBtn::before { content:''; position:absolute; left:9px; top:50%; transform:translateY(-50%);
+    width:6px; height:6px; border-radius:50%; background:rgba(0,0,0,.28);
+    box-shadow:inset 0 1px 1px rgba(0,0,0,.45), 0 0 0 1.5px rgba(255,255,255,.28); transition:all .25s; }
+  .catBtn.selected::before { background:radial-gradient(circle at 35% 35%, #fff3b0, #ffb340 55%, #ff453a);
+    box-shadow:0 0 7px 2px rgba(255,159,10,.85), 0 0 3px 1px rgba(255,69,58,.9), 0 0 0 1.5px rgba(255,255,255,.5); }
+  #blocklyDiv { flex:1; min-width:0; }
+  /* 隐藏 Blockly 自带分类条，保留飞出面板 */
+  .blocklyToolboxDiv { width:0!important; min-width:0!important; padding:0!important;
+                       overflow:visible!important; border:none!important; background:transparent!important; }
+  .blocklyToolboxContents { display:none!important; }
+
+  .blocklyFlyoutLabelText { fill:#6e6e73!important; font-size:13px!important; font-weight:700; }
+  body.dark .blocklyFlyoutLabelText { fill:#98989f!important; }
 </style>
 </head>
 <body>
 <header>
   <div class="logo">R</div>
-  <div><h1>RobotBlocks<span id="ver">v0.3.4</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
+  <div><h1>RobotBlocks<span id="ver">v0.3.8</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
   <div class="menuWrap"><button class="btn btn-ghost" id="fileBtn">文件 ▾</button>
     <div class="menu" id="fileMenu">
       <button data-act="new">新建</button>
@@ -241,7 +266,7 @@
   <button class="btn btn-primary" disabled title="后续版本">下载运行</button>
 </header>
 <main>
-  <div class="card" id="editorCard"><div id="blocklyDiv"></div>
+  <div class="card" id="editorCard"><div id="catBar"></div><div id="blocklyDiv"></div>
     <div id="controls">
       <button class="ctl" id="zoomIn" title="放大">＋</button>
       <button class="ctl" id="zoomOut" title="缩小">－</button>
@@ -278,21 +303,12 @@
     <block type="sound_sensor"></block>
     <block type="button_sensor"></block>
   </category>
-  <category name="逻辑" colour="#ff9f0a">
-    <block type="controls_if"></block>
-    <block type="logic_compare"></block>
-    <block type="logic_operation"></block>
-    <block type="logic_negate"></block>
-    <block type="logic_boolean"></block>
-    <block type="text_print"></block>
-    <block type="time_wait"></block>
-  </category>
+  <category name="逻辑" colour="#ff9f0a" custom="LOGIC"></category>
   <category name="循环" colour="#5e5ce6">
     <block type="controls_repeat_ext"><value name="TIMES"><block type="math_number"><field name="NUM">10</field></block></value></block>
     <block type="controls_whileUntil"></block>
     <block type="controls_flow_statements"></block>
   </category>
-  <category name="变量" colour="#ff375f" custom="VARIABLE"></category>
   <category name="数学" colour="#30d158">
     <block type="math_number"><field name="NUM">50</field></block>
     <block type="math_arithmetic"></block>
@@ -478,12 +494,20 @@ function applyFlyScale() {
   const fly = workspace.getFlyout && workspace.getFlyout();
   if (fly && fly.getWorkspace) fly.getWorkspace().setScale(flyScale);
 }
-// Blockly 底层：飞出面板缩放跟随主画布 zoom，滚轮缩放后强制恢复档位值
-workspace.addChangeListener(e => {
-  if (e.type === Blockly.Events.VIEWPORT_CHANGE) requestAnimationFrame(applyFlyScale);
-});
-document.getElementById('blocklyDiv').addEventListener('wheel',
-  () => requestAnimationFrame(applyFlyScale), { passive: true });
+// 重写飞出面板缩放：Blockly 底层在画布 zoom 时调用 flyout.setScale(主画布比例)，
+// 这里拦截该调用，子功能大小只认档位 flyScale，画板怎么缩放都不变。
+(function lockFlyoutScale() {
+  const fly = workspace.getFlyout && workspace.getFlyout();
+  if (!fly) return;
+  const origSetScale = fly.setScale.bind(fly);
+  fly.setScale = () => origSetScale(flyScale);
+  const flyWs = fly.getWorkspace && fly.getWorkspace();
+  if (flyWs) {
+    const origWsSetScale = flyWs.setScale.bind(flyWs);
+    flyWs.setScale = () => origWsSetScale(flyScale);
+  }
+  origSetScale(flyScale);
+})();
 document.getElementById('zoomIn').onclick = () => { baseScale = Math.min(2, baseScale * 1.2); workspace.setScale(baseScale); };
 document.getElementById('zoomOut').onclick = () => { baseScale = Math.max(0.35, baseScale / 1.2); workspace.setScale(baseScale); };
 document.getElementById('zoomReset').onclick = () => { baseScale = 0.95; workspace.setScale(baseScale); workspace.scrollCenter(); };
@@ -684,7 +708,7 @@ window.loadSettings = function () {
     exportPy() { download('main.py', new Blob([$('code').textContent], { type: 'text/plain' })); out('已导出 main.py'); },
     exportPng() { out('导出积木图：开发中'); },
     autosave(btn) { autosave = !autosave; btn.textContent = '自动保存：' + (autosave ? '开' : '关'); saveSettings({ autosave }); },
-    about() { alert('RobotBlocks v0.3.4\n开源图形化机器人编程软件\nApache-2.0'); },
+    about() { alert('RobotBlocks v0.3.8\n开源图形化机器人编程软件\nApache-2.0'); },
   };
   document.querySelectorAll('.menu button').forEach(btn => {
     btn.onclick = () => actions[btn.dataset.act] && actions[btn.dataset.act](btn);
@@ -834,8 +858,80 @@ window.loadSettings = function () {
     const b = document.querySelector(`#sizeSeg button[data-size="${saved.size}"]`);
     if (b) b.click();
   }
-  out('RobotBlocks v0.3.4 就绪，输入 help 查看终端命令');
+  out('RobotBlocks v0.3.8 就绪，输入 help 查看终端命令');
 })();
+</script>
+
+<script>
+// 自研分类栏：点击驱动 Blockly 飞出面板
+(function () {
+  const cats = [
+    ['运动', '#0a84ff'], ['感知', '#64d2ff'], ['逻辑', '#ff9f0a'],
+    ['循环', '#5e5ce6'], ['数学', '#30d158'],
+  ];
+  const bar = document.getElementById('catBar');
+  const toolbox = workspace.getToolbox();
+  const items = toolbox.getToolboxItems();
+  cats.forEach(([name, colour], i) => {
+    const btn = document.createElement('button');
+    btn.className = 'catBtn';
+    btn.textContent = name;
+    btn.style.background = colour;
+    btn.onclick = () => {
+      const wasSelected = btn.classList.contains('selected');
+      bar.querySelectorAll('.catBtn').forEach(b => b.classList.remove('selected'));
+      if (wasSelected) {
+        toolbox.clearSelection();
+      } else {
+        btn.classList.add('selected');
+        toolbox.setSelectedItem(items[i]);
+        requestAnimationFrame(applyFlyScale);
+      }
+    };
+    bar.appendChild(btn);
+  });
+  // 点击画板空白处收起子功能面板并熄灯
+  workspace.addChangeListener(e => {
+    if (e.type === Blockly.Events.CLICK && !e.blockId) {
+      bar.querySelectorAll('.catBtn').forEach(b => b.classList.remove('selected'));
+    }
+  });
+  setTimeout(() => Blockly.svgResize(workspace), 50);
+})();
+</script>
+
+<script>
+// 默认变量 A
+if (!workspace.getVariable('A')) workspace.createVariable('A');
+// 逻辑分类内部分档：条件判断 / 输出与等待 / 变量
+workspace.registerToolboxCategoryCallback('LOGIC', ws => {
+  const items = [];
+  const label = text => items.push({ kind: 'label', text });
+  const sep = () => items.push({ kind: 'sep', gap: 12 });
+  const block = (type, extra) => items.push({ kind: 'block', type, ...(extra || {}) });
+  label('条件判断');
+  block('controls_if');
+  block('logic_compare');
+  block('logic_operation');
+  block('logic_negate');
+  block('logic_boolean');
+  sep(); label('输出与等待');
+  block('text_print');
+  block('time_wait');
+  sep(); label('变量');
+  items.push({ kind: 'button', text: '新建变量…', callbackkey: 'CREATE_VARIABLE' });
+  const vars = ws.getVariablesOfType('');
+  vars.forEach(v => {
+    block('variables_set', { fields: { VAR: { id: v.getId() } } });
+    block('math_change', { fields: { VAR: { id: v.getId() } },
+      inputs: { DELTA: { shadow: { type: 'math_number', fields: { NUM: 1 } } } } });
+    block('variables_get', { fields: { VAR: { id: v.getId() } } });
+  });
+  return items;
+});
+workspace.registerButtonCallback('CREATE_VARIABLE', () => {
+  Blockly.Variables.createVariableButtonHandler(workspace);
+});
 </script>
 </body>
 </html>
