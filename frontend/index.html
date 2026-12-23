@@ -109,7 +109,7 @@
   body.dark #collapseBtn { background:rgba(255,255,255,.14); color:#f5f5f7; }
 
 
-  /* ===== v0.2.9 简约风 ===== */
+  /* ===== v0.2.10 简约风 ===== */
   body { background:#f5f5f7; color:#1d1d1f; }
   header, .card { background:#fff; border:1px solid #e5e5ea; border-radius:16px;
                   box-shadow:0 1px 3px rgba(0,0,0,.04); backdrop-filter:none; }
@@ -175,12 +175,13 @@
   .blocklyToolboxDiv { width:max-content!important; min-width:0!important; }
   .blocklyToolboxContents { width:max-content!important; }
   .blocklyTreeRow { width:118px; box-sizing:border-box; }
+  .blocklyTreeLabel { letter-spacing:.18em; }
 </style>
 </head>
 <body>
 <header>
   <div class="logo">R</div>
-  <div><h1>RobotBlocks<span id="ver">v0.2.9</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
+  <div><h1>RobotBlocks<span id="ver">v0.2.10</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
   <div class="spacer"></div>
   <div id="sizeSeg" title="积木大小">
     <button data-size="0.86">小</button><button data-size="1" class="on">中</button><button data-size="1.15">大</button>
@@ -445,13 +446,13 @@ side.onclick = () => { if (side.classList.contains('collapsed')) toggleSide(); }
     const sel = Blockly.getSelected && Blockly.getSelected();
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && sel && sel.workspace === workspace) {
       clipboard = Blockly.serialization.blocks.save(sel);
-      e.preventDefault();
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && clipboard) {
       const state = JSON.parse(JSON.stringify(clipboard));
       const block = Blockly.serialization.blocks.append(state, workspace);
       if (block) { block.moveBy(36, 36); block.select(); }
-      e.preventDefault();
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
     }
   });
 })();
