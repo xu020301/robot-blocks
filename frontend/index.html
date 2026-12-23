@@ -300,15 +300,18 @@ document.getElementById('themeBtn').onclick = () => { manualTheme = true; setDar
 
 <script>
 let baseScale = 0.95;
+let flyScale = 0.66;
 function applyScale() {
-  workspace.setScale(baseScale);
   const fly = workspace.getFlyout && workspace.getFlyout();
-  // 子功能区以默认小尺寸为中间档：中=0.66，小/大按比例增减
-  if (fly && fly.getWorkspace) fly.getWorkspace().setScale(0.66 * (baseScale / 0.95));
+  if (fly && fly.getWorkspace) fly.getWorkspace().setScale(flyScale);
 }
-document.getElementById('zoomIn').onclick = () => { baseScale = Math.min(2, baseScale * 1.2); applyScale(); };
-document.getElementById('zoomOut').onclick = () => { baseScale = Math.max(0.35, baseScale / 1.2); applyScale(); };
-document.getElementById('zoomReset').onclick = () => { baseScale = 0.95; applyScale(); workspace.scrollCenter(); };
+// 每次打开子功能列表时重新应用大小（Blockly 打开时会重置）
+workspace.addChangeListener(e => {
+  if (e.type === Blockly.Events.TOOLBOX_ITEM_SELECT) requestAnimationFrame(applyScale);
+});
+document.getElementById('zoomIn').onclick = () => { baseScale = Math.min(2, baseScale * 1.2); workspace.setScale(baseScale); };
+document.getElementById('zoomOut').onclick = () => { baseScale = Math.max(0.35, baseScale / 1.2); workspace.setScale(baseScale); };
+document.getElementById('zoomReset').onclick = () => { baseScale = 0.95; workspace.setScale(baseScale); workspace.scrollCenter(); };
 document.getElementById('trashBtn').onclick = () => {
   if (workspace.getAllBlocks(false).length && confirm('清空所有积木？')) workspace.clear();
 };
@@ -316,7 +319,7 @@ document.querySelectorAll('#sizeSeg button').forEach(btn => {
   btn.onclick = () => {
     document.querySelectorAll('#sizeSeg button').forEach(b => b.classList.remove('on'));
     btn.classList.add('on');
-    baseScale = 0.95 * parseFloat(btn.dataset.size);
+    flyScale = 0.66 * parseFloat(btn.dataset.size);
     applyScale();
   };
 });
