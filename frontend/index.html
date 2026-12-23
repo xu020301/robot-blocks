@@ -109,7 +109,7 @@
   body.dark #collapseBtn { background:rgba(255,255,255,.14); color:#f5f5f7; }
 
 
-  /* ===== v0.3.9 简约风 ===== */
+  /* ===== v0.3.10 简约风 ===== */
   body { background:#f5f5f7; color:#1d1d1f; }
   header, .card { background:#fff; border:1px solid #e5e5ea; border-radius:16px;
                   box-shadow:0 1px 3px rgba(0,0,0,.04); backdrop-filter:none; }
@@ -239,7 +239,7 @@
 <body>
 <header>
   <div class="logo">R</div>
-  <div><h1>RobotBlocks<span id="ver">v0.3.9</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
+  <div><h1>RobotBlocks<span id="ver">v0.3.10</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
   <div class="menuWrap"><button class="btn btn-ghost" id="fileBtn">文件 ▾</button>
     <div class="menu" id="fileMenu">
       <button data-act="new">新建</button>
@@ -254,6 +254,8 @@
     <div class="menu" id="setMenu">
       <button data-act="autosave">自动保存：关</button>
       <hr>
+      <button data-act="checkUpdate">检查更新</button>
+      <button data-act="autoUpdate">自动更新：关</button>
       <button data-act="about">关于 RobotBlocks</button>
     </div></div>
   <div class="spacer"></div>
@@ -663,7 +665,7 @@ window.loadSettings = function () {
     exportPy() { download('main.py', new Blob([$('code').textContent], { type: 'text/plain' })); out('已导出 main.py'); },
     exportPng() { out('导出积木图：开发中'); },
     autosave(btn) { autosave = !autosave; btn.textContent = '自动保存：' + (autosave ? '开' : '关'); saveSettings({ autosave }); },
-    about() { alert('RobotBlocks v0.3.9\n开源图形化机器人编程软件\nApache-2.0'); },
+    about() { alert('RobotBlocks v0.3.10\n开源图形化机器人编程软件\nApache-2.0'); },
   };
   document.querySelectorAll('.menu button').forEach(btn => {
     btn.onclick = () => actions[btn.dataset.act] && actions[btn.dataset.act](btn);
@@ -812,14 +814,32 @@ window.loadSettings = function () {
     }
     else if (cmd) out('网页版终端只有内置命令；真终端（系统命令）在桌面版可用，输入 help 查看');
   });
+  let autoUpdate = false;
+  async function checkForUpdate(manual) {
+    const cur = document.getElementById('ver').textContent.replace('v', '');
+    try {
+      const r = await fetch('https://api.github.com/repos/xu020301/robot-blocks/releases/latest');
+      if (r.status === 404) { if (manual) out('检查更新：暂无发布版本（当前 v' + cur + '）'); return; }
+      const data = await r.json();
+      const latest = (data.tag_name || '').replace(/^v/, '');
+      if (latest && latest !== cur) {
+        out('🔔 有新版本 v' + latest + '（当前 v' + cur + '）');
+        if (confirm('发现新版本 v' + latest + '，前往下载？')) window.open(data.html_url, '_blank');
+      } else if (manual) out('✅ 已是最新版本 v' + cur);
+    } catch (e) { if (manual) out('检查更新失败：网络不通（需要代理）'); }
+  }
+  window.checkForUpdate = checkForUpdate;
   const saved = loadSettings();
+  if (saved.autoUpdate) { autoUpdate = true;
+    document.querySelector('[data-act=autoUpdate]').textContent = '自动更新：开';
+    checkForUpdate(false); }
   if (saved.autosave) { autosave = true;
     document.querySelector('[data-act=autosave]').textContent = '自动保存：开'; }
   if (saved.size) {
     const b = document.querySelector(`#sizeSeg button[data-size="${saved.size}"]`);
     if (b) b.click();
   }
-  out('RobotBlocks v0.3.9 就绪，输入 help 查看终端命令');
+  out('RobotBlocks v0.3.10 就绪，输入 help 查看终端命令');
 })();
 </script>
 
