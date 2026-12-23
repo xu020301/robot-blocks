@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.11
+//! RobotBlocks 全 Rust 原生版 v0.12
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -524,6 +524,53 @@ fn draw_block(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::Painter
 }
 
 
+
+// ---------- 弹簧动效工具 ----------
+#[derive(Clone)]
+struct Spring { value: f32, velocity: f32, target: f32 }
+impl Spring {
+    fn new(value: f32) -> Self { Self { value, velocity: 0.0, target: value } }
+    fn step(&mut self, dt: f32) {
+        // stiffness 280 / damping 18 / mass 0.3，子步积分保稳定
+        let sub = 4;
+        let h = dt.min(0.05) / sub as f32;
+        for _ in 0..sub {
+            let accel = ((self.target - self.value) * 280.0 - 18.0 * self.velocity) / 0.3;
+            self.velocity += accel * h;
+            self.value += self.velocity * h;
+        }
+    }
+    fn active(&self) -> bool {
+        (self.value - self.target).abs() > 0.001 || self.velocity.abs() > 0.01
+    }
+}
+fn ease_out_cubic(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); 1.0 - (1.0 - t).powi(3) }
+
+/// 带按压反馈的按钮：悬停 1.03、按下 0.97，弹簧过渡
+fn spring_button(ui: &mut egui::Ui, springs: &mut HashMap<String, Spring>,
+                 label: &str, dt: f32) -> bool {
+    let font = egui::FontId::proportional(14.0);
+    let text_w = label.chars().map(|c| if (c as u32) > 127 { 14.0 } else { 8.0 }).sum::<f32>();
+    let size = egui::vec2(text_w + 20.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let spring = springs.entry(label.to_string()).or_insert_with(|| Spring::new(1.0));
+    spring.target = if resp.is_pointer_button_down_on() { 0.97 }
+        else if resp.hovered() { 1.03 } else { 1.0 };
+    spring.step(dt);
+    let scale = spring.value;
+    let draw = egui::Rect::from_center_size(rect.center(), size * scale);
+    let painter = ui.painter();
+    let fill = if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(58, 58, 62)
+    } else {
+        egui::Color32::from_rgb(232, 232, 236)
+    };
+    painter.rect_filled(draw, 8.0, fill);
+    painter.text(draw.center(), egui::Align2::CENTER_CENTER, label, font,
+        ui.visuals().text_color());
+    resp.clicked()
+}
+
 // ---------- 应用 ----------
 struct App {
     cats: Vec<Category>,
@@ -537,14 +584,28 @@ struct App {
     selected: Option<usize>,
     zoom: f32,
     pan: egui::Vec2,
+    cat_springs: Vec<Spring>,
+    flyout_spring: Spring,
+    flyout_cat: Option<usize>,
+    flyout_open_time: f64,
+    snap_scale: Spring,
+    snap_chain: Option<usize>,
+    snap_flash: f32,
+    press_springs: HashMap<String, Spring>,
+    trash_spring: Spring,
 }
 
 impl Default for App {
     fn default() -> Self {
         Self { cats: categories(), selected_cat: None, canvas: vec![],
-               output: vec!["RobotBlocks v0.11 就绪".into()], dark: false,
+               output: vec!["RobotBlocks v0.12 就绪".into()], dark: false,
                undo_stack: vec![], term_input: String::new(), tex_cache: HashMap::new(),
-               selected: None, zoom: 1.0, pan: egui::Vec2::ZERO }
+               selected: None, zoom: 1.0, pan: egui::Vec2::ZERO,
+               cat_springs: vec![Spring::new(1.0); 5],
+               flyout_spring: Spring::new(0.0), flyout_cat: None,
+               flyout_open_time: 0.0, snap_scale: Spring::new(1.0),
+               snap_chain: None, snap_flash: 0.0,
+               press_springs: HashMap::new(), trash_spring: Spring::new(1.0) }
     }
 }
 
@@ -575,6 +636,17 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        let now = ctx.input(|i| i.time);
+        self.flyout_spring.step(dt);
+        self.snap_scale.step(dt);
+        self.trash_spring.step(dt);
+        if self.snap_flash > 0.0 { self.snap_flash = (self.snap_flash - dt * 6.0).max(0.0); }
+        let animating = self.flyout_spring.active() || self.snap_scale.active()
+            || self.trash_spring.active() || self.snap_flash > 0.0
+            || self.cat_springs.iter().any(|sp| sp.active())
+            || self.press_springs.values().any(|sp| sp.active());
+        if animating { ctx.request_repaint(); }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
             if let Some(prev) = self.undo_stack.pop() { self.canvas = prev; }
         }
@@ -584,10 +656,10 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("RobotBlocks");
-                ui.label("v0.11");
+                ui.label("v0.12");
                 ui.separator();
-                if ui.button("▶ 试运行").clicked() { self.trial_run(); }
-                if ui.button("↩ 撤回").clicked() {
+                if spring_button(ui, &mut self.press_springs, "▶ 试运行", dt) { self.trial_run(); }
+                if spring_button(ui, &mut self.press_springs, "↩ 撤回", dt) {
                     if let Some(prev) = self.undo_stack.pop() { self.canvas = prev; }
                 }
                 ui.separator();
@@ -595,7 +667,7 @@ impl eframe::App for App {
                 if ui.button("－").clicked() { self.zoom = (self.zoom / 1.15).max(0.4); }
                 if ui.button("⌂").clicked() { self.zoom = 1.0; self.pan = egui::Vec2::ZERO; }
                 if ui.button(if self.dark { "☀" } else { "🌙" }).clicked() { self.dark = !self.dark; }
-                if ui.button("清空输出").clicked() { self.output.clear(); }
+                if spring_button(ui, &mut self.press_springs, "清空输出", dt) { self.output.clear(); }
                 if let Some(i) = self.selected {
                     if i < self.canvas.len() {
                         ui.separator();
@@ -666,39 +738,70 @@ impl eframe::App for App {
         // 左侧分类栏（信号灯）
         egui::SidePanel::left("cats").exact_width(116.0).show(ctx, |ui| {
             ui.add_space(8.0);
-            for (i, cat) in self.cats.iter().enumerate() {
+            let cat_list: Vec<(&'static str, [u8; 3])> =
+                self.cats.iter().map(|c| (c.name, c.colour)).collect();
+            for (i, (cat_name, cat_colour)) in cat_list.into_iter().enumerate() {
                 let selected = self.selected_cat == Some(i);
-                let colour = egui::Color32::from_rgb(cat.colour[0], cat.colour[1], cat.colour[2]);
+                let colour = egui::Color32::from_rgb(cat_colour[0], cat_colour[1], cat_colour[2]);
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(100.0, 50.0), egui::Sense::click());
+                if i >= self.cat_springs.len() { self.cat_springs.resize(i + 1, Spring::new(1.0)); }
+                self.cat_springs[i].target = if resp.is_pointer_button_down_on() { 0.97 }
+                    else if selected { 1.06 } else if resp.hovered() { 1.03 } else { 1.0 };
+                self.cat_springs[i].step(dt);
+                let scale = self.cat_springs[i].value;
                 let painter = ui.painter();
-                let draw_rect = if selected || resp.hovered() { rect.expand(2.0) } else { rect };
+                let draw_rect = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
                 painter.rect_filled(draw_rect, 14.0, colour);
+                let lamp_pos = egui::pos2(draw_rect.left()+12.0, draw_rect.center().y);
+                if selected {
+                    painter.circle_filled(lamp_pos, 11.0,
+                        egui::Color32::from_rgba_unmultiplied(255,179,64,36));
+                    painter.circle_filled(lamp_pos, 7.0,
+                        egui::Color32::from_rgba_unmultiplied(255,179,64,64));
+                }
                 let lamp = if selected { egui::Color32::from_rgb(255,179,64) }
                     else { egui::Color32::from_rgba_unmultiplied(0,0,0,70) };
-                painter.circle_filled(egui::pos2(rect.left()+12.0, rect.center().y), 3.5, lamp);
-                painter.text(rect.center() + egui::vec2(8.0, 0.0),
-                    egui::Align2::CENTER_CENTER, cat.name,
+                painter.circle_filled(lamp_pos, 3.5, lamp);
+                painter.text(draw_rect.center() + egui::vec2(8.0, 0.0),
+                    egui::Align2::CENTER_CENTER, cat_name,
                     egui::FontId::proportional(16.0), egui::Color32::WHITE);
+                let _ = cat_name;
                 if resp.clicked() {
-                    self.selected_cat = if selected { None } else { Some(i) };
+                    if selected {
+                        self.selected_cat = None;
+                        self.flyout_spring.target = 0.0;
+                    } else {
+                        self.selected_cat = Some(i);
+                        self.flyout_cat = Some(i);
+                        self.flyout_open_time = now;
+                        if self.flyout_spring.value < 0.5 { self.flyout_spring.value = 0.35; }
+                        self.flyout_spring.target = 1.0;
+                    }
                 }
                 ui.add_space(8.0);
             }
         });
 
         // 子功能面板（固定大小，不随画布缩放）
-        if let Some(ci) = self.selected_cat {
-            egui::SidePanel::left("flyout").exact_width(232.0).show(ctx, |ui| {
+        if let Some(ci) = self.flyout_cat {
+          if self.flyout_spring.value > 0.02 {
+            let panel_w = 232.0 * self.flyout_spring.value.clamp(0.05, 1.05);
+            egui::SidePanel::left("flyout").exact_width(panel_w).show(ctx, |ui| {
                 ui.add_space(6.0);
                 ui.heading(self.cats[ci].name);
                 ui.add_space(4.0);
                 let blocks = self.cats[ci].blocks.clone();
-                for b in blocks {
+                for (bi, b) in blocks.into_iter().enumerate() {
+                    let t = ((now - self.flyout_open_time) as f32 - bi as f32 * 0.04) / 0.22;
+                    let prog = ease_out_cubic(t);
+                    if prog < 1.0 { ctx.request_repaint(); }
                     let scale = (212.0 / b.width()).min(0.92);
                     let size = egui::vec2(b.width()*scale, b.height()*scale + 8.0);
                     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-                    let painter = ui.painter_at(rect);
-                    draw_block(ctx, &mut self.tex_cache, &painter, &b, rect.min, scale);
+                    let painter = ui.painter_at(rect.expand(16.0));
+                    let offset = egui::vec2(-(1.0 - prog) * 28.0, (1.0 - prog) * 10.0);
+                    draw_block(ctx, &mut self.tex_cache, &painter, &b,
+                        rect.min + offset, scale * (0.96 + 0.04 * prog));
                     if resp.hovered() {
                         painter.rect_stroke(rect.expand(2.0), 10.0,
                             egui::Stroke::new(1.5, egui::Color32::from_rgb(255,179,64)));
@@ -714,6 +817,7 @@ impl eframe::App for App {
                     ui.add_space(8.0);
                 }
             });
+          }
         }
 
         // 中央画布
@@ -744,13 +848,25 @@ impl eframe::App for App {
                 gy += step;
             }
             // 垃圾桶
-            let trash_rect = egui::Rect::from_min_size(
+            let trash_base = egui::Rect::from_min_size(
                 egui::pos2(canvas_rect.right() - 68.0, canvas_rect.bottom() - 68.0),
                 egui::vec2(54.0, 54.0));
+            let pointer_down = ctx.input(|i| i.pointer.primary_down());
+            let near_trash = pointer_down && ctx.pointer_latest_pos()
+                .map(|p| trash_base.expand(90.0).contains(p)).unwrap_or(false);
+            self.trash_spring.target = if near_trash { 1.15 } else { 1.0 };
+            let tscale = self.trash_spring.value;
+            let trash_rect = egui::Rect::from_center_size(
+                trash_base.center(), trash_base.size() * tscale);
+            if near_trash {
+                painter.circle_filled(trash_rect.center(), 44.0 * tscale,
+                    egui::Color32::from_rgba_unmultiplied(255, 59, 48, 36));
+            }
+            let trash_alpha = if near_trash { 110 } else { 45 };
             painter.rect_filled(trash_rect, 14.0,
-                egui::Color32::from_rgba_unmultiplied(255, 59, 48, 45));
+                egui::Color32::from_rgba_unmultiplied(255, 59, 48, trash_alpha));
             painter.text(trash_rect.center(), egui::Align2::CENTER_CENTER, "🗑",
-                egui::FontId::proportional(24.0), egui::Color32::WHITE);
+                egui::FontId::proportional(24.0 * tscale), egui::Color32::WHITE);
 
             // 先收集动作，遍历后执行（避免借用冲突）
             enum Action { Delete(usize), Snap(usize, SnapTarget) }
@@ -809,7 +925,17 @@ impl eframe::App for App {
                     }
                 }
                 let block_clone = self.canvas[i].clone();
-                draw_block(ctx, &mut self.tex_cache, &painter, &block_clone, pos, zoom);
+                let chain_scale = if self.snap_chain == Some(i) {
+                    self.snap_scale.value
+                } else { 1.0 };
+                let draw_pos = pos - egui::vec2(bw, bh) * zoom * (chain_scale - 1.0) / 2.0;
+                draw_block(ctx, &mut self.tex_cache, &painter, &block_clone,
+                    draw_pos, zoom * chain_scale);
+                if self.snap_chain == Some(i) && self.snap_flash > 0.0 {
+                    painter.rect_stroke(rect.expand(5.0), 14.0, egui::Stroke::new(2.5,
+                        egui::Color32::from_rgba_unmultiplied(255, 214, 100,
+                            (self.snap_flash * 200.0) as u8)));
+                }
                 if self.selected == Some(i) {
                     painter.rect_stroke(rect.expand(3.0), 12.0,
                         egui::Stroke::new(3.0, egui::Color32::from_rgb(255, 179, 64)));
@@ -847,6 +973,11 @@ impl eframe::App for App {
                         self.canvas.push(old);
                     }
                     self.selected = Some(t);
+                    self.snap_chain = Some(t);
+                    self.snap_scale.value = 1.0;
+                    self.snap_scale.velocity = 1.35;
+                    self.snap_scale.target = 1.0;
+                    self.snap_flash = 1.0;
                 }
                 None => {}
             }
