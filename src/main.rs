@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.10
+//! RobotBlocks 全 Rust 原生版 v0.11
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -376,62 +376,100 @@ fn tab_points(origin: egui::Pos2, y: f32, zoom: f32) -> Vec<egui::Pos2> {
         origin + egui::vec2(23.0*zoom, y + 7.0*zoom),
     ]
 }
-fn draw_silhouette(painter: &egui::Painter, block: &Block, origin: egui::Pos2,
-                   zoom: f32, colour: egui::Color32, stroke: egui::Stroke) {
-    let w = block.width()*zoom;
-    match block.shape() {
+
+// ---------- SVG 矢量积木轮廓（resvg 渲染 + 纹理缓存） ----------
+type TexCache = HashMap<String, egui::TextureHandle>;
+
+fn hex(c: [u8;3], f: f32) -> String {
+    format!("#{:02x}{:02x}{:02x}", (c[0] as f32*f) as u8, (c[1] as f32*f) as u8, (c[2] as f32*f) as u8)
+}
+
+/// 生成积木轮廓 SVG：贝塞尔凹口/凸口，Scratch 风格
+fn block_svg(block: &Block) -> (String, f32, f32) {
+    let w = block.width();
+    let fill = hex(block.colour, 1.0);
+    let stroke = hex(block.colour, 0.68);
+    let path = match block.shape() {
         Shape::Expr => {
-            let r = egui::Rect::from_min_size(origin, egui::vec2(w, EXPR_H*zoom));
-            painter.rect_filled(r, EXPR_H*zoom/2.0, colour);
-            if stroke.width > 0.0 { painter.rect_stroke(r, EXPR_H*zoom/2.0, stroke); }
+            let h = EXPR_H;
+            format!("M {r} 1 H {x} A {r} {r} 0 0 1 {x} {h1} H {r} A {r} {r} 0 0 1 {r} 1 Z",
+                r = h/2.0, x = w - h/2.0, h1 = h - 1.0)
         }
         Shape::Statement => {
-            let r = egui::Rect::from_min_size(origin, egui::vec2(w, BLOCK_H*zoom));
-            painter.rect_filled(r, 9.0*zoom, colour);
-            painter.add(egui::Shape::convex_polygon(
-                tab_points(origin, (BLOCK_H-2.0)*zoom, zoom), colour, stroke));
-            if stroke.width > 0.0 { painter.rect_stroke(r, 9.0*zoom, stroke); }
+            let h = BLOCK_H;
+            format!("M 9 1 H 20 L 25 7 H 45 L 50 1 H {wr} Q {w1} 1 {w1} 9 V {hb} \
+                     Q {w1} {h1} {wr} {h1} H 50 L 45 {hp} H 25 L 20 {h1} H 9 \
+                     Q 1 {h1} 1 {hb} V 9 Q 1 1 9 1 Z",
+                wr = w - 9.0, w1 = w - 1.0, hb = h - 9.0, h1 = h - 1.0, hp = h + 5.0)
         }
         Shape::CBlock => {
-            let inner_h = block.body.as_ref().map(|b| b.chain_height()).unwrap_or(EMPTY_BODY_H);
-            let header = egui::Rect::from_min_size(origin, egui::vec2(w, BLOCK_H*zoom));
-            let spine = egui::Rect::from_min_size(
-                origin + egui::vec2(0.0, BLOCK_H*zoom),
-                egui::vec2(INDENT*zoom, inner_h*zoom));
-            let bottom = egui::Rect::from_min_size(
-                origin + egui::vec2(0.0, (BLOCK_H+inner_h)*zoom),
-                egui::vec2(w, BOTTOM_BAR*zoom));
-            painter.rect_filled(header, 9.0*zoom, colour);
-            painter.rect_filled(spine, 0.0, colour);
-            painter.rect_filled(bottom, 9.0*zoom, colour);
-            // 填平 header/spine/bottom 圆角接缝
-            painter.rect_filled(egui::Rect::from_min_size(
-                origin + egui::vec2(0.0, (BLOCK_H-9.0)*zoom),
-                egui::vec2(INDENT*zoom, 18.0*zoom)), 0.0, colour);
-            painter.rect_filled(egui::Rect::from_min_size(
-                origin + egui::vec2(0.0, (BLOCK_H+inner_h-2.0)*zoom),
-                egui::vec2(INDENT*zoom, 10.0*zoom)), 0.0, colour);
-            painter.add(egui::Shape::convex_polygon(
-                tab_points(origin, (block.height()-2.0)*zoom, zoom), colour, stroke));
-            if stroke.width > 0.0 {
-                painter.rect_stroke(header, 9.0*zoom, stroke);
-                painter.rect_stroke(bottom, 9.0*zoom, stroke);
-                painter.line_segment([spine.left_top(), spine.left_bottom()], stroke);
+            let inner = block.body.as_ref().map(|b| b.chain_height()).unwrap_or(EMPTY_BODY_H);
+            let total = BLOCK_H + inner + BOTTOM_BAR;
+            let y1 = BLOCK_H; let y2 = BLOCK_H + inner;
+            format!("M 9 1 H 20 L 25 7 H 45 L 50 1 H {wr} Q {w1} 1 {w1} 9 V {y1a} \
+                     Q {w1} {y1} {wr} {y1} H {ind} V {y2} H {wr} Q {w1} {y2} {w1} {y2b} \
+                     V {tb} Q {w1} {t1} {wr} {t1} H 50 L 45 {tp} H 25 L 20 {t1} H 9 \
+                     Q 1 {t1} 1 {tb} V 9 Q 1 1 9 1 Z",
+                wr = w - 9.0, w1 = w - 1.0, y1a = y1 - 9.0, ind = INDENT + 4.0,
+                y2b = y2 + 9.0, tb = total - 9.0, t1 = total - 1.0, tp = total + 5.0)
+        }
+    };
+    let h = match block.shape() {
+        Shape::Expr => EXPR_H,
+        Shape::Statement => BLOCK_H + 6.0,
+        Shape::CBlock => block.height() + 6.0,
+    };
+    (format!("<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}' \
+               viewBox='0 0 {w} {h}'><path d='{path}' fill='{fill}' \
+               stroke='{stroke}' stroke-width='1.4' stroke-linejoin='round'/></svg>"),
+     w, h)
+}
+
+fn block_texture(ctx: &egui::Context, cache: &mut TexCache, block: &Block, zoom: f32)
+    -> Option<(egui::TextureHandle, egui::Vec2)> {
+    let scale = (zoom * 2.0).clamp(0.5, 4.0);
+    let key = format!("{:?}-{}x{}-{:?}-{:.2}", block.shape(),
+        block.width() as i32, block.height() as i32, block.colour, scale);
+    if let Some(t) = cache.get(&key) {
+        return Some((t.clone(), t.size_vec2() / scale));
+    }
+    let (svg, w, h) = block_svg(block);
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_str(&svg, &opt).ok()?;
+    let pw = (w * scale).ceil() as u32;
+    let ph = (h * scale).ceil() as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph)?;
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut());
+    let mut rgba = pixmap.take();
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut px[..3] {
+                *c = (((*c as u32) * 255 + a / 2) / a).min(255) as u8;
             }
         }
     }
+    let image = egui::ColorImage::from_rgba_unmultiplied([pw as usize, ph as usize], &rgba);
+    let tex = ctx.load_texture(key.clone(), image, egui::TextureOptions::LINEAR);
+    let size = tex.size_vec2() / scale;
+    cache.insert(key, tex.clone());
+    Some((tex, size))
 }
-fn draw_block(painter: &egui::Painter, block: &Block, origin: egui::Pos2, zoom: f32) {
-    // 先画 next，使本块底部凸口压在下一块凹口上，严丝合缝
+
+fn draw_block(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::Painter,
+              block: &Block, origin: egui::Pos2, zoom: f32) {
     if let Some(next) = &block.next {
-        draw_block(painter, next, origin + egui::vec2(0.0, block.height()*zoom), zoom);
+        draw_block(ctx, cache, painter, next,
+            origin + egui::vec2(0.0, block.height()*zoom), zoom);
     }
-    let colour = egui::Color32::from_rgb(block.colour[0], block.colour[1], block.colour[2]);
-    let edge = egui::Stroke::new(1.2, darken(block.colour, 0.72));
-    // 轻微阴影
-    draw_silhouette(painter, block, origin + egui::vec2(2.0, 3.0)*zoom, zoom,
-        egui::Color32::from_rgba_unmultiplied(0,0,0,38), egui::Stroke::NONE);
-    draw_silhouette(painter, block, origin, zoom, colour, edge);
+    if let Some((tex, size)) = block_texture(ctx, cache, block, zoom) {
+        let rect = egui::Rect::from_min_size(origin, size * zoom);
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0,0.0), egui::pos2(1.0,1.0));
+        painter.image(tex.id(), rect.translate(egui::vec2(2.0, 3.0)*zoom), uv,
+            egui::Color32::from_rgba_unmultiplied(0,0,0,40));
+        painter.image(tex.id(), rect, uv, egui::Color32::WHITE);
+    }
     match block.shape() {
         Shape::Expr => {
             let rect = egui::Rect::from_min_size(origin,
@@ -442,10 +480,6 @@ fn draw_block(painter: &egui::Painter, block: &Block, origin: egui::Pos2, zoom: 
                 egui::FontId::proportional(14.0*zoom), egui::Color32::WHITE);
         }
         Shape::Statement | Shape::CBlock => {
-            // 顶部凹口（深色梯形阴影，上块凸口落入此处）
-            painter.add(egui::Shape::convex_polygon(
-                tab_points(origin, 0.0, zoom),
-                egui::Color32::from_rgba_unmultiplied(0,0,0,42), egui::Stroke::NONE));
             painter.text(origin + egui::vec2(14.0*zoom, BLOCK_H*zoom/2.0),
                 egui::Align2::LEFT_CENTER, &block.label,
                 egui::FontId::proportional(15.0*zoom), egui::Color32::WHITE);
@@ -474,7 +508,7 @@ fn draw_block(painter: &egui::Painter, block: &Block, origin: egui::Pos2, zoom: 
             }
             if block.shape() == Shape::CBlock {
                 match &block.body {
-                    Some(body) => draw_block(painter, body,
+                    Some(body) => draw_block(ctx, cache, painter, body,
                         origin + egui::vec2(INDENT*zoom, BLOCK_H*zoom), zoom),
                     None => {
                         painter.text(origin + egui::vec2((INDENT+12.0)*zoom,
@@ -489,6 +523,7 @@ fn draw_block(painter: &egui::Painter, block: &Block, origin: egui::Pos2, zoom: 
     }
 }
 
+
 // ---------- 应用 ----------
 struct App {
     cats: Vec<Category>,
@@ -498,6 +533,7 @@ struct App {
     dark: bool,
     undo_stack: Vec<Vec<Block>>,
     term_input: String,
+    tex_cache: TexCache,
     selected: Option<usize>,
     zoom: f32,
     pan: egui::Vec2,
@@ -506,8 +542,8 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self { cats: categories(), selected_cat: None, canvas: vec![],
-               output: vec!["RobotBlocks v0.10 就绪".into()], dark: false,
-               undo_stack: vec![], term_input: String::new(),
+               output: vec!["RobotBlocks v0.11 就绪".into()], dark: false,
+               undo_stack: vec![], term_input: String::new(), tex_cache: HashMap::new(),
                selected: None, zoom: 1.0, pan: egui::Vec2::ZERO }
     }
 }
@@ -548,7 +584,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("RobotBlocks");
-                ui.label("v0.10");
+                ui.label("v0.11");
                 ui.separator();
                 if ui.button("▶ 试运行").clicked() { self.trial_run(); }
                 if ui.button("↩ 撤回").clicked() {
@@ -662,7 +698,7 @@ impl eframe::App for App {
                     let size = egui::vec2(b.width()*scale, b.height()*scale + 8.0);
                     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
                     let painter = ui.painter_at(rect);
-                    draw_block(&painter, &b, rect.min, scale);
+                    draw_block(ctx, &mut self.tex_cache, &painter, &b, rect.min, scale);
                     if resp.hovered() {
                         painter.rect_stroke(rect.expand(2.0), 10.0,
                             egui::Stroke::new(1.5, egui::Color32::from_rgb(255,179,64)));
@@ -773,7 +809,7 @@ impl eframe::App for App {
                     }
                 }
                 let block_clone = self.canvas[i].clone();
-                draw_block(&painter, &block_clone, pos, zoom);
+                draw_block(ctx, &mut self.tex_cache, &painter, &block_clone, pos, zoom);
                 if self.selected == Some(i) {
                     painter.rect_stroke(rect.expand(3.0), 12.0,
                         egui::Stroke::new(3.0, egui::Color32::from_rgb(255, 179, 64)));
