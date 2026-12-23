@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.08
+//! RobotBlocks 全 Rust 原生版 v0.09
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -363,8 +363,7 @@ fn draw_block(painter: &egui::Painter, block: &Block, origin: egui::Pos2, zoom: 
                         let ec = egui::Color32::from_rgb(e.colour[0], e.colour[1], e.colour[2]);
                         painter.rect_filled(slot, 16.0 * zoom, ec);
                         painter.rect_stroke(slot, 16.0 * zoom,
-                            egui::Stroke::new(1.5, egui::Color32::WHITE),
-                            egui::StrokeKind::Inside);
+                            egui::Stroke::new(1.5, egui::Color32::WHITE));
                         let text = if e.value.is_empty() { e.label.clone() }
                             else { format!("{} {}", e.label, e.value) };
                         painter.text(slot.center(), egui::Align2::CENTER_CENTER, text,
@@ -425,7 +424,7 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self { cats: categories(), selected_cat: None, canvas: vec![],
-               output: vec!["RobotBlocks v0.08 就绪".into()], dark: false,
+               output: vec!["RobotBlocks v0.09 就绪".into()], dark: false,
                undo_stack: vec![], term_input: String::new(),
                selected: None, zoom: 1.0, pan: egui::Vec2::ZERO }
     }
@@ -467,7 +466,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("RobotBlocks");
-                ui.label("v0.08");
+                ui.label("v0.09");
                 ui.separator();
                 if ui.button("▶ 试运行").clicked() { self.trial_run(); }
                 if ui.button("↩ 撤回").clicked() {
@@ -693,8 +692,7 @@ impl eframe::App for App {
                 draw_block(&painter, &block_clone, pos, zoom);
                 if self.selected == Some(i) {
                     painter.rect_stroke(rect.expand(3.0), 12.0,
-                        egui::Stroke::new(3.0, egui::Color32::from_rgb(255, 179, 64)),
-                        egui::StrokeKind::Outside);
+                        egui::Stroke::new(3.0, egui::Color32::from_rgb(255, 179, 64)));
                 }
             }
 
