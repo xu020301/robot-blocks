@@ -1,3 +1,6 @@
+// Windows 下隐藏附带的命令框窗口
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! RobotBlocks 桌面版入口（Tauri）。
 //! 界面是 frontend/ 里的 Blockly 编辑器，窗口由 Rust 打开；
 //! 积木数据通过 generate_code 命令传给 Rust 核心生成 MicroPython 代码。
@@ -29,6 +32,8 @@ fn run_shell(cmd: String) -> Result<String, String> {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![generate_code, run_shell])
         .run(tauri::generate_context!())
         .expect("RobotBlocks 启动失败");
