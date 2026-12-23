@@ -69,7 +69,13 @@
   body.dark .btn-ghost { background:rgba(255,255,255,.14); color:#f5f5f7; }
   body.dark #code { background:#000; }
   body.dark .blocklyToolboxDiv { background:rgba(28,28,30,.55)!important; }
-  .blocklyTreeRow { text-align:center; }
+  .blocklyTreeRow { text-align:center; will-change:transform; }
+  .blocklyToolboxContents > div:nth-child(1) .blocklyTreeRow { background:#0a84ff; }
+  .blocklyToolboxContents > div:nth-child(2) .blocklyTreeRow { background:#30d158; }
+  .blocklyToolboxContents > div:nth-child(3) .blocklyTreeRow { background:#ff9f0a; }
+  .blocklyToolboxContents > div:nth-child(4) .blocklyTreeRow { background:#5e5ce6; }
+  .blocklyToolboxContents > div:nth-child(5) .blocklyTreeRow { background:#64d2ff; }
+  .blocklyToolboxContents > div:nth-child(6) .blocklyTreeRow { background:#ff375f; }
   .blocklyTreeLabel { display:inline-block; text-align:center; }
   #controls { position:absolute; right:16px; bottom:16px; display:flex; flex-direction:column; gap:8px; z-index:10; }
   .ctl { width:42px; height:42px; border-radius:14px; border:1px solid rgba(255,255,255,.85);
@@ -240,17 +246,8 @@ function refresh() {
 workspace.addChangeListener(refresh);
 refresh();
 
-// 功能区模块全填充：把每个分类的底色刷满整行
-const CAT_COLOURS = ['#0a84ff','#30d158','#ff9f0a','#5e5ce6','#64d2ff','#ff375f'];
-function paintCategories() {
-  document.querySelectorAll('.blocklyTreeRow').forEach((row, i) => {
-    row.style.background = CAT_COLOURS[i % CAT_COLOURS.length];
-    row.style.borderLeft = 'none';
-  });
-}
-new MutationObserver(paintCategories).observe(document.getElementById('blocklyDiv'),
-  { childList:true, subtree:true, attributes:true, attributeFilter:['class'] });
-paintCategories();
+// 功能区模块全填充由 CSS nth-child 完成，无 JS 刷色
+function paintCategories() {}
 
 // 黑白模式切换
 const darkTheme = Blockly.Theme.defineTheme('iosDark', {
@@ -304,7 +301,11 @@ const collapseBtn = document.getElementById('collapseBtn');
 function toggleSide() {
   side.classList.toggle('collapsed');
   collapseBtn.textContent = side.classList.contains('collapsed') ? '‹' : '›';
-  setTimeout(() => Blockly.svgResize(workspace), 380);
+  const t0 = performance.now();
+  (function frame(t) {
+    Blockly.svgResize(workspace);
+    if (t - t0 < 360) requestAnimationFrame(frame);
+  })(t0);
 }
 collapseBtn.onclick = e => { e.stopPropagation(); toggleSide(); };
 side.onclick = () => { if (side.classList.contains('collapsed')) toggleSide(); };
