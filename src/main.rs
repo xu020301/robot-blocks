@@ -109,12 +109,13 @@ struct App {
     output: Vec<String>,
     dark: bool,
     undo_stack: Vec<Vec<Block>>,
+    term_input: String,
 }
 
 impl Default for App {
     fn default() -> Self {
         Self { cats: categories(), selected_cat: None, canvas: vec![],
-               output: vec!["RobotBlocks 原生版就绪".into()], dark: false, undo_stack: vec![] }
+               output: vec!["RobotBlocks 原生版就绪".into()], dark: false, undo_stack: vec![], term_input: String::new() }
     }
 }
 
@@ -149,7 +150,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("RobotBlocks");
-                ui.label("v0.04");
+                ui.label("v0.05");
                 if ui.button(if self.dark { "☀" } else { "🌙" }).clicked() {
                     self.dark = !self.dark;
                 }
@@ -170,11 +171,36 @@ impl eframe::App for App {
             });
             ui.separator();
             ui.heading("输出");
-            egui::ScrollArea::vertical().id_salt("out").show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("out").max_height(260.0).show(ui, |ui| {
                 for line in &self.output {
                     ui.label(line);
                 }
             });
+            ui.separator();
+            ui.label("终端（系统命令）");
+            let resp = ui.text_edit_singleline(&mut self.term_input);
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let cmd = self.term_input.trim().to_string();
+                self.term_input.clear();
+                if !cmd.is_empty() {
+                    self.output.push(format!("> {cmd}"));
+                    let result = if cfg!(windows) {
+                        std::process::Command::new("cmd").args(["/C", &cmd]).output()
+                    } else {
+                        std::process::Command::new("sh").args(["-c", &cmd]).output()
+                    };
+                    match result {
+                        Ok(o) => {
+                            let text = String::from_utf8_lossy(&o.stdout).to_string()
+                                + &String::from_utf8_lossy(&o.stderr);
+                            for line in text.lines() {
+                                self.output.push(line.to_string());
+                            }
+                        }
+                        Err(e) => self.output.push(format!("执行失败：{e}")),
+                    }
+                }
+            }
         });
 
         // 左侧分类栏（自研，信号灯选中）
