@@ -109,7 +109,7 @@
   body.dark #collapseBtn { background:rgba(255,255,255,.14); color:#f5f5f7; }
 
 
-  /* ===== v0.2.8 简约风 ===== */
+  /* ===== v0.2.9 简约风 ===== */
   body { background:#f5f5f7; color:#1d1d1f; }
   header, .card { background:#fff; border:1px solid #e5e5ea; border-radius:16px;
                   box-shadow:0 1px 3px rgba(0,0,0,.04); backdrop-filter:none; }
@@ -161,21 +161,26 @@
     box-shadow:0 0 7px 2px rgba(255,159,10,.85), 0 0 3px 1px rgba(255,69,58,.9), 0 0 0 1.5px rgba(255,255,255,.5); }
 
   /* 修功能列表左侧空白：清掉 Blockly 默认的层级缩进 */
-  .blocklyToolboxContents { padding:6px 4px!important; }
+  .blocklyToolboxContents { padding:6px 2px!important; }
   .blocklyToolboxCategory { padding:0!important; margin:0!important; }
-  .blocklyTreeRow { padding:0!important; margin:3px 4px!important; }
+  .blocklyTreeRow { padding:0!important; margin:3px 2px!important; }
 
   /* 功能方框加大；灯右中；文字居于灯左侧区域中央 */
   .blocklyTreeRow { height:50px!important; line-height:50px; margin:5px 4px!important; border-radius:14px; }
-  .blocklyTreeLabel { font-size:16px; padding-left:22px; }
-  .blocklyTreeSelected .blocklyTreeLabel { font-size:17px; }
-  .blocklyTreeRow::before { left:11px; right:auto; top:50%; transform:translateY(-50%); width:6px; height:6px; }
+  .blocklyTreeLabel { font-size:clamp(13px, 1.6vw, 16px); padding-left:14px; white-space:nowrap; }
+  .blocklyTreeSelected .blocklyTreeLabel { font-size:clamp(14px, 1.7vw, 17px); }
+  .blocklyTreeRow::before { left:6px; right:auto; top:50%; transform:translateY(-50%); width:6px; height:6px; }
+
+  /* 功能列表宽度贴合方框，去掉右侧空白 */
+  .blocklyToolboxDiv { width:max-content!important; min-width:0!important; }
+  .blocklyToolboxContents { width:max-content!important; }
+  .blocklyTreeRow { width:118px; box-sizing:border-box; }
 </style>
 </head>
 <body>
 <header>
   <div class="logo">R</div>
-  <div><h1>RobotBlocks<span id="ver">v0.2.8</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
+  <div><h1>RobotBlocks<span id="ver">v0.2.9</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
   <div class="spacer"></div>
   <div id="sizeSeg" title="积木大小">
     <button data-size="0.86">小</button><button data-size="1" class="on">中</button><button data-size="1.15">大</button>
@@ -430,6 +435,42 @@ side.onclick = () => { if (side.classList.contains('collapsed')) toggleSide(); }
     }
   });
 })();
+</script>
+
+<script>
+// 复制整串积木：Ctrl+C 复制选中积木及其下方连接的全部，Ctrl+V 粘贴
+(function () {
+  let clipboard = null;
+  document.addEventListener('keydown', e => {
+    const sel = Blockly.getSelected && Blockly.getSelected();
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && sel && sel.workspace === workspace) {
+      clipboard = Blockly.serialization.blocks.save(sel);
+      e.preventDefault();
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && clipboard) {
+      const state = JSON.parse(JSON.stringify(clipboard));
+      const block = Blockly.serialization.blocks.append(state, workspace);
+      if (block) { block.moveBy(36, 36); block.select(); }
+      e.preventDefault();
+    }
+  });
+})();
+</script>
+
+<script>
+// 删除整串积木：Delete/Backspace 删除选中积木及其下方连接的全部
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Delete' && e.key !== 'Backspace') return;
+  const tag = (document.activeElement || {}).tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+  const sel = Blockly.getSelected && Blockly.getSelected();
+  if (!sel || sel.workspace !== workspace) return;
+  let block = sel;
+  const chain = [];
+  while (block) { chain.push(block); block = block.getNextBlock(); }
+  chain.reverse().forEach(b => { if (!b.disposed) b.dispose(false); });
+  e.preventDefault();
+});
 </script>
 </body>
 </html>
