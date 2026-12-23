@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.18
+//! RobotBlocks 全 Rust 原生版 v0.23
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -48,7 +48,9 @@ impl Block {
     }
     /// 表达式显示文本：变量块标签已含变量名，不再拼 value，避免「变量 啊 啊」
     fn expr_text(&self) -> String {
-        if self.kind == "var_get" || self.value.is_empty() {
+        if self.kind == "math_number" {
+            self.value.clone()
+        } else if self.kind == "var_get" || self.value.is_empty() {
             self.label.clone()
         } else {
             format!("{} {}", self.label, self.value)
@@ -111,23 +113,40 @@ impl Block {
     fn chain_height(&self) -> f32 {
         self.height() + self.next.as_ref().map(|n| n.chain_height()).unwrap_or(0.0)
     }
-    /// 参数槽代码：优先嵌入的表达式块，否则 value
+    /// 参数槽代码：优先嵌入的表达式块，否则 value；空/不完整参数生成 None 占位
     fn param(&self) -> String {
         match &self.input {
             Some(e) => e.expr_code(),
-            None => self.value.clone(),
+            None => {
+                let v = self.value.trim();
+                if v.is_empty() { return "None".into(); }
+                // if/while 条件不完整（如只有运算符、缺一侧）同样占位
+                if matches!(self.kind.as_str(), "if" | "while") && !cond_complete(v) {
+                    return "None".into();
+                }
+                v.to_string()
+            }
         }
     }
     fn expr_code(&self) -> String {
         match self.kind.as_str() {
-            "math_number" => self.value.clone(),
+            "math_number" => {
+                let v = self.value.trim();
+                if v.is_empty() { "None".into() } else { v.to_string() }
+            }
             "var_get" => self.var().to_string(),
-            "compare" => self.value.clone(),
+            "compare" => {
+                let v = self.value.trim();
+                if cond_complete(v) { v.to_string() } else { "None".into() }
+            }
             "ultrasonic" => "ultrasonic.distance()".into(),
             "line_sensor" => "line_sensor.read()".into(),
             "light_sensor" => "light_sensor.read()".into(),
             "button_sensor" => "button.is_pressed()".into(),
-            _ => self.value.clone(),
+            _ => {
+                let v = self.value.trim();
+                if v.is_empty() { "None".into() } else { v.to_string() }
+            }
         }
     }
     fn code(&self, indent: usize) -> String {
@@ -191,7 +210,8 @@ impl Block {
         match self.kind.as_str() {
             "math_number" => self.value.parse().ok(),
             "var_get" => vars.get(self.var()).copied(),
-            "compare" => Some(if eval_cond(&self.value, vars) { 1.0 } else { 0.0 }),
+            "compare" => eval_cond_opt(&self.value, vars)
+                .map(|b| if b { 1.0 } else { 0.0 }),
             // 传感器模拟值（试运行标注）
             "ultrasonic" => Some(30.0),
             "line_sensor" => Some(0.0),
@@ -200,36 +220,51 @@ impl Block {
             _ => parse_val(&self.value, vars),
         }
     }
-    fn cond_true(&self, vars: &HashMap<String, f64>) -> bool {
+    /// 条件求值：空/不完整/空值返回 None，试运行据此真报错，不当假处理
+    fn cond_opt(&self, vars: &HashMap<String, f64>) -> Option<bool> {
         match &self.input {
-            Some(e) if e.kind == "compare" => eval_cond(&e.value, vars),
-            Some(e) => e.eval_expr(vars).map(|v| v != 0.0).unwrap_or(false),
-            None => eval_cond(&self.value, vars),
+            Some(e) if e.kind == "compare" => eval_cond_opt(&e.value, vars),
+            Some(e) => e.eval_expr(vars).map(|v| v != 0.0),
+            None => eval_cond_opt(&self.value, vars),
         }
     }
     /// 试运行真执行：变量/循环/条件真跑，硬件调用模拟并标注
     fn run(&self, vars: &mut HashMap<String, f64>, out: &mut Vec<String>,
            modules: &HashMap<String, Block>, depth: usize) {
         match self.kind.as_str() {
-            "repeat" => {
-                let n = self.eval_param(vars).unwrap_or(0.0) as i64;
-                for _ in 0..n.max(0) {
+            "repeat" => match self.eval_param(vars) {
+                Some(v) => {
+                    for _ in 0..(v as i64).max(0) {
+                        if let Some(b) = &self.body { b.run(vars, out, modules, depth); }
+                    }
+                }
+                None => out.push("错误：空值：重复次数未填写".into()),
+            },
+            "if" => match self.cond_opt(vars) {
+                Some(true) => {
                     if let Some(b) = &self.body { b.run(vars, out, modules, depth); }
                 }
-            }
-            "if" => {
-                if self.cond_true(vars) {
-                    if let Some(b) = &self.body { b.run(vars, out, modules, depth); }
-                }
-            }
+                Some(false) => {}
+                None => out.push("错误：空值：如果条件未填写完整".into()),
+            },
             "while" => {
                 let mut guard = 0;
-                while self.cond_true(vars) && guard < 1000 {
-                    if let Some(b) = &self.body { b.run(vars, out, modules, depth); }
-                    guard += 1;
-                }
-                if guard >= 1000 {
-                    out.push("错误：while 循环超过 1000 次，已停止（可能死循环）".into());
+                loop {
+                    match self.cond_opt(vars) {
+                        Some(true) if guard < 1000 => {
+                            if let Some(b) = &self.body { b.run(vars, out, modules, depth); }
+                            guard += 1;
+                        }
+                        Some(true) => {
+                            out.push("错误：while 循环超过 1000 次，已停止（可能死循环）".into());
+                            break;
+                        }
+                        Some(false) => break,
+                        None => {
+                            out.push("错误：空值：当循环条件未填写完整".into());
+                            break;
+                        }
+                    }
                 }
             }
             "module_def" => {} // 定义本身不执行，调用时才跑 body
@@ -244,25 +279,29 @@ impl Block {
                     out.push(format!("错误：模块 {} 未定义", self.var()));
                 }
             }
-            "motor_forward" => {}
-            "motor_backward" => {}
-            "motor_turn_left" => {}
-            "motor_turn_right" => {}
+            "motor_forward" | "motor_backward" | "motor_turn_left"
+            | "motor_turn_right" | "servo_angle" | "time_wait" => {
+                if self.eval_param(vars).is_none() {
+                    out.push(format!("错误：空值：{}参数未填写", self.label));
+                }
+            }
             "motor_stop" => {}
-            "servo_angle" => {}
-            "time_wait" => {}
             "text_print" => match self.eval_param(vars) {
                 Some(v) => out.push(fmt_num(Some(v))),
-                None => out.push("错误：空值：变量未赋值或传感器无数据".into()),
+                None => out.push("错误：空值：输出内容未填写或变量未赋值".into()),
             },
             "var_set" => {
                 if let Some(v) = self.eval_param(vars) { vars.insert(self.var().to_string(), v); }
-                else { out.push("错误：空值：赋值来源未赋值".into()); }
+                else { out.push("错误：空值：赋值未填写或来源未赋值".into()); }
             }
             "var_change" => {
-                let cur = vars.get(self.var()).copied().unwrap_or(0.0);
-                let delta = self.eval_param(vars).unwrap_or(0.0);
-                vars.insert(self.var().to_string(), cur + delta);
+                match (vars.get(self.var()).copied(), self.eval_param(vars)) {
+                    (Some(cur), Some(delta)) => {
+                        vars.insert(self.var().to_string(), cur + delta);
+                    }
+                    _ => out.push(format!(
+                        "错误：空值：变量 {} 未赋值或增加量未填写", self.var())),
+                }
             }
             _ => {}
         }
@@ -270,11 +309,21 @@ impl Block {
             next.run(vars, out, modules, depth);
         }
     }
+    fn get_path(&self, path: &[u8]) -> Option<&Block> {
+        if path.is_empty() { return Some(self); }
+        match path[0] {
+            0 => self.next.as_ref().and_then(|n| n.get_path(&path[1..])),
+            1 => self.body.as_ref().and_then(|b| b.get_path(&path[1..])),
+            2 => self.input.as_ref().and_then(|e| e.get_path(&path[1..])),
+            _ => None,
+        }
+    }
     fn get_mut_path(&mut self, path: &[u8]) -> Option<&mut Block> {
         if path.is_empty() { return Some(self); }
         match path[0] {
             0 => self.next.as_mut().and_then(|n| n.get_mut_path(&path[1..])),
             1 => self.body.as_mut().and_then(|b| b.get_mut_path(&path[1..])),
+            2 => self.input.as_mut().and_then(|e| e.get_mut_path(&path[1..])),
             _ => None,
         }
     }
@@ -291,19 +340,32 @@ fn parse_val(s: &str, vars: &HashMap<String, f64>) -> Option<f64> {
     if let Ok(v) = s.trim().parse::<f64>() { return Some(v); }
     vars.get(s.trim()).copied()
 }
-fn eval_cond(expr: &str, vars: &HashMap<String, f64>) -> bool {
+/// 条件表达式是否完整：非空，且带运算符时左右两侧都非空
+fn cond_complete(expr: &str) -> bool {
+    let expr = expr.trim();
+    if expr.is_empty() { return false; }
     for op in ["==", "!=", "<=", ">=", "<", ">"] {
         if let Some((l, r)) = expr.split_once(op) {
-            let lv = parse_val(l, vars).unwrap_or(0.0);
-            let rv = parse_val(r, vars).unwrap_or(0.0);
-            return match op {
+            return !l.trim().is_empty() && !r.trim().is_empty();
+        }
+    }
+    true
+}
+/// 条件求值：空/不完整/任一侧空值返回 None，不拿 0 冒充
+fn eval_cond_opt(expr: &str, vars: &HashMap<String, f64>) -> Option<bool> {
+    if !cond_complete(expr) { return None; }
+    for op in ["==", "!=", "<=", ">=", "<", ">"] {
+        if let Some((l, r)) = expr.split_once(op) {
+            let lv = parse_val(l, vars)?;
+            let rv = parse_val(r, vars)?;
+            return Some(match op {
                 "==" => lv == rv, "!=" => lv != rv,
                 "<=" => lv <= rv, ">=" => lv >= rv,
                 "<" => lv < rv, _ => lv > rv,
-            };
+            });
         }
     }
-    parse_val(expr, vars).map(|v| v != 0.0).unwrap_or(false)
+    parse_val(expr, vars).map(|v| v != 0.0)
 }
 
 /// 拆比较表达式为 (左, 运算符, 右)，无运算符时默认 <
@@ -313,11 +375,16 @@ fn split_compare(expr: &str) -> (String, String, String) {
             return (l.trim().to_string(), op.to_string(), r.trim().to_string());
         }
     }
-    (expr.trim().to_string(), "<".to_string(), "10".to_string())
+    (expr.trim().to_string(), "<".to_string(), String::new())
 }
 fn with_compare_op(expr: &str, op: &str) -> String {
     let (l, _, r) = split_compare(expr);
-    format!("{l} {op} {r}")
+    match (l.is_empty(), r.is_empty()) {
+        (true, true) => op.to_string(),
+        (true, false) => format!("{op} {r}"),
+        (false, true) => format!("{l} {op}"),
+        (false, false) => format!("{l} {op} {r}"),
+    }
 }
 /// 收集画布上所有模块定义（递归 next/body）
 fn collect_modules(block: &Block, map: &mut HashMap<String, Block>) {
@@ -339,24 +406,24 @@ fn categories() -> Vec<Category> {
         Category { name: "感知", colour: s, sections: vec![] },
         Category { name: "逻辑", colour: l, sections: vec![
             Section { title: "条件判断", blocks: vec![
-                Block::new("if", "如果", l, "A < 10"),
+                Block::new("if", "如果", l, ""),
             ]},
             Section { title: "输出与等待", blocks: vec![
-                Block::new("text_print", "输出", l, "A"),
-                Block::new("time_wait", "等待 毫秒", l, "1000"),
+                Block::new("text_print", "输出", l, ""),
+                Block::new("time_wait", "等待 毫秒", l, ""),
             ]},
             // 「变量」节由变量列表动态生成（见子功能面板）
         ]},
         Category { name: "循环", colour: r, sections: vec![
             Section { title: "循环", blocks: vec![
-                Block::new("repeat", "重复 次", r, "10"),
-                Block::new("while", "当 时重复", r, "A < 10"),
+                Block::new("repeat", "重复 次", r, ""),
+                Block::new("while", "当 时重复", r, ""),
             ]},
         ]},
         Category { name: "数学", colour: g, sections: vec![
             Section { title: "数值与比较", blocks: vec![
-                Block::new("math_number", "数字", g, "50"),
-                Block::new("compare", "比较", g, "A < 10"),
+                Block::new("math_number", "数字", g, ""),
+                Block::new("compare", "比较", g, ""),
             ]},
         ]},
     ]
@@ -366,9 +433,9 @@ fn categories() -> Vec<Category> {
 fn variable_blocks(name: &str) -> Vec<Block> {
     let v = [255,55,95];
     vec![
-        Block::var_block("var_set", format!("设 {name} 为"), v, "0", name),
-        Block::var_block("var_change", format!("{name} 增加"), v, "1", name),
-        Block::var_block("var_get", format!("变量 {name}"), v, name, name),
+        Block::var_block("var_set", format!("设 {name} 为"), v, "", name),
+        Block::var_block("var_change", format!("{name} 增加"), v, "", name),
+        Block::var_block("var_get", format!("变量 {name}"), v, "", name),
     ]
 }
 
@@ -430,6 +497,60 @@ fn append_next(block: &mut Block, new: Block) {
         append_next(next, new);
     } else {
         block.next = Some(Box::new(new));
+    }
+}
+
+/// 递归命中测试：返回被按下的具体子积木路径（0=next, 1=body, 2=input），
+/// 深层优先（参数槽表达式 > C形内部 > 下方链 > 本体）。
+/// origin/point 均为画布坐标（未缩放）。
+fn hit_path(block: &Block, origin: egui::Pos2, point: egui::Pos2,
+            path: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if block.shape() != Shape::Expr && block.has_param() && block.input.is_some()
+        && block.slot_rect(origin).contains(point) {
+        let mut p = path.clone();
+        p.push(2);
+        return Some(p);
+    }
+    if block.shape() == Shape::CBlock {
+        if let Some(body) = &block.body {
+            path.push(1);
+            let hit = hit_path(body, origin + egui::vec2(INDENT, BLOCK_H), point, path);
+            path.pop();
+            if hit.is_some() { return hit; }
+        }
+    }
+    if let Some(next) = &block.next {
+        path.push(0);
+        let hit = hit_path(next, origin + egui::vec2(0.0, block.height()), point, path);
+        path.pop();
+        if hit.is_some() { return hit; }
+    }
+    if egui::Rect::from_min_size(origin, egui::vec2(block.width(), block.height()))
+        .contains(point) {
+        return Some(path.clone());
+    }
+    None
+}
+
+/// 沿路径计算子积木相对链头原点的偏移（画布坐标）
+fn path_origin(block: &Block, path: &[u8]) -> egui::Pos2 {
+    if path.is_empty() { return egui::Pos2::ZERO; }
+    match path[0] {
+        0 => match &block.next {
+            Some(next) => egui::pos2(0.0, block.height())
+                + path_origin(next, &path[1..]).to_vec2(),
+            None => egui::Pos2::ZERO,
+        },
+        1 => match &block.body {
+            Some(body) => egui::pos2(INDENT, BLOCK_H)
+                + path_origin(body, &path[1..]).to_vec2(),
+            None => egui::Pos2::ZERO,
+        },
+        _ => block.slot_rect(egui::Pos2::ZERO).min
+            + match &block.input {
+                Some(e) => path_origin(e, &path[1..]).to_vec2(),
+                None => egui::Vec2::ZERO,
+            },
     }
 }
 
@@ -578,13 +699,7 @@ fn draw_block(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::Painter
                 match &block.body {
                     Some(body) => draw_block(ctx, cache, painter, body,
                         origin + egui::vec2(INDENT*zoom, BLOCK_H*zoom), zoom),
-                    None => {
-                        painter.text(origin + egui::vec2((INDENT+12.0)*zoom,
-                            (BLOCK_H + EMPTY_BODY_H/2.0)*zoom),
-                            egui::Align2::LEFT_CENTER, "把积木拖到这里",
-                            egui::FontId::proportional(13.0*zoom),
-                            egui::Color32::from_rgba_unmultiplied(128,128,128,180));
-                    }
+                    None => {}
                 }
             }
         }
@@ -649,15 +764,17 @@ fn section_header(ui: &mut egui::Ui, title: &str) {
     ui.add_space(4.0);
 }
 
-/// 面板里一块积木预览（错峰入场），返回是否点击
+enum FlyoutAction { None, Clicked, DragStarted(egui::Vec2) }
+
+/// 面板里一块积木预览（错峰入场）：点击生成，或按住拖出生成
 fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut TexCache,
-                b: &Block, bi: usize, now: f64, open_time: f64) -> bool {
+                b: &Block, bi: usize, now: f64, open_time: f64) -> FlyoutAction {
     let t = ((now - open_time) as f32 - bi as f32 * 0.04) / 0.22;
     let prog = ease_out_cubic(t);
     if prog < 1.0 { ctx.request_repaint(); }
     let scale = (212.0 / b.width()).min(0.92);
     let size = egui::vec2(b.width()*scale, b.height()*scale + 8.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect.expand(16.0));
     let offset = egui::vec2(-(1.0 - prog) * 28.0, (1.0 - prog) * 10.0);
     draw_block(ctx, cache, &painter, b, rect.min + offset, scale * (0.96 + 0.04 * prog));
@@ -666,7 +783,15 @@ fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut TexCache,
             egui::Stroke::new(1.5, egui::Color32::from_rgb(255,179,64)));
     }
     ui.add_space(8.0);
-    resp.clicked()
+    if resp.drag_started() {
+        // 抓取点在积木坐标系中的偏移，拖影/落点换算用
+        let pointer = ctx.pointer_latest_pos().unwrap_or(rect.min);
+        FlyoutAction::DragStarted((pointer - rect.min) / scale)
+    } else if resp.clicked() {
+        FlyoutAction::Clicked
+    } else {
+        FlyoutAction::None
+    }
 }
 
 // ---------- 应用 ----------
@@ -699,12 +824,18 @@ struct App {
     modules: Vec<String>,
     new_module_input: String,
     module_msg: String,
+    flyout_drag: Option<(Block, egui::Vec2)>, // 面板拖出的积木 + 抓取偏移（积木坐标）
+    detach_drag: Option<usize>, // 拆卸后手动跟随鼠标的独立链下标
+    detach_grab: egui::Vec2,    // 抓取点相对拆卸链原点的偏移（画布坐标）
+    // 右键菜单：(链下标, 子积木路径, 屏幕位置)
+    context_menu: Option<(usize, Vec<u8>, egui::Pos2)>,
+    canvas_rect: Option<egui::Rect>,
 }
 
 impl Default for App {
     fn default() -> Self {
         Self { cats: categories(), selected_cat: None, canvas: vec![],
-               output: vec!["RobotBlocks v0.18 就绪".into()], dark: false,
+               output: vec!["RobotBlocks v0.23 就绪".into()], dark: false,
                undo_stack: vec![], term_input: String::new(), tex_cache: HashMap::new(),
                selected: None, zoom: 1.0, pan: egui::Vec2::ZERO,
                cat_springs: vec![Spring::new(1.0); 5],
@@ -715,7 +846,8 @@ impl Default for App {
                variables: vec!["A".into()], new_var_input: String::new(),
                var_msg: String::new(), theme_manual: false, copy_msg: String::new(),
                modules: vec![], new_module_input: String::new(),
-               module_msg: String::new() }
+               module_msg: String::new(), flyout_drag: None, canvas_rect: None,
+               detach_drag: None, detach_grab: egui::Vec2::ZERO, context_menu: None }
     }
 }
 
@@ -782,7 +914,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("RobotBlocks");
-                ui.label("v0.18");
+                ui.label("v0.23");
                 ui.separator();
                 if spring_button(ui, &mut self.press_springs, "试运行", dt) { self.trial_run(); }
                 if spring_button(ui, &mut self.press_springs, "撤回", dt) {
@@ -935,8 +1067,15 @@ impl eframe::App for App {
                     };
                     match result {
                         Ok(o) => {
-                            let text = String::from_utf8_lossy(&o.stdout).to_string()
-                                + &String::from_utf8_lossy(&o.stderr);
+                            // Windows cmd 输出是 GBK 编码，按 GBK 解码防乱码
+                            let decode = |b: &[u8]| -> String {
+                                if cfg!(windows) {
+                                    encoding_rs::GBK.decode(b).0.into_owned()
+                                } else {
+                                    String::from_utf8_lossy(b).into_owned()
+                                }
+                            };
+                            let text = decode(&o.stdout) + &decode(&o.stderr);
                             for line in text.lines() { self.output.push(line.to_string()); }
                         }
                         Err(e) => self.output.push(format!("执行失败：{e}")),
@@ -1004,6 +1143,7 @@ impl eframe::App for App {
             let variables = self.variables.clone();
             let modules = self.modules.clone();
             let mut add_block: Option<Block> = None;
+            let mut drag_block: Option<(Block, egui::Vec2)> = None;
             let mut create_var = false;
             let mut delete_var: Option<String> = None;
             let mut create_module = false;
@@ -1020,9 +1160,12 @@ impl eframe::App for App {
                     for (title, blocks) in &sections {
                         section_header(ui, title);
                         for b in blocks {
-                            if flyout_block(ui, ctx, &mut self.tex_cache, b,
+                            match flyout_block(ui, ctx, &mut self.tex_cache, b,
                                             bi, now, self.flyout_open_time) {
-                                add_block = Some(b.clone());
+                                FlyoutAction::Clicked => add_block = Some(b.clone()),
+                                FlyoutAction::DragStarted(off) =>
+                                    drag_block = Some((b.clone(), off)),
+                                FlyoutAction::None => {}
                             }
                             bi += 1;
                         }
@@ -1051,9 +1194,12 @@ impl eframe::App for App {
                                 }
                             });
                             for b in variable_blocks(name) {
-                                if flyout_block(ui, ctx, &mut self.tex_cache, &b,
+                                match flyout_block(ui, ctx, &mut self.tex_cache, &b,
                                                 bi, now, self.flyout_open_time) {
-                                    add_block = Some(b.clone());
+                                    FlyoutAction::Clicked => add_block = Some(b.clone()),
+                                    FlyoutAction::DragStarted(off) =>
+                                        drag_block = Some((b.clone(), off)),
+                                    FlyoutAction::None => {}
                                 }
                                 bi += 1;
                             }
@@ -1084,9 +1230,12 @@ impl eframe::App for App {
                                 }
                             });
                             for b in module_blocks(name) {
-                                if flyout_block(ui, ctx, &mut self.tex_cache, &b,
+                                match flyout_block(ui, ctx, &mut self.tex_cache, &b,
                                                 bi, now, self.flyout_open_time) {
-                                    add_block = Some(b.clone());
+                                    FlyoutAction::Clicked => add_block = Some(b.clone()),
+                                    FlyoutAction::DragStarted(off) =>
+                                        drag_block = Some((b.clone(), off)),
+                                    FlyoutAction::None => {}
                                 }
                                 bi += 1;
                             }
@@ -1094,6 +1243,9 @@ impl eframe::App for App {
                     }
                 });
             });
+            if let Some(d) = drag_block {
+                self.flyout_drag = Some(d);
+            }
             if let Some(b) = add_block {
                 self.snapshot();
                 let mut nb = b;
@@ -1158,6 +1310,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| {
             let (canvas_rect, bg_resp) = ui.allocate_exact_size(
                 ui.available_size(), egui::Sense::click_and_drag());
+            self.canvas_rect = Some(canvas_rect);
             let bg_pan = if bg_resp.dragged() { bg_resp.drag_delta() } else { egui::Vec2::ZERO };
             if bg_resp.clicked() { self.selected = None; }
             let scroll = ctx.input(|i| i.raw_scroll_delta.y);
@@ -1207,8 +1360,14 @@ impl eframe::App for App {
             let mut action: Option<Action> = None;
             let mut any_block_dragged = false;
             let mut dragging: Option<usize> = None;
+            // 拆卸请求：(链下标, 子积木路径, 子积木画布原点, 抓取偏移)
+            let mut detach_req: Option<(usize, Vec<u8>, egui::Pos2, egui::Vec2)> = None;
             let zoom = self.zoom;
             let pan = self.pan;
+            if self.detach_drag.is_some() {
+                any_block_dragged = true;
+                dragging = self.detach_drag;
+            }
             for i in 0..self.canvas.len() {
                 let (bx, by, bw, bh) = {
                     let b = &self.canvas[i];
@@ -1218,17 +1377,46 @@ impl eframe::App for App {
                 let rect = egui::Rect::from_min_size(pos, egui::vec2(bw * zoom, bh * zoom));
                 let resp = ui.interact(rect, egui::Id::new(("block", i)),
                     egui::Sense::click_and_drag());
-                if resp.clicked() || resp.drag_started() { self.selected = Some(i); }
-                if resp.drag_started() || resp.dragged() { dragging = Some(i); }
-                if resp.dragged() {
+                if self.detach_drag.is_none() && (resp.clicked() || resp.drag_started()) {
+                    self.selected = Some(i);
+                }
+                if self.detach_drag.is_none() && resp.drag_started() {
+                    // 按下位置命中非头部子积木 -> 拆卸其及后续链
+                    let press = ctx.input(|inp| inp.pointer.press_origin())
+                        .or_else(|| ctx.pointer_latest_pos());
+                    if let Some(press) = press {
+                        let point = ((press - canvas_rect.min - pan) / zoom).to_pos2();
+                        if let Some(path) = hit_path(&self.canvas[i],
+                            egui::pos2(bx, by), point, &mut Vec::new()) {
+                            if !path.is_empty() {
+                                let sub = egui::pos2(bx, by)
+                                    + path_origin(&self.canvas[i], &path).to_vec2();
+                                detach_req = Some((i, path, sub, point - sub));
+                            }
+                        }
+                    }
+                }
+                if self.detach_drag.is_none() && detach_req.is_none()
+                    && (resp.drag_started() || resp.dragged()) {
+                    dragging = Some(i);
+                }
+                if self.detach_drag.is_none() && detach_req.is_none() && resp.dragged() {
                     any_block_dragged = true;
                     self.canvas[i].x += resp.drag_delta().x / zoom;
                     self.canvas[i].y += resp.drag_delta().y / zoom;
                 }
-                if resp.secondary_clicked() {
-                    action = Some(Action::Delete(i));
+                if resp.secondary_clicked() && self.detach_drag.is_none() {
+                    // 右键弹出功能菜单（不再直接删除）
+                    if let Some(press) = ctx.pointer_latest_pos() {
+                        let point = ((press - canvas_rect.min - pan) / zoom).to_pos2();
+                        let path = hit_path(&self.canvas[i],
+                            egui::pos2(bx, by), point, &mut Vec::new())
+                            .unwrap_or_default();
+                        self.selected = Some(i);
+                        self.context_menu = Some((i, path, press));
+                    }
                 }
-                if resp.drag_stopped() {
+                if self.detach_drag.is_none() && resp.drag_stopped() {
                     if let Some(p) = ctx.pointer_latest_pos() {
                         if trash_rect.contains(p) {
                             action = Some(Action::Delete(i));
@@ -1262,6 +1450,75 @@ impl eframe::App for App {
                 }
                 let _ = (pos, rect, bw, bh);
             }
+            // 执行拆卸：子积木及后续链脱离父链，成为独立链手动跟随鼠标
+            if let Some((head, path, sub, grab)) = detach_req.take() {
+                self.snapshot();
+                let (parent_path, last) = path.split_at(path.len() - 1);
+                let taken = self.canvas[head].get_mut_path(parent_path).and_then(|parent| {
+                    match last[0] {
+                        0 => parent.next.take(),
+                        1 => parent.body.take(),
+                        _ => parent.input.take(),
+                    }
+                });
+                if let Some(mut block) = taken {
+                    block.x = sub.x;
+                    block.y = sub.y;
+                    self.canvas.push(*block);
+                    let idx = self.canvas.len() - 1;
+                    self.selected = Some(idx);
+                    self.detach_drag = Some(idx);
+                    self.detach_grab = grab;
+                    dragging = Some(idx);
+                    any_block_dragged = true;
+                    self.context_menu = None;
+                }
+            }
+            // 拆卸链手动跟随；松手时判定垃圾桶/重新吸附/独立放置
+            if let Some(idx) = self.detach_drag {
+                if idx < self.canvas.len() {
+                    if let Some(pointer) = ctx.pointer_latest_pos() {
+                        let point = ((pointer - canvas_rect.min - pan) / zoom).to_pos2();
+                        self.canvas[idx].x = point.x - self.detach_grab.x;
+                        self.canvas[idx].y = point.y - self.detach_grab.y;
+                    }
+                    ctx.request_repaint();
+                    if ctx.input(|inp| inp.pointer.primary_released()) {
+                        self.detach_drag = None;
+                        if let Some(pointer) = ctx.pointer_latest_pos() {
+                            if trash_rect.contains(pointer) {
+                                action = Some(Action::Delete(idx));
+                            } else {
+                                let drag_shape = self.canvas[idx].shape();
+                                let drag_pos = egui::pos2(
+                                    self.canvas[idx].x, self.canvas[idx].y);
+                                let mut targets = Vec::new();
+                                for (j, head) in self.canvas.iter().enumerate() {
+                                    if j == idx { continue; }
+                                    collect_targets(head, egui::pos2(head.x, head.y),
+                                                    j, &mut Vec::new(), &mut targets);
+                                }
+                                let want: &[SnapKind] = if drag_shape == Shape::Expr {
+                                    &[SnapKind::Input]
+                                } else {
+                                    &[SnapKind::Body, SnapKind::Next]
+                                };
+                                for kind in want {
+                                    if let Some(t) = targets.iter()
+                                        .find(|t| t.kind == *kind
+                                            && t.rect.expand(24.0).contains(drag_pos))
+                                        .cloned() {
+                                        action = Some(Action::Snap(idx, t));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.detach_drag = None;
+                }
+            }
             // 绘制顺序：拖拽中的链最后画，置于顶层不被遮挡
             let mut order: Vec<usize> = (0..self.canvas.len()).collect();
             if let Some(d) = dragging {
@@ -1293,7 +1550,7 @@ impl eframe::App for App {
                 }
             }
 
-            if !any_block_dragged { self.pan += bg_pan; }
+            if !any_block_dragged && self.flyout_drag.is_none() { self.pan += bg_pan; }
             match action {
                 Some(Action::Delete(i)) => {
                     self.snapshot();
@@ -1333,12 +1590,148 @@ impl eframe::App for App {
                 None => {}
             }
 
-            if self.canvas.is_empty() {
-                painter.text(canvas_rect.center(), egui::Align2::CENTER_CENTER,
-                    "点左侧分类添加积木；语句拖到积木下方拼接，拖进 C 形块内部嵌套，表达式拖到参数槽",
-                    egui::FontId::proportional(15.0), egui::Color32::GRAY);
-            }
         });
+
+
+        // 右键功能菜单（置顶层，点空白关闭）
+        if let Some((head, path, pos)) = self.context_menu.clone() {
+            if head >= self.canvas.len()
+                || self.canvas[head].get_path(&path).is_none() {
+                self.context_menu = None;
+            } else {
+                #[derive(Clone, Copy, PartialEq)]
+                enum MenuAction { Copy, Delete, Detach }
+                let mut menu_action: Option<MenuAction> = None;
+                let mut close = false;
+                let has_param = self.canvas[head].get_path(&path)
+                    .map(|b| (b.has_param() || b.shape() == Shape::Expr) && b.kind != "var_get")
+                    .unwrap_or(false);
+                let area = egui::Area::new(egui::Id::new("block_context_menu"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(pos)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_min_width(150.0);
+                            if ui.button("复制积木").clicked() {
+                                menu_action = Some(MenuAction::Copy);
+                                close = true;
+                            }
+                            if ui.button("删除积木").clicked() {
+                                menu_action = Some(MenuAction::Delete);
+                                close = true;
+                            }
+                            if !path.is_empty() && ui.button("拆卸/分离").clicked() {
+                                menu_action = Some(MenuAction::Detach);
+                                close = true;
+                            }
+                            if has_param {
+                                ui.separator();
+                                ui.label("参数编辑");
+                                if let Some(b) = self.canvas[head].get_mut_path(&path) {
+                                    ui.text_edit_singleline(&mut b.value);
+                                }
+                            }
+                        });
+                    });
+                // 点菜单外空白关闭
+                if ctx.input(|i| i.pointer.primary_clicked()) {
+                    if let Some(pointer) = ctx.pointer_latest_pos() {
+                        if !area.response.rect.contains(pointer) {
+                            close = true;
+                        }
+                    }
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+                match menu_action {
+                    Some(MenuAction::Copy) => {
+                        self.snapshot();
+                        if let Some(sub) = self.canvas[head].get_path(&path).cloned() {
+                            let origin = egui::pos2(self.canvas[head].x, self.canvas[head].y)
+                                + path_origin(&self.canvas[head], &path).to_vec2();
+                            let mut copy = sub;
+                            copy.x = origin.x + 30.0;
+                            copy.y = origin.y + 30.0;
+                            self.canvas.push(copy);
+                            self.selected = Some(self.canvas.len() - 1);
+                        }
+                    }
+                    Some(MenuAction::Delete) => {
+                        self.snapshot();
+                        if path.is_empty() {
+                            self.canvas.remove(head);
+                            self.selected = None;
+                        } else {
+                            let (parent_path, last) = path.split_at(path.len() - 1);
+                            if let Some(parent) =
+                                self.canvas[head].get_mut_path(parent_path) {
+                                match last[0] {
+                                    0 => { parent.next = None; }
+                                    1 => { parent.body = None; }
+                                    _ => { parent.input = None; }
+                                }
+                            }
+                            self.selected = Some(head);
+                        }
+                    }
+                    Some(MenuAction::Detach) => {
+                        self.snapshot();
+                        let origin = egui::pos2(self.canvas[head].x, self.canvas[head].y)
+                            + path_origin(&self.canvas[head], &path).to_vec2();
+                        let (parent_path, last) = path.split_at(path.len() - 1);
+                        let taken = self.canvas[head].get_mut_path(parent_path)
+                            .and_then(|parent| match last[0] {
+                                0 => parent.next.take(),
+                                1 => parent.body.take(),
+                                _ => parent.input.take(),
+                            });
+                        if let Some(mut block) = taken {
+                            block.x = origin.x + 24.0;
+                            block.y = origin.y + 24.0;
+                            self.canvas.push(*block);
+                            self.selected = Some(self.canvas.len() - 1);
+                        }
+                    }
+                    None => {}
+                }
+                if close {
+                    self.context_menu = None;
+                }
+            }
+        }
+
+        // 面板拖出生成：松手落在画布内才生成，面板内/画布外取消
+        if self.flyout_drag.is_some() {
+            let released = ctx.input(|i| i.pointer.primary_released());
+            let pointer = ctx.pointer_latest_pos();
+            if released {
+                if let (Some((block, grab)), Some(p), Some(rect)) =
+                    (self.flyout_drag.take(), pointer, self.canvas_rect) {
+                    if rect.contains(p) {
+                        let ghost_origin = p - grab * self.zoom;
+                        let pos = (ghost_origin - rect.min - self.pan) / self.zoom;
+                        self.snapshot();
+                        let mut nb = block;
+                        nb.x = pos.x;
+                        nb.y = pos.y;
+                        self.canvas.push(nb);
+                        self.selected = Some(self.canvas.len() - 1);
+                    }
+                } else {
+                    self.flyout_drag = None;
+                }
+            } else if let (Some((block, grab)), Some(p)) = (&self.flyout_drag, pointer) {
+                // 拖影置顶层跟随鼠标
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground, egui::Id::new("flyout_drag")));
+                let block = block.clone();
+                let grab = *grab;
+                draw_block(ctx, &mut self.tex_cache, &painter, &block,
+                    p - grab * self.zoom, self.zoom);
+                ctx.request_repaint();
+            }
+        }
     }
 }
 
