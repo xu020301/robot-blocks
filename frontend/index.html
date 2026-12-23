@@ -46,7 +46,11 @@
           background:#1c1c1e; color:#a7f3d0; border-radius:16px;
           font:13px/1.65 "SF Mono",Consolas,"Cascadia Code",monospace; }
   /* Blockly 工具箱 iOS 化 */
-  .blocklyToolboxDiv { background:transparent!important; border-right:none; padding:10px 8px; }
+  .blocklyToolboxDiv { background:rgba(255,255,255,.78)!important;
+                       backdrop-filter:blur(22px) saturate(180%); -webkit-backdrop-filter:blur(22px) saturate(180%);
+                       border-right:1px solid rgba(255,255,255,.7); padding:10px 8px; }
+  .blocklyFlyoutBackground { fill:rgba(255,255,255,.86)!important; }
+  .blocklyFlyout { backdrop-filter:blur(22px) saturate(180%); -webkit-backdrop-filter:blur(22px) saturate(180%); }
   .blocklyTreeRow { height:38px; line-height:38px; border-radius:10px; margin:2px 4px; padding:0 10px!important; }
   .blocklyTreeRow:active { transform:scale(.94)!important; transition-duration:.07s; }
   .blocklyTreeRow:hover { transform:scale(1.045); border-radius:14px;
@@ -68,7 +72,8 @@
   body.dark header p { color:#98989f; }
   body.dark .btn-ghost { background:rgba(255,255,255,.14); color:#f5f5f7; }
   body.dark #code { background:#000; }
-  body.dark .blocklyToolboxDiv { background:transparent!important; }
+  body.dark .blocklyToolboxDiv { background:rgba(28,28,30,.8)!important; border-right-color:rgba(255,255,255,.12); }
+  body.dark .blocklyFlyoutBackground { fill:rgba(36,36,38,.88)!important; }
   .blocklyTreeRow { text-align:center; will-change:transform; }
   .blocklyToolboxContents > div:nth-child(1) .blocklyTreeRow { background:#0a84ff; }
   .blocklyToolboxContents > div:nth-child(2) .blocklyTreeRow { background:#64d2ff; }
@@ -232,7 +237,7 @@ const iosTheme = Blockly.Theme.defineTheme('ios', {
   componentStyles: {
     workspaceBackgroundColour: 'transparent',
     toolboxBackgroundColour: 'transparent',
-    flyoutBackgroundColour: 'rgba(255,255,255,0.85)',
+    flyoutBackgroundColour: 'rgba(255,255,255,0.86)',
     scrollbarColour: 'rgba(118,118,128,0.4)',
     insertionMarkerColour: '#0a84ff',
   },
@@ -272,7 +277,7 @@ const darkTheme = Blockly.Theme.defineTheme('iosDark', {
   componentStyles: {
     workspaceBackgroundColour: 'transparent',
     toolboxBackgroundColour: 'transparent',
-    flyoutBackgroundColour: 'rgba(44,44,46,0.92)',
+    flyoutBackgroundColour: 'rgba(36,36,38,0.88)',
     scrollbarColour: 'rgba(255,255,255,0.35)',
     insertionMarkerColour: '#0a84ff',
   },
