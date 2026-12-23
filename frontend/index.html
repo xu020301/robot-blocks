@@ -47,13 +47,14 @@
   .blocklyToolboxDiv { background:rgba(255,255,255,.55)!important; backdrop-filter:blur(16px);
                        border-right:1px solid rgba(0,0,0,.05); padding:10px 6px; }
   .blocklyTreeRow { height:38px; line-height:38px; border-radius:10px; margin:2px 4px; padding:0 10px!important; }
-  .blocklyTreeRow:hover { background:rgba(118,118,128,.12)!important; }
+  .blocklyTreeRow:hover { transform:scale(1.045); border-radius:14px;
+                          box-shadow:0 5px 16px rgba(0,0,0,.18); }
   .blocklyTreeSelected { background:#0a84ff!important; }
   .blocklyTreeLabel { font-size:14px; font-weight:500; }
   .blocklyMainBackground { stroke:none!important; }
   .blocklyScrollbarHandle { fill:rgba(118,118,128,.4)!important; }
   /* 功能区模块：全填充背景，选中放大突出 */
-  .blocklyTreeRow { transition:all .18s ease; }
+  .blocklyTreeRow { transition:transform .22s cubic-bezier(.34,1.56,.64,1), box-shadow .18s ease, border-radius .18s ease; }
   .blocklyTreeRow .blocklyTreeLabel { color:#fff!important; font-weight:600; }
   .blocklyTreeSelected { transform:scale(1.07); box-shadow:0 6px 18px rgba(0,0,0,.22);
                          outline:2px solid rgba(255,255,255,.9); outline-offset:-2px; }
