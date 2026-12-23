@@ -145,7 +145,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("RobotBlocks");
-                ui.label("v0.02");
+                ui.label("v0.03");
                 if ui.button(if self.dark { "☀" } else { "🌙" }).clicked() {
                     self.dark = !self.dark;
                 }
@@ -293,5 +293,26 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("RobotBlocks", options,
-        Box::new(|_cc| Ok(Box::new(App::default()))))
+        Box::new(|cc| {
+            // 加载系统中文字体（egui 默认字体不含中文）
+            let mut fonts = egui::FontDefinitions::default();
+            for path in [
+                "C:\\Windows\\Fonts\\msyh.ttc",
+                "C:\\Windows\\Fonts\\simhei.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/System/Library/Fonts/PingFang.ttc",
+            ] {
+                if let Ok(data) = std::fs::read(path) {
+                    fonts.font_data.insert("cjk".into(),
+                        egui::FontData::from_owned(data).into());
+                    fonts.families.entry(egui::FontFamily::Proportional)
+                        .or_default().insert(0, "cjk".into());
+                    fonts.families.entry(egui::FontFamily::Monospace)
+                        .or_default().insert(0, "cjk".into());
+                    break;
+                }
+            }
+            cc.egui_ctx.set_fonts(fonts);
+            Ok(Box::new(App::default()))
+        }))
 }
