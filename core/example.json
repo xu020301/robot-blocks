@@ -1,1 +1,0 @@
-[{"inputs":{"TIMES":{"fields":{"NUM":"3"},"type":"math_number"}},"statements":{"DO":[{"fields":{"DIR":"forward"},"inputs":{"SPEED":{"fields":{"NUM":"80"},"type":"math_number"}},"type":"motor_move"},{"inputs":{"SEC":{"fields":{"NUM":"1"},"type":"math_number"}},"type":"time_sleep"},{"type":"motor_stop"}]},"type":"controls_repeat_ext"}]
