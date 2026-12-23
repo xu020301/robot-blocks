@@ -109,7 +109,7 @@
   body.dark #collapseBtn { background:rgba(255,255,255,.14); color:#f5f5f7; }
 
 
-  /* ===== v0.2.13 简约风 ===== */
+  /* ===== v0.3.0 简约风 ===== */
   body { background:#f5f5f7; color:#1d1d1f; }
   header, .card { background:#fff; border:1px solid #e5e5ea; border-radius:16px;
                   box-shadow:0 1px 3px rgba(0,0,0,.04); backdrop-filter:none; }
@@ -179,13 +179,60 @@
 
   /* 选中整串积木黄框高亮 */
   .stack-selected > .blocklyPath { stroke:#ffb340!important; stroke-width:3px!important; }
+
+  /* ===== v0.3 菜单/输出/终端 ===== */
+  .menuWrap { position:relative; }
+  .menu { display:none; position:absolute; top:calc(100% + 8px); left:0; z-index:50; min-width:190px;
+          background:#fff; border:1px solid #e5e5ea; border-radius:14px; padding:6px;
+          box-shadow:0 16px 40px rgba(0,0,0,.14); }
+  .menu.open { display:block; }
+  .menu button { display:block; width:100%; text-align:left; border:none; background:none; cursor:pointer;
+                 font:inherit; font-size:14px; padding:9px 12px; border-radius:9px; color:#1d1d1f; }
+  .menu button:hover { background:#f5f5f7; }
+  .menu hr { border:none; border-top:1px solid #e5e5ea; margin:5px 8px; }
+  body.dark .menu { background:#2c2c2e; border-color:#3a3a3c; }
+  body.dark .menu button { color:#f5f5f7; }
+  body.dark .menu button:hover { background:#3a3a3c; }
+  #side { display:flex; flex-direction:column; }
+  #code { flex:1.2; min-height:120px; }
+  #runBar { display:flex; gap:8px; padding:4px 14px 10px; }
+  #runBar .btn { padding:7px 14px; font-size:13px; }
+  #output { flex:1; min-height:90px; margin:0 14px 10px; padding:12px 14px; overflow:auto;
+            background:#0b1226; color:#a5f3fc; border-radius:12px; font-family:ui-monospace,Consolas,monospace;
+            font-size:13px; line-height:1.65; white-space:pre-wrap; }
+  #termRow { display:flex; align-items:center; gap:8px; margin:0 14px 14px; padding:8px 12px;
+             background:#f5f5f7; border:1px solid #e5e5ea; border-radius:10px;
+             font-family:ui-monospace,Consolas,monospace; }
+  #term { flex:1; border:none; outline:none; background:none; font:inherit; font-size:13px; color:#1d1d1f; }
+  body.dark #termRow { background:#2c2c2e; border-color:#3a3a3c; }
+  body.dark #term { color:#f5f5f7; }
+  #side.collapsed #runBar, #side.collapsed #output, #side.collapsed #termRow { display:none; }
 </style>
 </head>
 <body>
 <header>
   <div class="logo">R</div>
-  <div><h1>RobotBlocks<span id="ver">v0.2.13</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
+  <div><h1>RobotBlocks<span id="ver">v0.3.0</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
+  <div class="menuWrap"><button class="btn btn-ghost" id="fileBtn">文件 ▾</button>
+    <div class="menu" id="fileMenu">
+      <button data-act="new">新建</button>
+      <button data-act="open">打开…</button>
+      <button data-act="save">保存</button>
+      <button data-act="saveAs">另存为…</button>
+      <hr>
+      <button data-act="exportPy">导出代码 (.py)</button>
+      <button data-act="exportPng">导出积木图 (.png)</button>
+    </div></div>
+  <div class="menuWrap"><button class="btn btn-ghost" id="setBtn">设置 ▾</button>
+    <div class="menu" id="setMenu">
+      <button data-act="theme">深浅色切换</button>
+      <button data-act="grid">网格开关</button>
+      <button data-act="autosave">自动保存：开</button>
+      <hr>
+      <button data-act="about">关于 RobotBlocks</button>
+    </div></div>
   <div class="spacer"></div>
+  <input type="file" id="openFile" accept=".json,.rblocks" style="display:none">
   <div id="sizeSeg" title="积木大小">
     <button data-size="0.86">小</button><button data-size="1" class="on">中</button><button data-size="1.15">大</button>
   </div>
@@ -206,6 +253,13 @@
     <div class="head"><h3>代码预览</h3><span class="tag">MicroPython</span>
       <button id="collapseBtn" title="收缩/展开">›</button></div>
     <div id="code"></div>
+    <div id="runBar">
+      <button class="btn btn-primary" id="runBtn">▶ 试运行</button>
+      <button class="btn btn-ghost" id="stopBtn" disabled>■ 停止</button>
+      <button class="btn btn-ghost" id="clearOut">清空输出</button>
+    </div>
+    <div id="output" title="输出"></div>
+    <div id="termRow"><span>&gt;</span><input id="term" placeholder="命令终端：help / run / clear / code"></div>
   </div>
 </main>
 
@@ -376,7 +430,7 @@ function applyScale() {
   workspace.setScale(baseScale);
   const fly = workspace.getFlyout && workspace.getFlyout();
   // 子功能列表默认小尺寸：中档 0.66
-  if (fly && fly.getWorkspace) fly.getWorkspace().setScale(0.66 * (baseScale / 0.95));
+  if (fly && fly.getWorkspace) fly.getWorkspace().setScale(0.66);
 }
 document.getElementById('zoomIn').onclick = () => { baseScale = Math.min(2, baseScale * 1.2); applyScale(); };
 document.getElementById('zoomOut').onclick = () => { baseScale = Math.max(0.35, baseScale / 1.2); applyScale(); };
@@ -500,7 +554,7 @@ document.addEventListener('keydown', e => {
   });
   // 右键菜单：复制整串 / 删除整串
   const registry = Blockly.ContextMenuRegistry.registry;
-  ['blockDuplicate', 'blockDelete'].forEach(id => {
+  ['blockDuplicate', 'blockDelete', 'blockHelp'].forEach(id => {
     try { registry.unregister(id); } catch (_) {}
   });
   registry.register({
@@ -522,6 +576,127 @@ document.addEventListener('keydown', e => {
       chainOf(scope.block).reverse().forEach(b => { if (!b.disposed) b.dispose(false); });
     },
   });
+})();
+</script>
+
+<script>
+// ===== v0.3 文件/设置/试运行/终端 =====
+(function () {
+  const $ = id => document.getElementById(id);
+  let fileName = '未命名.rblocks', autosave = true;
+  function out(text) {
+    const el = $('output');
+    el.textContent += text + '\n';
+    el.scrollTop = el.scrollHeight;
+  }
+  // 菜单开关
+  [['fileBtn','fileMenu'], ['setBtn','setMenu']].forEach(([btn, menu]) => {
+    $(btn).onclick = e => {
+      e.stopPropagation();
+      document.querySelectorAll('.menu').forEach(m => { if (m.id !== menu) m.classList.remove('open'); });
+      $(menu).classList.toggle('open');
+    };
+  });
+  document.addEventListener('click', () =>
+    document.querySelectorAll('.menu').forEach(m => m.classList.remove('open')));
+  function download(name, blob) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+  function saveAs() {
+    const name = prompt('文件名', fileName);
+    if (!name) return;
+    fileName = name.endsWith('.rblocks') ? name : name + '.rblocks';
+    download(fileName, new Blob([JSON.stringify(
+      Blockly.serialization.workspaces.save(workspace), null, 2)], { type: 'application/json' }));
+    out('已保存 ' + fileName);
+  }
+  const actions = {
+    new() { if (confirm('新建会清空当前积木，继续？')) { workspace.clear(); fileName = '未命名.rblocks'; out('已新建'); } },
+    open() { $('openFile').click(); },
+    save() { saveAs(); },
+    saveAs,
+    exportPy() { download('main.py', new Blob([$('code').textContent], { type: 'text/plain' })); out('已导出 main.py'); },
+    exportPng() { out('导出积木图：开发中'); },
+    theme() { $('themeBtn').click(); },
+    grid() { out('网格开关：开发中'); },
+    autosave(btn) { autosave = !autosave; btn.textContent = '自动保存：' + (autosave ? '开' : '关'); },
+    about() { alert('RobotBlocks v0.3.0\n开源图形化机器人编程软件\nApache-2.0'); },
+  };
+  document.querySelectorAll('.menu button').forEach(btn => {
+    btn.onclick = () => actions[btn.dataset.act] && actions[btn.dataset.act](btn);
+  });
+  $('openFile').onchange = e => {
+    const f = e.target.files[0];
+    if (!f) return;
+    f.text().then(t => {
+      try {
+        Blockly.serialization.workspaces.load(JSON.parse(t), workspace);
+        fileName = f.name; out('已打开 ' + f.name);
+      } catch (_) { out('打开失败：文件格式不对'); }
+    });
+  };
+  // 自动保存到浏览器本地
+  setInterval(() => {
+    if (autosave) localStorage.setItem('robotblocks-autosave',
+      JSON.stringify(Blockly.serialization.workspaces.save(workspace)));
+  }, 5000);
+  // 试运行模拟器
+  let running = false;
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  async function execBlock(block) {
+    while (block && running) {
+      const t = block.type;
+      if (t === 'motor_move') out('🚗 小车' + block.getFieldValue('DIR') + ' 速度 ' + block.getFieldValue('SPEED'));
+      else if (t === 'motor_stop') out('🛑 小车停止');
+      else if (t === 'servo_angle') out('🦾 舵机转到 ' + block.getFieldValue('ANGLE') + '°');
+      else if (t === 'time_sleep') { const s = +block.getFieldValue('SEC') || 1; out('⏱ 等待 ' + s + ' 秒'); await sleep(Math.min(s, 5) * 1000); }
+      else if (t === 'controls_repeat_ext') {
+        const timesBlock = block.getInputTargetBlock('TIMES');
+        const times = timesBlock ? +timesBlock.getFieldValue('NUM') || 0 : 0;
+        for (let i = 0; i < times && running; i++) {
+          out('🔁 第 ' + (i + 1) + '/' + times + ' 次');
+          await execBlock(block.getInputTargetBlock('DO'));
+        }
+      } else if (t === 'controls_whileUntil' || t === 'controls_if') {
+        out('🔀 条件判断（模拟跳过内部）');
+        await execBlock(block.getInputTargetBlock('DO0') || block.getInputTargetBlock('DO'));
+      }
+      block = block.getNextBlock();
+      await sleep(260);
+    }
+  }
+  async function run() {
+    if (running) return;
+    const tops = workspace.getTopBlocks(true);
+    if (!tops.length) { out('没有积木，先拖几块进来'); return; }
+    running = true;
+    $('runBtn').disabled = true; $('stopBtn').disabled = false;
+    out('▶ 开始试运行');
+    for (const top of tops) await execBlock(top);
+    out(running ? '✅ 运行结束' : '■ 已停止');
+    running = false;
+    $('runBtn').disabled = false; $('stopBtn').disabled = true;
+  }
+  $('runBtn').onclick = run;
+  $('stopBtn').onclick = () => { running = false; };
+  $('clearOut').onclick = () => { $('output').textContent = ''; };
+  // 命令终端
+  $('term').addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    const cmd = e.target.value.trim();
+    e.target.value = '';
+    out('> ' + cmd);
+    if (cmd === 'help') out('命令：run 试运行 / stop 停止 / clear 清空 / code 查看代码 / save 保存');
+    else if (cmd === 'run') run();
+    else if (cmd === 'stop') running = false;
+    else if (cmd === 'clear') $('output').textContent = '';
+    else if (cmd === 'code') out($('code').textContent);
+    else if (cmd === 'save') saveAs();
+    else if (cmd) out('未知命令，输入 help 查看');
+  });
+  out('RobotBlocks v0.3.0 就绪，输入 help 查看终端命令');
 })();
 </script>
 </body>
