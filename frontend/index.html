@@ -109,7 +109,7 @@
   body.dark #collapseBtn { background:rgba(255,255,255,.14); color:#f5f5f7; }
 
 
-  /* ===== v0.3.0 简约风 ===== */
+  /* ===== v0.3.1 简约风 ===== */
   body { background:#f5f5f7; color:#1d1d1f; }
   header, .card { background:#fff; border:1px solid #e5e5ea; border-radius:16px;
                   box-shadow:0 1px 3px rgba(0,0,0,.04); backdrop-filter:none; }
@@ -207,12 +207,15 @@
   body.dark #termRow { background:#2c2c2e; border-color:#3a3a3c; }
   body.dark #term { color:#f5f5f7; }
   #side.collapsed #runBar, #side.collapsed #output, #side.collapsed #termRow { display:none; }
+
+  #editorCard.grid-on #blocklyDiv { background-image:radial-gradient(circle, rgba(120,120,140,.35) 1.2px, transparent 1.3px);
+                                     background-size:24px 24px; }
 </style>
 </head>
 <body>
 <header>
   <div class="logo">R</div>
-  <div><h1>RobotBlocks<span id="ver">v0.3.0</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
+  <div><h1>RobotBlocks<span id="ver">v0.3.1</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
   <div class="menuWrap"><button class="btn btn-ghost" id="fileBtn">文件 ▾</button>
     <div class="menu" id="fileMenu">
       <button data-act="new">新建</button>
@@ -225,9 +228,8 @@
     </div></div>
   <div class="menuWrap"><button class="btn btn-ghost" id="setBtn">设置 ▾</button>
     <div class="menu" id="setMenu">
-      <button data-act="theme">深浅色切换</button>
       <button data-act="grid">网格开关</button>
-      <button data-act="autosave">自动保存：开</button>
+      <button data-act="autosave">自动保存：关</button>
       <hr>
       <button data-act="about">关于 RobotBlocks</button>
     </div></div>
@@ -287,7 +289,8 @@
     <block type="math_arithmetic"></block>
   </category>
   <category name="时间" colour="#ff375f">
-    <block type="time_sleep"></block>
+    <block type="time_sleep"><value name="SEC"><block type="math_number"><field name="NUM">1</field></block></value></block>
+    <block type="time_sleep_ms"></block>
   </category>
 </xml>
 
@@ -311,6 +314,9 @@ Blockly.defineBlocksWithJsonArray([
   { type:'time_sleep', message0:'等待 %1 秒',
     args0:[{type:'input_value',name:'SEC',check:'Number'}],
     previousStatement:null, nextStatement:null, colour:'#ff375f' },
+  { type:'time_sleep_ms', message0:'等待 %1 毫秒',
+    args0:[{type:'field_number',name:'MS',value:1000,min:0}],
+    previousStatement:null, nextStatement:null, colour:'#ff375f' },
 ]);
 
 // 代码生成器：积木 -> MicroPython（正式版由 Rust 核心生成，逻辑一一对应）
@@ -328,6 +334,7 @@ py.forBlock['servo_angle'] = b => `servo[${b.getFieldValue('CH')}].angle(${val(b
 py.forBlock['ultrasonic'] = () => ['ultrasonic.distance_cm()', py.ORDER_ATOMIC];
 py.forBlock['line_sensor'] = b => [`line_sensor.${b.getFieldValue('SIDE')}_on_black()`, py.ORDER_ATOMIC];
 py.forBlock['time_sleep'] = b => `time.sleep(${val(b,'SEC','1')})\n`;
+py.forBlock['time_sleep_ms'] = b => `time.sleep_ms(${b.getFieldValue('MS')})\n`;
 py.forBlock['math_number'] = b => [String(b.getFieldValue('NUM')), py.ORDER_ATOMIC];
 py.forBlock['math_arithmetic'] = b => {
   const op = {ADD:'+',MINUS:'-',MULTIPLY:'*',DIVIDE:'/',POWER:'**'}[b.getFieldValue('OP')];
@@ -426,15 +433,19 @@ document.getElementById('themeBtn').onclick = () => { manualTheme = true; setDar
 
 <script>
 let baseScale = 0.95;
+let flyScale = 0.66;
 function applyScale() {
   workspace.setScale(baseScale);
   const fly = workspace.getFlyout && workspace.getFlyout();
-  // 子功能列表默认小尺寸：中档 0.66
-  if (fly && fly.getWorkspace) fly.getWorkspace().setScale(0.66);
+  if (fly && fly.getWorkspace) fly.getWorkspace().setScale(flyScale);
 }
-document.getElementById('zoomIn').onclick = () => { baseScale = Math.min(2, baseScale * 1.2); applyScale(); };
-document.getElementById('zoomOut').onclick = () => { baseScale = Math.max(0.35, baseScale / 1.2); applyScale(); };
-document.getElementById('zoomReset').onclick = () => { baseScale = 0.95; applyScale(); workspace.scrollCenter(); };
+function applyFlyScale() {
+  const fly = workspace.getFlyout && workspace.getFlyout();
+  if (fly && fly.getWorkspace) fly.getWorkspace().setScale(flyScale);
+}
+document.getElementById('zoomIn').onclick = () => { baseScale = Math.min(2, baseScale * 1.2); workspace.setScale(baseScale); };
+document.getElementById('zoomOut').onclick = () => { baseScale = Math.max(0.35, baseScale / 1.2); workspace.setScale(baseScale); };
+document.getElementById('zoomReset').onclick = () => { baseScale = 0.95; workspace.setScale(baseScale); workspace.scrollCenter(); };
 document.getElementById('trashBtn').onclick = () => {
   if (workspace.getAllBlocks(false).length && confirm('清空所有积木？')) workspace.clear();
 };
@@ -442,8 +453,9 @@ document.querySelectorAll('#sizeSeg button').forEach(btn => {
   btn.onclick = () => {
     document.querySelectorAll('#sizeSeg button').forEach(b => b.classList.remove('on'));
     btn.classList.add('on');
-    baseScale = 0.95 * parseFloat(btn.dataset.size);
-    applyScale();
+    flyScale = 0.66 * parseFloat(btn.dataset.size);
+    applyFlyScale();
+    saveSettings({ size: btn.dataset.size });
   };
 });
 applyScale();
@@ -580,10 +592,21 @@ document.addEventListener('keydown', e => {
 </script>
 
 <script>
+// 设置记忆（localStorage）
+window.saveSettings = function (patch) {
+  try {
+    const cur = JSON.parse(localStorage.getItem('robotblocks-settings') || '{}');
+    localStorage.setItem('robotblocks-settings', JSON.stringify({ ...cur, ...patch }));
+  } catch (_) {}
+};
+window.loadSettings = function () {
+  try { return JSON.parse(localStorage.getItem('robotblocks-settings') || '{}'); }
+  catch (_) { return {}; }
+};
 // ===== v0.3 文件/设置/试运行/终端 =====
 (function () {
   const $ = id => document.getElementById(id);
-  let fileName = '未命名.rblocks', autosave = true;
+  let fileName = '未命名.rblocks', autosave = false;
   function out(text) {
     const el = $('output');
     el.textContent += text + '\n';
@@ -619,10 +642,14 @@ document.addEventListener('keydown', e => {
     saveAs,
     exportPy() { download('main.py', new Blob([$('code').textContent], { type: 'text/plain' })); out('已导出 main.py'); },
     exportPng() { out('导出积木图：开发中'); },
-    theme() { $('themeBtn').click(); },
-    grid() { out('网格开关：开发中'); },
-    autosave(btn) { autosave = !autosave; btn.textContent = '自动保存：' + (autosave ? '开' : '关'); },
-    about() { alert('RobotBlocks v0.3.0\n开源图形化机器人编程软件\nApache-2.0'); },
+    grid() {
+      const card = document.getElementById('editorCard');
+      const on = card.classList.toggle('grid-on');
+      saveSettings({ grid: on });
+      out('网格' + (on ? '开' : '关'));
+    },
+    autosave(btn) { autosave = !autosave; btn.textContent = '自动保存：' + (autosave ? '开' : '关'); saveSettings({ autosave }); },
+    about() { alert('RobotBlocks v0.3.1\n开源图形化机器人编程软件\nApache-2.0'); },
   };
   document.querySelectorAll('.menu button').forEach(btn => {
     btn.onclick = () => actions[btn.dataset.act] && actions[btn.dataset.act](btn);
@@ -651,7 +678,8 @@ document.addEventListener('keydown', e => {
       if (t === 'motor_move') out('🚗 小车' + block.getFieldValue('DIR') + ' 速度 ' + block.getFieldValue('SPEED'));
       else if (t === 'motor_stop') out('🛑 小车停止');
       else if (t === 'servo_angle') out('🦾 舵机转到 ' + block.getFieldValue('ANGLE') + '°');
-      else if (t === 'time_sleep') { const s = +block.getFieldValue('SEC') || 1; out('⏱ 等待 ' + s + ' 秒'); await sleep(Math.min(s, 5) * 1000); }
+      else if (t === 'time_sleep') { const tb = block.getInputTargetBlock('SEC'); const s = tb ? +tb.getFieldValue('NUM') || 1 : 1; out('⏱ 等待 ' + s + ' 秒'); await sleep(Math.min(s, 5) * 1000); }
+      else if (t === 'time_sleep_ms') { const ms = +block.getFieldValue('MS') || 1000; out('⏱ 等待 ' + ms + ' 毫秒'); await sleep(Math.min(ms, 5000)); }
       else if (t === 'controls_repeat_ext') {
         const timesBlock = block.getInputTargetBlock('TIMES');
         const times = timesBlock ? +timesBlock.getFieldValue('NUM') || 0 : 0;
@@ -696,7 +724,15 @@ document.addEventListener('keydown', e => {
     else if (cmd === 'save') saveAs();
     else if (cmd) out('未知命令，输入 help 查看');
   });
-  out('RobotBlocks v0.3.0 就绪，输入 help 查看终端命令');
+  const saved = loadSettings();
+  if (saved.autosave) { autosave = true;
+    document.querySelector('[data-act=autosave]').textContent = '自动保存：开'; }
+  if (saved.grid) document.getElementById('editorCard').classList.add('grid-on');
+  if (saved.size) {
+    const b = document.querySelector(`#sizeSeg button[data-size="${saved.size}"]`);
+    if (b) b.click();
+  }
+  out('RobotBlocks v0.3.1 就绪，输入 help 查看终端命令');
 })();
 </script>
 </body>
