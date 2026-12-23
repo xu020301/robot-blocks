@@ -3,6 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <title>RobotBlocks</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;600;700&family=ZCOOL+KuaiLe&display=swap" rel="stylesheet">
 <script src="https://unpkg.com/blockly@11.2.2/blockly_compressed.js"></script>
 <script src="https://unpkg.com/blockly@11.2.2/blocks_compressed.js"></script>
 <script src="https://unpkg.com/blockly@11.2.2/msg/zh-hans.js"></script>
@@ -10,7 +12,7 @@
   /* iOS 设计语言：毛玻璃、圆角、系统字体、柔和阴影、克制的色彩 */
   * { box-sizing: border-box; }
   body { margin:0; height:100vh; display:flex; flex-direction:column; overflow:hidden;
-         font-family:-apple-system,"SF Pro Display","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+         font-family:"Baloo 2","ZCOOL KuaiLe","YouYuan","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
          background:linear-gradient(160deg,#eef2ff 0%,#f5f5f7 45%,#fdf2f8 100%); color:#1d1d1f; }
   header { margin:14px 16px 0; padding:12px 18px; display:flex; align-items:center; gap:14px;
            background:rgba(255,255,255,.65); backdrop-filter:blur(20px) saturate(180%);
@@ -67,7 +69,8 @@
   body.dark .btn-ghost { background:rgba(255,255,255,.14); color:#f5f5f7; }
   body.dark #code { background:#000; }
   body.dark .blocklyToolboxDiv { background:rgba(28,28,30,.55)!important; }
-  .blocklyTreeLabel { display:block; text-align:center; width:100%; }
+  .blocklyTreeRow { text-align:center; }
+  .blocklyTreeLabel { display:inline-block; text-align:center; }
   #controls { position:absolute; right:16px; bottom:16px; display:flex; flex-direction:column; gap:8px; z-index:10; }
   .ctl { width:42px; height:42px; border-radius:14px; border:1px solid rgba(255,255,255,.85);
          background:rgba(255,255,255,.72); backdrop-filter:blur(16px) saturate(180%);
@@ -99,7 +102,7 @@
   <div><h1>RobotBlocks</h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
   <div class="spacer"></div>
   <div id="sizeSeg" title="积木大小">
-    <button data-size="0.75">小</button><button data-size="1" class="on">中</button><button data-size="1.3">大</button>
+    <button data-size="0.86">小</button><button data-size="1" class="on">中</button><button data-size="1.15">大</button>
   </div>
   <button class="btn btn-ghost" id="themeBtn" title="切换黑白模式">🌙 深色</button>
   <button class="btn btn-ghost" disabled title="后续版本">连接硬件</button>
@@ -218,7 +221,7 @@ const iosTheme = Blockly.Theme.defineTheme('ios', {
     scrollbarColour: 'rgba(118,118,128,0.4)',
     insertionMarkerColour: '#0a84ff',
   },
-  fontStyle: { family: '-apple-system,"PingFang SC","Microsoft YaHei",sans-serif', weight: '500', size: 13 },
+  fontStyle: { family: '"Baloo 2","ZCOOL KuaiLe","YouYuan","PingFang SC",sans-serif', weight: '500', size: 14 },
 });
 
 const workspace = Blockly.inject('blocklyDiv', {
@@ -259,16 +262,20 @@ const darkTheme = Blockly.Theme.defineTheme('iosDark', {
     scrollbarColour: 'rgba(255,255,255,0.35)',
     insertionMarkerColour: '#0a84ff',
   },
-  fontStyle: { family: '-apple-system,"PingFang SC","Microsoft YaHei",sans-serif', weight: '500', size: 13 },
+  fontStyle: { family: '"Baloo 2","ZCOOL KuaiLe","YouYuan","PingFang SC",sans-serif', weight: '500', size: 14 },
 });
-let dark = false;
-document.getElementById('themeBtn').onclick = () => {
-  dark = !dark;
+let dark = false, manualTheme = false;
+function setDark(v) {
+  dark = v;
   document.body.classList.toggle('dark', dark);
   workspace.setTheme(dark ? darkTheme : iosTheme);
   document.getElementById('themeBtn').textContent = dark ? '☀️ 浅色' : '🌙 深色';
   paintCategories();
-};
+}
+const sysDark = window.matchMedia('(prefers-color-scheme: dark)');
+setDark(sysDark.matches);
+sysDark.addEventListener('change', e => { if (!manualTheme) setDark(e.matches); });
+document.getElementById('themeBtn').onclick = () => { manualTheme = true; setDark(!dark); };
 </script>
 
 <script>
