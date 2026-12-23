@@ -109,7 +109,7 @@
   body.dark #collapseBtn { background:rgba(255,255,255,.14); color:#f5f5f7; }
 
 
-  /* ===== v0.3.8 简约风 ===== */
+  /* ===== v0.3.9 简约风 ===== */
   body { background:#f5f5f7; color:#1d1d1f; }
   header, .card { background:#fff; border:1px solid #e5e5ea; border-radius:16px;
                   box-shadow:0 1px 3px rgba(0,0,0,.04); backdrop-filter:none; }
@@ -239,7 +239,7 @@
 <body>
 <header>
   <div class="logo">R</div>
-  <div><h1>RobotBlocks<span id="ver">v0.3.8</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
+  <div><h1>RobotBlocks<span id="ver">v0.3.9</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
   <div class="menuWrap"><button class="btn btn-ghost" id="fileBtn">文件 ▾</button>
     <div class="menu" id="fileMenu">
       <button data-act="new">新建</button>
@@ -492,7 +492,7 @@ function applyScale() {
 }
 function applyFlyScale() {
   const fly = workspace.getFlyout && workspace.getFlyout();
-  if (fly && fly.getWorkspace) fly.getWorkspace().setScale(flyScale);
+  if (fly) fly.setScale(flyScale);
 }
 // 重写飞出面板缩放：Blockly 底层在画布 zoom 时调用 flyout.setScale(主画布比例)，
 // 这里拦截该调用，子功能大小只认档位 flyScale，画板怎么缩放都不变。
@@ -507,51 +507,6 @@ function applyFlyScale() {
     flyWs.setScale = () => origWsSetScale(flyScale);
   }
   origSetScale(flyScale);
-})();
-document.getElementById('zoomIn').onclick = () => { baseScale = Math.min(2, baseScale * 1.2); workspace.setScale(baseScale); };
-document.getElementById('zoomOut').onclick = () => { baseScale = Math.max(0.35, baseScale / 1.2); workspace.setScale(baseScale); };
-document.getElementById('zoomReset').onclick = () => { baseScale = 0.95; workspace.setScale(baseScale); workspace.scrollCenter(); };
-document.getElementById('trashBtn').onclick = () => {
-  if (workspace.getAllBlocks(false).length && confirm('清空所有积木？')) workspace.clear();
-};
-document.querySelectorAll('#sizeSeg button').forEach(btn => {
-  btn.onclick = () => {
-    document.querySelectorAll('#sizeSeg button').forEach(b => b.classList.remove('on'));
-    btn.classList.add('on');
-    flyScale = 0.66 * parseFloat(btn.dataset.size);
-    applyFlyScale();
-    saveSettings({ size: btn.dataset.size });
-  };
-});
-applyScale();
-const side = document.getElementById('side');
-const collapseBtn = document.getElementById('collapseBtn');
-function toggleSide() {
-  side.classList.toggle('collapsed');
-  collapseBtn.textContent = side.classList.contains('collapsed') ? '‹' : '›';
-  const t0 = performance.now();
-  (function frame(t) {
-    Blockly.svgResize(workspace);
-    if (t - t0 < 360) requestAnimationFrame(frame);
-  })(t0);
-}
-collapseBtn.onclick = e => { e.stopPropagation(); toggleSide(); };
-side.onclick = () => { if (side.classList.contains('collapsed')) toggleSide(); };
-</script>
-
-<script>
-// 拖积木到垃圾桶上松手删除
-(function () {
-  const trash = document.getElementById('trashBtn');
-  let mouse = { x: -1, y: -1 }, draggingId = null;
-  document.addEventListener('pointermove', e => {
-    mouse = { x: e.clientX, y: e.clientY };
-    if (draggingId) {
-      const r = trash.getBoundingClientRect();
-      const hot = mouse.x >= r.left - 14 && mouse.x <= r.right + 14 &&
-                  mouse.y >= r.top - 14 && mouse.y <= r.bottom + 14;
-      trash.classList.toggle('hot', hot);
-    }
   });
   workspace.addChangeListener(e => {
     if (e.type === Blockly.Events.BLOCK_DRAG) {
@@ -708,7 +663,7 @@ window.loadSettings = function () {
     exportPy() { download('main.py', new Blob([$('code').textContent], { type: 'text/plain' })); out('已导出 main.py'); },
     exportPng() { out('导出积木图：开发中'); },
     autosave(btn) { autosave = !autosave; btn.textContent = '自动保存：' + (autosave ? '开' : '关'); saveSettings({ autosave }); },
-    about() { alert('RobotBlocks v0.3.8\n开源图形化机器人编程软件\nApache-2.0'); },
+    about() { alert('RobotBlocks v0.3.9\n开源图形化机器人编程软件\nApache-2.0'); },
   };
   document.querySelectorAll('.menu button').forEach(btn => {
     btn.onclick = () => actions[btn.dataset.act] && actions[btn.dataset.act](btn);
@@ -843,13 +798,19 @@ window.loadSettings = function () {
     const cmd = e.target.value.trim();
     e.target.value = '';
     out('> ' + cmd);
-    if (cmd === 'help') out('命令：run 试运行 / stop 停止 / clear 清空 / code 查看代码 / save 保存');
+    if (cmd === 'help') out('命令：run 试运行 / stop 停止 / clear 清空 / code 查看代码 / save 保存' + (window.__TAURI__ ? ' / 其他输入走系统终端' : ''));
     else if (cmd === 'run') run();
     else if (cmd === 'stop') running = false;
     else if (cmd === 'clear') $('output').textContent = '';
     else if (cmd === 'code') out($('code').textContent);
     else if (cmd === 'save') saveAs();
-    else if (cmd) out('未知命令，输入 help 查看');
+    else if (cmd && window.__TAURI__) {
+      // 桌面版：真终端，命令交给 Rust 在系统 shell 执行
+      window.__TAURI__.core.invoke('run_shell', { cmd })
+        .then(r => { if (r) out(r); })
+        .catch(err => out('终端错误：' + err));
+    }
+    else if (cmd) out('网页版终端只有内置命令；真终端（系统命令）在桌面版可用，输入 help 查看');
   });
   const saved = loadSettings();
   if (saved.autosave) { autosave = true;
@@ -858,7 +819,7 @@ window.loadSettings = function () {
     const b = document.querySelector(`#sizeSeg button[data-size="${saved.size}"]`);
     if (b) b.click();
   }
-  out('RobotBlocks v0.3.8 就绪，输入 help 查看终端命令');
+  out('RobotBlocks v0.3.9 就绪，输入 help 查看终端命令');
 })();
 </script>
 
