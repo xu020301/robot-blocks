@@ -145,7 +145,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("RobotBlocks");
-                ui.label("v0.01");
+                ui.label("v0.02");
                 if ui.button(if self.dark { "☀" } else { "🌙" }).clicked() {
                     self.dark = !self.dark;
                 }
@@ -210,7 +210,7 @@ impl eframe::App for App {
                     let btn = egui::Button::new(
                         egui::RichText::new(format!("{} {}", b.label, b.value))
                             .color(egui::Color32::WHITE))
-                        .fill(colour).corner_radius(10.0);
+                        .fill(colour).rounding(10.0);
                     if ui.add_sized([200.0, 40.0], btn).clicked() {
                         let mut nb = b.clone();
                         nb.x = 60.0;
