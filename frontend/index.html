@@ -303,8 +303,8 @@ let baseScale = 0.95;
 function applyScale() {
   workspace.setScale(baseScale);
   const fly = workspace.getFlyout && workspace.getFlyout();
-  // 子功能区以默认小尺寸为中间档：中=0.78，小/大按比例增减
-  if (fly && fly.getWorkspace) fly.getWorkspace().setScale(0.78 * (baseScale / 0.95));
+  // 子功能区以默认小尺寸为中间档：中=0.66，小/大按比例增减
+  if (fly && fly.getWorkspace) fly.getWorkspace().setScale(0.66 * (baseScale / 0.95));
 }
 document.getElementById('zoomIn').onclick = () => { baseScale = Math.min(2, baseScale * 1.2); applyScale(); };
 document.getElementById('zoomOut').onclick = () => { baseScale = Math.max(0.35, baseScale / 1.2); applyScale(); };
