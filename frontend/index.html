@@ -80,7 +80,8 @@
   .blocklyToolboxContents > div:nth-child(2) .blocklyTreeRow { background:#64d2ff; }
   .blocklyToolboxContents > div:nth-child(3) .blocklyTreeRow { background:#ff9f0a; }
   .blocklyToolboxContents > div:nth-child(4) .blocklyTreeRow { background:#5e5ce6; }
-  .blocklyToolboxContents > div:nth-child(5) .blocklyTreeRow { background:#30d158; }
+  .blocklyToolboxContents > div:nth-child(5) .blocklyTreeRow { background:#ff375f; }
+  .blocklyToolboxContents > div:nth-child(6) .blocklyTreeRow { background:#30d158; }
   .blocklyToolboxContents > div:nth-child(6) .blocklyTreeRow { background:#ff375f; }
   .blocklyTreeLabel { text-align:center; margin:0; padding:0; }
   #controls { position:absolute; right:16px; bottom:16px; display:flex; flex-direction:column; gap:8px; z-index:10; }
@@ -109,7 +110,7 @@
   body.dark #collapseBtn { background:rgba(255,255,255,.14); color:#f5f5f7; }
 
 
-  /* ===== v0.3.3 简约风 ===== */
+  /* ===== v0.3.4 简约风 ===== */
   body { background:#f5f5f7; color:#1d1d1f; }
   header, .card { background:#fff; border:1px solid #e5e5ea; border-radius:16px;
                   box-shadow:0 1px 3px rgba(0,0,0,.04); backdrop-filter:none; }
@@ -213,7 +214,7 @@
 <body>
 <header>
   <div class="logo">R</div>
-  <div><h1>RobotBlocks<span id="ver">v0.3.3</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
+  <div><h1>RobotBlocks<span id="ver">v0.3.4</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
   <div class="menuWrap"><button class="btn btn-ghost" id="fileBtn">文件 ▾</button>
     <div class="menu" id="fileMenu">
       <button data-act="new">新建</button>
@@ -291,6 +292,7 @@
     <block type="controls_whileUntil"></block>
     <block type="controls_flow_statements"></block>
   </category>
+  <category name="变量" colour="#ff375f" custom="VARIABLE"></category>
   <category name="数学" colour="#30d158">
     <block type="math_number"><field name="NUM">50</field></block>
     <block type="math_arithmetic"></block>
@@ -365,6 +367,9 @@ py.forBlock['line_sensor'] = b => [`line_sensor.${b.getFieldValue('SIDE')}_on_bl
 py.forBlock['time_wait'] = b => b.getFieldValue('UNIT') === 'ms'
   ? `time.sleep_ms(${b.getFieldValue('VAL')})\n`
   : `time.sleep(${b.getFieldValue('VAL')})\n`;
+py.forBlock['variables_get'] = b => [b.getField('VAR').getText(), py.ORDER_ATOMIC];
+py.forBlock['variables_set'] = b => `${b.getField('VAR').getText()} = ${val(b,'VALUE','0')}\n`;
+py.forBlock['math_change'] = b => `${b.getField('VAR').getText()} += ${val(b,'DELTA','1')}\n`;
 py.forBlock['math_number'] = b => [String(b.getFieldValue('NUM')), py.ORDER_ATOMIC];
 py.forBlock['math_arithmetic'] = b => {
   const op = {ADD:'+',MINUS:'-',MULTIPLY:'*',DIVIDE:'/',POWER:'**'}[b.getFieldValue('OP')];
@@ -395,7 +400,7 @@ const iosTheme = Blockly.Theme.defineTheme('ios', {
     loop_blocks: { colourPrimary: '#5e5ce6' },
     math_blocks: { colourPrimary: '#30d158' },
     text_blocks: { colourPrimary: '#ff375f' },
-    variable_blocks: { colourPrimary: '#ff9f0a' },
+    variable_blocks: { colourPrimary: '#ff375f' },
     procedure_blocks: { colourPrimary: '#5e5ce6' },
   },
   componentStyles: {
@@ -435,7 +440,7 @@ const darkTheme = Blockly.Theme.defineTheme('iosDark', {
     loop_blocks: { colourPrimary: '#5e5ce6' },
     math_blocks: { colourPrimary: '#30d158' },
     text_blocks: { colourPrimary: '#ff375f' },
-    variable_blocks: { colourPrimary: '#ff9f0a' },
+    variable_blocks: { colourPrimary: '#ff375f' },
     procedure_blocks: { colourPrimary: '#5e5ce6' },
   },
   componentStyles: {
@@ -679,7 +684,7 @@ window.loadSettings = function () {
     exportPy() { download('main.py', new Blob([$('code').textContent], { type: 'text/plain' })); out('已导出 main.py'); },
     exportPng() { out('导出积木图：开发中'); },
     autosave(btn) { autosave = !autosave; btn.textContent = '自动保存：' + (autosave ? '开' : '关'); saveSettings({ autosave }); },
-    about() { alert('RobotBlocks v0.3.3\n开源图形化机器人编程软件\nApache-2.0'); },
+    about() { alert('RobotBlocks v0.3.4\n开源图形化机器人编程软件\nApache-2.0'); },
   };
   document.querySelectorAll('.menu button').forEach(btn => {
     btn.onclick = () => actions[btn.dataset.act] && actions[btn.dataset.act](btn);
@@ -829,7 +834,7 @@ window.loadSettings = function () {
     const b = document.querySelector(`#sizeSeg button[data-size="${saved.size}"]`);
     if (b) b.click();
   }
-  out('RobotBlocks v0.3.3 就绪，输入 help 查看终端命令');
+  out('RobotBlocks v0.3.4 就绪，输入 help 查看终端命令');
 })();
 </script>
 </body>
