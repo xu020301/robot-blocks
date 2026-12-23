@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.16
+//! RobotBlocks 全 Rust 原生版 v0.17
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -293,7 +293,6 @@ fn categories() -> Vec<Category> {
     vec![
         Category { name: "硬件", colour: m, sections: vec![] },
         Category { name: "感知", colour: s, sections: vec![] },
-        ]},
         Category { name: "逻辑", colour: l, sections: vec![
             Section { title: "条件判断", blocks: vec![
                 Block::new("if", "如果", l, "A < 10"),
@@ -649,7 +648,7 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self { cats: categories(), selected_cat: None, canvas: vec![],
-               output: vec!["RobotBlocks v0.16 就绪".into()], dark: false,
+               output: vec!["RobotBlocks v0.17 就绪".into()], dark: false,
                undo_stack: vec![], term_input: String::new(), tex_cache: HashMap::new(),
                selected: None, zoom: 1.0, pan: egui::Vec2::ZERO,
                cat_springs: vec![Spring::new(1.0); 5],
@@ -709,7 +708,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("RobotBlocks");
-                ui.label("v0.16");
+                ui.label("v0.17");
                 ui.separator();
                 if spring_button(ui, &mut self.press_springs, "试运行", dt) { self.trial_run(); }
                 if spring_button(ui, &mut self.press_springs, "撤回", dt) {
