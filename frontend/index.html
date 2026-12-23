@@ -48,16 +48,17 @@
   /* Blockly 工具箱 iOS 化 */
   .blocklyToolboxDiv { background:transparent!important; border-right:none; padding:10px 8px; }
   .blocklyTreeRow { height:38px; line-height:38px; border-radius:10px; margin:2px 4px; padding:0 10px!important; }
+  .blocklyTreeRow:active { transform:scale(.94)!important; transition-duration:.07s; }
   .blocklyTreeRow:hover { transform:scale(1.045); border-radius:14px;
                           box-shadow:0 5px 16px rgba(0,0,0,.18); }
-  .blocklyTreeSelected { background:#0a84ff!important; }
+
   .blocklyTreeLabel { font-size:14px; font-weight:500; }
   .blocklyMainBackground { stroke:none!important; }
   .blocklyScrollbarHandle { fill:rgba(118,118,128,.4)!important; }
   /* 功能区模块：全填充背景，选中放大突出 */
   .blocklyTreeRow { transition:transform .22s cubic-bezier(.34,1.56,.64,1), box-shadow .18s ease, border-radius .18s ease; }
   .blocklyTreeRow .blocklyTreeLabel { color:#fff!important; font-weight:600; }
-  .blocklyTreeSelected { transform:scale(1.13); box-shadow:0 8px 22px rgba(0,0,0,.25);
+  .blocklyTreeSelected { transform:scale(1.13)!important; box-shadow:0 8px 22px rgba(0,0,0,.25);
                          outline:2px solid rgba(255,255,255,.9); outline-offset:-2px; }
   .blocklyTreeSelected .blocklyTreeLabel { font-size:15.5px; }
   /* 深色模式 */
@@ -70,10 +71,10 @@
   body.dark .blocklyToolboxDiv { background:transparent!important; }
   .blocklyTreeRow { text-align:center; will-change:transform; }
   .blocklyToolboxContents > div:nth-child(1) .blocklyTreeRow { background:#0a84ff; }
-  .blocklyToolboxContents > div:nth-child(2) .blocklyTreeRow { background:#30d158; }
+  .blocklyToolboxContents > div:nth-child(2) .blocklyTreeRow { background:#64d2ff; }
   .blocklyToolboxContents > div:nth-child(3) .blocklyTreeRow { background:#ff9f0a; }
   .blocklyToolboxContents > div:nth-child(4) .blocklyTreeRow { background:#5e5ce6; }
-  .blocklyToolboxContents > div:nth-child(5) .blocklyTreeRow { background:#64d2ff; }
+  .blocklyToolboxContents > div:nth-child(5) .blocklyTreeRow { background:#30d158; }
   .blocklyToolboxContents > div:nth-child(6) .blocklyTreeRow { background:#ff375f; }
   .blocklyTreeLabel { display:inline-block; text-align:center; }
   #controls { position:absolute; right:16px; bottom:16px; display:flex; flex-direction:column; gap:8px; z-index:10; }
@@ -136,7 +137,7 @@
     <block type="motor_stop"></block>
     <block type="servo_angle"></block>
   </category>
-  <category name="感知" colour="#30d158">
+  <category name="感知" colour="#64d2ff">
     <block type="ultrasonic"></block>
     <block type="line_sensor"></block>
   </category>
@@ -146,10 +147,10 @@
     <block type="logic_boolean"></block>
   </category>
   <category name="循环" colour="#5e5ce6">
-    <block type="controls_repeat_ext"><value name="TIMES"><shadow type="math_number"><field name="NUM">10</field></shadow></value></block>
+    <block type="controls_repeat_ext"><value name="TIMES"><block type="math_number"><field name="NUM">10</field></block></value></block>
     <block type="controls_whileUntil"></block>
   </category>
-  <category name="数学" colour="#64d2ff">
+  <category name="数学" colour="#30d158">
     <block type="math_number"><field name="NUM">50</field></block>
     <block type="math_arithmetic"></block>
   </category>
@@ -171,10 +172,10 @@ Blockly.defineBlocksWithJsonArray([
     args0:[{type:'field_number',name:'CH',value:0,min:0,max:15},
            {type:'input_value',name:'ANGLE',check:'Number'}],
     previousStatement:null, nextStatement:null, colour:'#0a84ff' },
-  { type:'ultrasonic', message0:'超声波距离(cm)', output:'Number', colour:'#30d158' },
+  { type:'ultrasonic', message0:'超声波距离(cm)', output:'Number', colour:'#64d2ff' },
   { type:'line_sensor', message0:'巡线传感器 %1 在黑线上',
     args0:[{type:'field_dropdown',name:'SIDE',options:[['左','left'],['右','right']]}],
-    output:'Boolean', colour:'#30d158' },
+    output:'Boolean', colour:'#64d2ff' },
   { type:'time_sleep', message0:'等待 %1 秒',
     args0:[{type:'input_value',name:'SEC',check:'Number'}],
     previousStatement:null, nextStatement:null, colour:'#ff375f' },
@@ -223,7 +224,7 @@ const iosTheme = Blockly.Theme.defineTheme('ios', {
   blockStyles: {
     logic_blocks: { colourPrimary: '#ff9f0a' },
     loop_blocks: { colourPrimary: '#5e5ce6' },
-    math_blocks: { colourPrimary: '#64d2ff' },
+    math_blocks: { colourPrimary: '#30d158' },
     text_blocks: { colourPrimary: '#ff375f' },
     variable_blocks: { colourPrimary: '#ff9f0a' },
     procedure_blocks: { colourPrimary: '#5e5ce6' },
@@ -263,7 +264,7 @@ const darkTheme = Blockly.Theme.defineTheme('iosDark', {
   blockStyles: {
     logic_blocks: { colourPrimary: '#ff9f0a' },
     loop_blocks: { colourPrimary: '#5e5ce6' },
-    math_blocks: { colourPrimary: '#64d2ff' },
+    math_blocks: { colourPrimary: '#30d158' },
     text_blocks: { colourPrimary: '#ff375f' },
     variable_blocks: { colourPrimary: '#ff9f0a' },
     procedure_blocks: { colourPrimary: '#5e5ce6' },
