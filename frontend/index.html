@@ -107,6 +107,45 @@
                  cursor:pointer; font-size:14px; color:#6e6e73; display:grid; place-items:center; transition:all .2s; margin-left:8px; }
   #collapseBtn:hover { transform:scale(1.12); }
   body.dark #collapseBtn { background:rgba(255,255,255,.14); color:#f5f5f7; }
+
+  /* ===== v0.2 Claymorphism 重置（ui-ux-pro-max 设计系统） ===== */
+  body { background:#eff6ff radial-gradient(#c7dcfb 1.6px, transparent 1.7px) 0 0/26px 26px; color:#0f172a; }
+  header, .card { background:#fff; border:3px solid #0f172a; border-radius:24px;
+    box-shadow:0 6px 0 #0f172a, inset 0 -6px 0 rgba(15,23,42,.06), inset 0 3px 0 rgba(255,255,255,.9);
+    backdrop-filter:none; }
+  .logo { background:#2563eb; border:3px solid #0f172a; border-radius:16px; box-shadow:0 4px 0 #0f172a; }
+  #ver { background:#ec4899; border:2px solid #0f172a; }
+  .btn { border:3px solid #0f172a; border-radius:16px; font-weight:700;
+         box-shadow:0 4px 0 #0f172a, inset 0 -4px 0 rgba(0,0,0,.12); transition:all .15s ease-out; }
+  .btn:active:not(:disabled) { transform:translateY(3px); box-shadow:0 1px 0 #0f172a; }
+  .btn-primary { background:#2563eb; }
+  .btn-ghost { background:#f59e0b; color:#0f172a; }
+  .btn:disabled { opacity:.55; }
+  #sizeSeg { background:#f1f5fd; border:3px solid #0f172a; box-shadow:inset 0 3px 0 rgba(15,23,42,.08); }
+  #sizeSeg button.on { background:#2563eb; color:#fff; box-shadow:0 3px 0 #0f172a; }
+  .blocklyToolboxDiv { background:#fff!important; backdrop-filter:none; border-right:3px solid #0f172a; }
+  .blocklyFlyoutBackground { fill:#fff8ec!important; }
+  .blocklyFlyout { backdrop-filter:none; }
+  .blocklyTreeRow { border:3px solid #0f172a; border-radius:16px; margin:5px 6px;
+    box-shadow:0 4px 0 #0f172a, inset 0 -5px 0 rgba(0,0,0,.14), inset 0 3px 0 rgba(255,255,255,.45); }
+  .blocklyTreeRow:hover { box-shadow:0 6px 0 #0f172a, inset 0 -5px 0 rgba(0,0,0,.14), inset 0 3px 0 rgba(255,255,255,.45); }
+  .blocklyTreeSelected { outline:none; box-shadow:0 7px 0 #0f172a, inset 0 -5px 0 rgba(0,0,0,.14), inset 0 3px 0 rgba(255,255,255,.45); }
+  .blocklyTreeRow:active { box-shadow:0 1px 0 #0f172a; }
+  .ctl { background:#fff; border:3px solid #0f172a; border-radius:16px; font-weight:700;
+         box-shadow:0 4px 0 #0f172a, inset 0 -4px 0 rgba(15,23,42,.08); backdrop-filter:none; }
+  .ctl:active { transform:translateY(3px); box-shadow:0 1px 0 #0f172a; }
+  #side .head { border-bottom:3px solid #0f172a; background:#f59e0b; border-radius:20px 20px 0 0; }
+  #side h3 { color:#0f172a; }
+  .tag { background:#0f172a; color:#fbbf24; border-radius:8px; }
+  #code { background:#0f172a; color:#a5f3fc; }
+  #collapseBtn { background:#fff; border:2px solid #0f172a; color:#0f172a; box-shadow:0 3px 0 #0f172a; }
+  body.dark { background:#0b1226 radial-gradient(#1e2a4a 1.6px, transparent 1.7px) 0 0/26px 26px; color:#f1f5fd; }
+  body.dark header, body.dark .card { background:#16213d; border-color:#000; box-shadow:0 6px 0 #000, inset 0 3px 0 rgba(255,255,255,.08); }
+  body.dark .blocklyToolboxDiv { background:#16213d!important; border-right-color:#000; }
+  body.dark .blocklyFlyoutBackground { fill:#1b2a4d!important; }
+  body.dark .ctl { background:#16213d; border-color:#000; color:#f1f5fd; box-shadow:0 4px 0 #000; }
+  body.dark header p { color:#94a3c8; }
+  @media (prefers-reduced-motion: reduce) { * { transition:none!important; } }
 </style>
 </head>
 <body>
