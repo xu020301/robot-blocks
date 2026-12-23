@@ -67,6 +67,30 @@
   body.dark .btn-ghost { background:rgba(255,255,255,.14); color:#f5f5f7; }
   body.dark #code { background:#000; }
   body.dark .blocklyToolboxDiv { background:rgba(28,28,30,.55)!important; }
+  .blocklyTreeLabel { display:block; text-align:center; width:100%; }
+  #controls { position:absolute; right:16px; bottom:16px; display:flex; flex-direction:column; gap:8px; z-index:10; }
+  .ctl { width:42px; height:42px; border-radius:14px; border:1px solid rgba(255,255,255,.85);
+         background:rgba(255,255,255,.72); backdrop-filter:blur(16px) saturate(180%);
+         box-shadow:0 6px 20px rgba(31,38,135,.14); cursor:pointer; font-size:18px; color:#1d1d1f;
+         display:grid; place-items:center; transition:transform .2s cubic-bezier(.34,1.56,.64,1), background .15s; }
+  .ctl:hover { transform:scale(1.1); }
+  .ctl:active { transform:scale(.96); }
+  .ctl.danger:hover { background:#ff3b30; color:#fff; }
+  body.dark .ctl { background:rgba(44,44,46,.72); border-color:rgba(255,255,255,.16); color:#f5f5f7; }
+  #sizeSeg { display:flex; background:rgba(118,118,128,.14); border-radius:999px; padding:3px; gap:2px; }
+  #sizeSeg button { border:none; background:transparent; cursor:pointer; font:inherit; font-size:13px;
+                    font-weight:600; padding:5px 13px; border-radius:999px; color:#6e6e73; transition:all .18s; }
+  #sizeSeg button.on { background:#fff; color:#1d1d1f; box-shadow:0 2px 8px rgba(0,0,0,.14); }
+  body.dark #sizeSeg button.on { background:#48484a; color:#f5f5f7; }
+  #side { transition:flex .35s cubic-bezier(.32,.72,.24,1), min-width .35s cubic-bezier(.32,.72,.24,1); }
+  #side.collapsed { flex:0 0 46px; min-width:46px; cursor:pointer; }
+  #side.collapsed #code, #side.collapsed .tag { display:none; }
+  #side.collapsed .head { flex-direction:column; padding:16px 0 8px; gap:10px; }
+  #side.collapsed h3 { writing-mode:vertical-rl; letter-spacing:.3em; }
+  #collapseBtn { border:none; background:rgba(118,118,128,.14); width:28px; height:28px; border-radius:50%;
+                 cursor:pointer; font-size:14px; color:#6e6e73; display:grid; place-items:center; transition:all .2s; margin-left:8px; }
+  #collapseBtn:hover { transform:scale(1.12); }
+  body.dark #collapseBtn { background:rgba(255,255,255,.14); color:#f5f5f7; }
 </style>
 </head>
 <body>
@@ -74,14 +98,25 @@
   <div class="logo">R</div>
   <div><h1>RobotBlocks</h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
   <div class="spacer"></div>
+  <div id="sizeSeg" title="积木大小">
+    <button data-size="0.75">小</button><button data-size="1" class="on">中</button><button data-size="1.3">大</button>
+  </div>
   <button class="btn btn-ghost" id="themeBtn" title="切换黑白模式">🌙 深色</button>
   <button class="btn btn-ghost" disabled title="后续版本">连接硬件</button>
   <button class="btn btn-primary" disabled title="后续版本">下载运行</button>
 </header>
 <main>
-  <div class="card" id="editorCard"><div id="blocklyDiv"></div></div>
+  <div class="card" id="editorCard"><div id="blocklyDiv"></div>
+    <div id="controls">
+      <button class="ctl" id="zoomIn" title="放大">＋</button>
+      <button class="ctl" id="zoomOut" title="缩小">－</button>
+      <button class="ctl" id="zoomReset" title="复位">⌂</button>
+      <button class="ctl danger" id="trashBtn" title="清空积木">🗑</button>
+    </div>
+  </div>
   <div class="card" id="side">
-    <div class="head"><h3>代码预览</h3><span class="tag">MicroPython</span></div>
+    <div class="head"><h3>代码预览</h3><span class="tag">MicroPython</span>
+      <button id="collapseBtn" title="收缩/展开">›</button></div>
     <div id="code"></div>
   </div>
 </main>
@@ -190,8 +225,8 @@ const workspace = Blockly.inject('blocklyDiv', {
   toolbox: document.getElementById('toolbox'),
   theme: iosTheme,
   renderer: 'zelos',
-  trashcan: true,
-  zoom: { controls: true, wheel: true, startScale: 0.95 },
+  trashcan: false,
+  zoom: { controls: false, wheel: true, startScale: 0.95 },
   grid: { spacing: 24, length: 2, colour: 'rgba(118,118,128,0.18)', snap: true },
 });
 const HEADER = '# RobotBlocks 生成\nimport time\nfrom robot import car, servo, ultrasonic, line_sensor\n\n';
@@ -234,6 +269,38 @@ document.getElementById('themeBtn').onclick = () => {
   document.getElementById('themeBtn').textContent = dark ? '☀️ 浅色' : '🌙 深色';
   paintCategories();
 };
+</script>
+
+<script>
+let baseScale = 0.95;
+function applyScale() {
+  workspace.setScale(baseScale);
+  const fly = workspace.getFlyout && workspace.getFlyout();
+  if (fly && fly.getWorkspace) fly.getWorkspace().setScale(baseScale);
+}
+document.getElementById('zoomIn').onclick = () => { baseScale = Math.min(2, baseScale * 1.2); applyScale(); };
+document.getElementById('zoomOut').onclick = () => { baseScale = Math.max(0.35, baseScale / 1.2); applyScale(); };
+document.getElementById('zoomReset').onclick = () => { baseScale = 0.95; applyScale(); workspace.scrollCenter(); };
+document.getElementById('trashBtn').onclick = () => {
+  if (workspace.getAllBlocks(false).length && confirm('清空所有积木？')) workspace.clear();
+};
+document.querySelectorAll('#sizeSeg button').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('#sizeSeg button').forEach(b => b.classList.remove('on'));
+    btn.classList.add('on');
+    baseScale = 0.95 * parseFloat(btn.dataset.size);
+    applyScale();
+  };
+});
+const side = document.getElementById('side');
+const collapseBtn = document.getElementById('collapseBtn');
+function toggleSide() {
+  side.classList.toggle('collapsed');
+  collapseBtn.textContent = side.classList.contains('collapsed') ? '‹' : '›';
+  setTimeout(() => Blockly.svgResize(workspace), 380);
+}
+collapseBtn.onclick = e => { e.stopPropagation(); toggleSide(); };
+side.onclick = () => { if (side.classList.contains('collapsed')) toggleSide(); };
 </script>
 </body>
 </html>
