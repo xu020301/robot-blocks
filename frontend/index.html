@@ -109,7 +109,7 @@
   body.dark #collapseBtn { background:rgba(255,255,255,.14); color:#f5f5f7; }
 
 
-  /* ===== v0.3.1 简约风 ===== */
+  /* ===== v0.3.2 简约风 ===== */
   body { background:#f5f5f7; color:#1d1d1f; }
   header, .card { background:#fff; border:1px solid #e5e5ea; border-radius:16px;
                   box-shadow:0 1px 3px rgba(0,0,0,.04); backdrop-filter:none; }
@@ -208,14 +208,12 @@
   body.dark #term { color:#f5f5f7; }
   #side.collapsed #runBar, #side.collapsed #output, #side.collapsed #termRow { display:none; }
 
-  #editorCard.grid-on #blocklyDiv { background-image:radial-gradient(circle, rgba(120,120,140,.35) 1.2px, transparent 1.3px);
-                                     background-size:24px 24px; }
 </style>
 </head>
 <body>
 <header>
   <div class="logo">R</div>
-  <div><h1>RobotBlocks<span id="ver">v0.3.1</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
+  <div><h1>RobotBlocks<span id="ver">v0.3.2</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
   <div class="menuWrap"><button class="btn btn-ghost" id="fileBtn">文件 ▾</button>
     <div class="menu" id="fileMenu">
       <button data-act="new">新建</button>
@@ -228,7 +226,6 @@
     </div></div>
   <div class="menuWrap"><button class="btn btn-ghost" id="setBtn">设置 ▾</button>
     <div class="menu" id="setMenu">
-      <button data-act="grid">网格开关</button>
       <button data-act="autosave">自动保存：关</button>
       <hr>
       <button data-act="about">关于 RobotBlocks</button>
@@ -269,28 +266,38 @@
   <category name="运动" colour="#0a84ff">
     <block type="motor_move"></block>
     <block type="motor_stop"></block>
+    <block type="motor_turn"></block>
     <block type="servo_angle"></block>
+    <block type="servo_sweep"></block>
   </category>
   <category name="感知" colour="#64d2ff">
     <block type="ultrasonic"></block>
     <block type="line_sensor"></block>
+    <block type="light_sensor"></block>
+    <block type="sound_sensor"></block>
+    <block type="button_sensor"></block>
   </category>
   <category name="逻辑" colour="#ff9f0a">
     <block type="controls_if"></block>
     <block type="logic_compare"></block>
+    <block type="logic_operation"></block>
+    <block type="logic_negate"></block>
     <block type="logic_boolean"></block>
+    <block type="text_print"></block>
   </category>
   <category name="循环" colour="#5e5ce6">
     <block type="controls_repeat_ext"><value name="TIMES"><block type="math_number"><field name="NUM">10</field></block></value></block>
     <block type="controls_whileUntil"></block>
+    <block type="controls_flow_statements"></block>
   </category>
   <category name="数学" colour="#30d158">
     <block type="math_number"><field name="NUM">50</field></block>
     <block type="math_arithmetic"></block>
+    <block type="math_random_int"><value name="FROM"><block type="math_number"><field name="NUM">1</field></block></value><value name="TO"><block type="math_number"><field name="NUM">100</field></block></value></block>
+    <block type="math_round"></block>
   </category>
   <category name="时间" colour="#ff375f">
-    <block type="time_sleep"><value name="SEC"><block type="math_number"><field name="NUM">1</field></block></value></block>
-    <block type="time_sleep_ms"></block>
+    <block type="time_wait"></block>
   </category>
 </xml>
 
@@ -307,15 +314,28 @@ Blockly.defineBlocksWithJsonArray([
     args0:[{type:'field_number',name:'CH',value:0,min:0,max:15},
            {type:'input_value',name:'ANGLE',check:'Number'}],
     previousStatement:null, nextStatement:null, colour:'#0a84ff' },
+  { type:'motor_turn', message0:'小车 %1 转 %2 度',
+    args0:[{type:'field_dropdown',name:'DIR',options:[['左转','left'],['右转','right']]},
+           {type:'field_number',name:'DEG',value:90,min:0,max:360}],
+    previousStatement:null, nextStatement:null, colour:'#0a84ff' },
+  { type:'servo_sweep', message0:'舵机 %1 从 %2 度扫到 %3 度',
+    args0:[{type:'field_number',name:'CH',value:0,min:0,max:15},
+           {type:'field_number',name:'FROM',value:0,min:0,max:180},
+           {type:'field_number',name:'TO',value:180,min:0,max:180}],
+    previousStatement:null, nextStatement:null, colour:'#0a84ff' },
+  { type:'light_sensor', message0:'光线强度', output:'Number', colour:'#64d2ff' },
+  { type:'sound_sensor', message0:'声音强度', output:'Number', colour:'#64d2ff' },
+  { type:'button_sensor', message0:'按钮被按下', output:'Boolean', colour:'#64d2ff' },
+  { type:'text_print', message0:'输出 %1',
+    args0:[{type:'input_value',name:'TEXT'}],
+    previousStatement:null, nextStatement:null, colour:'#ff9f0a' },
   { type:'ultrasonic', message0:'超声波距离(cm)', output:'Number', colour:'#64d2ff' },
   { type:'line_sensor', message0:'巡线传感器 %1 在黑线上',
     args0:[{type:'field_dropdown',name:'SIDE',options:[['左','left'],['右','right']]}],
     output:'Boolean', colour:'#64d2ff' },
-  { type:'time_sleep', message0:'等待 %1 秒',
-    args0:[{type:'input_value',name:'SEC',check:'Number'}],
-    previousStatement:null, nextStatement:null, colour:'#ff375f' },
-  { type:'time_sleep_ms', message0:'等待 %1 毫秒',
-    args0:[{type:'field_number',name:'MS',value:1000,min:0}],
+  { type:'time_wait', message0:'等待 %1 %2',
+    args0:[{type:'field_number',name:'VAL',value:1000,min:0},
+           {type:'field_dropdown',name:'UNIT',options:[['毫秒','ms'],['秒','s']]}],
     previousStatement:null, nextStatement:null, colour:'#ff375f' },
 ]);
 
@@ -331,10 +351,22 @@ const val = (b, name, dflt) => py.valueToCode(b, name, py.ORDER_NONE) || dflt;
 py.forBlock['motor_move'] = b => `car.${b.getFieldValue('DIR')}(${val(b,'SPEED','50')})\n`;
 py.forBlock['motor_stop'] = () => 'car.stop()\n';
 py.forBlock['servo_angle'] = b => `servo[${b.getFieldValue('CH')}].angle(${val(b,'ANGLE','90')})\n`;
+py.forBlock['motor_turn'] = b => `car.turn_${b.getFieldValue('DIR')}(${b.getFieldValue('DEG')})\n`;
+py.forBlock['servo_sweep'] = b => `servo[${b.getFieldValue('CH')}].sweep(${b.getFieldValue('FROM')}, ${b.getFieldValue('TO')})\n`;
+py.forBlock['light_sensor'] = () => ['light_sensor.value()', py.ORDER_ATOMIC];
+py.forBlock['sound_sensor'] = () => ['sound_sensor.value()', py.ORDER_ATOMIC];
+py.forBlock['button_sensor'] = () => ['button.is_pressed()', py.ORDER_ATOMIC];
+py.forBlock['text_print'] = b => `print(${val(b,'TEXT','""')})\n`;
+py.forBlock['logic_operation'] = b => [`(${val(b,'A','False')} ${b.getFieldValue('OP') === 'AND' ? 'and' : 'or'} ${val(b,'B','False')})`, py.ORDER_ATOMIC];
+py.forBlock['logic_negate'] = b => [`(not ${val(b,'BOOL','False')})`, py.ORDER_ATOMIC];
+py.forBlock['math_random_int'] = b => [`random.randint(${val(b,'FROM','1')}, ${val(b,'TO','100')})`, py.ORDER_ATOMIC];
+py.forBlock['math_round'] = b => [`round(${val(b,'NUM','0')})`, py.ORDER_ATOMIC];
+py.forBlock['controls_flow_statements'] = b => (b.getFieldValue('FLOW') === 'BREAK' ? 'break\n' : 'continue\n');
 py.forBlock['ultrasonic'] = () => ['ultrasonic.distance_cm()', py.ORDER_ATOMIC];
 py.forBlock['line_sensor'] = b => [`line_sensor.${b.getFieldValue('SIDE')}_on_black()`, py.ORDER_ATOMIC];
-py.forBlock['time_sleep'] = b => `time.sleep(${val(b,'SEC','1')})\n`;
-py.forBlock['time_sleep_ms'] = b => `time.sleep_ms(${b.getFieldValue('MS')})\n`;
+py.forBlock['time_wait'] = b => b.getFieldValue('UNIT') === 'ms'
+  ? `time.sleep_ms(${b.getFieldValue('VAL')})\n`
+  : `time.sleep(${b.getFieldValue('VAL')})\n`;
 py.forBlock['math_number'] = b => [String(b.getFieldValue('NUM')), py.ORDER_ATOMIC];
 py.forBlock['math_arithmetic'] = b => {
   const op = {ADD:'+',MINUS:'-',MULTIPLY:'*',DIVIDE:'/',POWER:'**'}[b.getFieldValue('OP')];
@@ -443,6 +475,12 @@ function applyFlyScale() {
   const fly = workspace.getFlyout && workspace.getFlyout();
   if (fly && fly.getWorkspace) fly.getWorkspace().setScale(flyScale);
 }
+// Blockly 底层：飞出面板缩放跟随主画布 zoom，滚轮缩放后强制恢复档位值
+workspace.addChangeListener(e => {
+  if (e.type === Blockly.Events.VIEWPORT_CHANGE) requestAnimationFrame(applyFlyScale);
+});
+document.getElementById('blocklyDiv').addEventListener('wheel',
+  () => requestAnimationFrame(applyFlyScale), { passive: true });
 document.getElementById('zoomIn').onclick = () => { baseScale = Math.min(2, baseScale * 1.2); workspace.setScale(baseScale); };
 document.getElementById('zoomOut').onclick = () => { baseScale = Math.max(0.35, baseScale / 1.2); workspace.setScale(baseScale); };
 document.getElementById('zoomReset').onclick = () => { baseScale = 0.95; workspace.setScale(baseScale); workspace.scrollCenter(); };
@@ -642,14 +680,8 @@ window.loadSettings = function () {
     saveAs,
     exportPy() { download('main.py', new Blob([$('code').textContent], { type: 'text/plain' })); out('已导出 main.py'); },
     exportPng() { out('导出积木图：开发中'); },
-    grid() {
-      const card = document.getElementById('editorCard');
-      const on = card.classList.toggle('grid-on');
-      saveSettings({ grid: on });
-      out('网格' + (on ? '开' : '关'));
-    },
     autosave(btn) { autosave = !autosave; btn.textContent = '自动保存：' + (autosave ? '开' : '关'); saveSettings({ autosave }); },
-    about() { alert('RobotBlocks v0.3.1\n开源图形化机器人编程软件\nApache-2.0'); },
+    about() { alert('RobotBlocks v0.3.2\n开源图形化机器人编程软件\nApache-2.0'); },
   };
   document.querySelectorAll('.menu button').forEach(btn => {
     btn.onclick = () => actions[btn.dataset.act] && actions[btn.dataset.act](btn);
@@ -677,9 +709,13 @@ window.loadSettings = function () {
       const t = block.type;
       if (t === 'motor_move') out('🚗 小车' + block.getFieldValue('DIR') + ' 速度 ' + block.getFieldValue('SPEED'));
       else if (t === 'motor_stop') out('🛑 小车停止');
+      else if (t === 'motor_turn') out('🔄 小车' + (block.getFieldValue('DIR') === 'left' ? '左转' : '右转') + ' ' + block.getFieldValue('DEG') + '°');
+      else if (t === 'servo_sweep') out('🦾 舵机' + block.getFieldValue('CH') + ' 从 ' + block.getFieldValue('FROM') + '° 扫到 ' + block.getFieldValue('TO') + '°');
+      else if (t === 'text_print') out('🖨 输出（模拟）');
       else if (t === 'servo_angle') out('🦾 舵机转到 ' + block.getFieldValue('ANGLE') + '°');
-      else if (t === 'time_sleep') { const tb = block.getInputTargetBlock('SEC'); const s = tb ? +tb.getFieldValue('NUM') || 1 : 1; out('⏱ 等待 ' + s + ' 秒'); await sleep(Math.min(s, 5) * 1000); }
-      else if (t === 'time_sleep_ms') { const ms = +block.getFieldValue('MS') || 1000; out('⏱ 等待 ' + ms + ' 毫秒'); await sleep(Math.min(ms, 5000)); }
+      else if (t === 'time_wait') { const v = +block.getFieldValue('VAL') || 0; const unit = block.getFieldValue('UNIT');
+        out('⏱ 等待 ' + v + (unit === 'ms' ? ' 毫秒' : ' 秒'));
+        await sleep(Math.min(unit === 'ms' ? v : v * 1000, 5000)); }
       else if (t === 'controls_repeat_ext') {
         const timesBlock = block.getInputTargetBlock('TIMES');
         const times = timesBlock ? +timesBlock.getFieldValue('NUM') || 0 : 0;
@@ -727,12 +763,11 @@ window.loadSettings = function () {
   const saved = loadSettings();
   if (saved.autosave) { autosave = true;
     document.querySelector('[data-act=autosave]').textContent = '自动保存：开'; }
-  if (saved.grid) document.getElementById('editorCard').classList.add('grid-on');
   if (saved.size) {
     const b = document.querySelector(`#sizeSeg button[data-size="${saved.size}"]`);
     if (b) b.click();
   }
-  out('RobotBlocks v0.3.1 就绪，输入 help 查看终端命令');
+  out('RobotBlocks v0.3.2 就绪，输入 help 查看终端命令');
 })();
 </script>
 </body>
