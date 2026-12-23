@@ -220,6 +220,14 @@ py.forBlock['controls_whileUntil'] = b => {
 // iOS 风格 Blockly 主题：系统色积木 + 圆润渲染
 const iosTheme = Blockly.Theme.defineTheme('ios', {
   base: Blockly.Themes.Classic,
+  blockStyles: {
+    logic_blocks: { colourPrimary: '#ff9f0a' },
+    loop_blocks: { colourPrimary: '#5e5ce6' },
+    math_blocks: { colourPrimary: '#64d2ff' },
+    text_blocks: { colourPrimary: '#ff375f' },
+    variable_blocks: { colourPrimary: '#ff9f0a' },
+    procedure_blocks: { colourPrimary: '#5e5ce6' },
+  },
   componentStyles: {
     workspaceBackgroundColour: 'transparent',
     toolboxBackgroundColour: 'transparent',
@@ -252,6 +260,14 @@ function paintCategories() {}
 // 黑白模式切换
 const darkTheme = Blockly.Theme.defineTheme('iosDark', {
   base: Blockly.Themes.Classic,
+  blockStyles: {
+    logic_blocks: { colourPrimary: '#ff9f0a' },
+    loop_blocks: { colourPrimary: '#5e5ce6' },
+    math_blocks: { colourPrimary: '#64d2ff' },
+    text_blocks: { colourPrimary: '#ff375f' },
+    variable_blocks: { colourPrimary: '#ff9f0a' },
+    procedure_blocks: { colourPrimary: '#5e5ce6' },
+  },
   componentStyles: {
     workspaceBackgroundColour: 'transparent',
     toolboxBackgroundColour: 'transparent',
