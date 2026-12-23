@@ -28,6 +28,8 @@ impl Block {
         let line = match self.kind.as_str() {
             "motor_forward" => format!("car.forward({})", self.value),
             "motor_backward" => format!("car.backward({})", self.value),
+            "motor_turn_left" => format!("car.turn_left({})", self.value),
+            "motor_turn_right" => format!("car.turn_right({})", self.value),
             "motor_stop" => "car.stop()".into(),
             "servo_angle" => format!("servo[0].angle({})", self.value),
             "time_wait" => format!("time.sleep_ms({})", self.value),
@@ -47,6 +49,8 @@ impl Block {
         match self.kind.as_str() {
             "motor_forward" => out.push(format!("🚗 小车前进 速度 {}", self.value)),
             "motor_backward" => out.push(format!("🚗 小车后退 速度 {}", self.value)),
+            "motor_turn_left" => out.push(format!("↩ 左转 {}°", self.value)),
+            "motor_turn_right" => out.push(format!("↪ 右转 {}°", self.value)),
             "motor_stop" => out.push("🛑 小车停止".into()),
             "servo_angle" => out.push(format!("🦾 舵机转到 {}°", self.value)),
             "time_wait" => out.push(format!("⏱ 等待 {} 毫秒", self.value)),
@@ -80,11 +84,15 @@ fn categories() -> Vec<Category> {
             Block::new("motor_forward", "小车前进 速度", [10,132,255], "50"),
             Block::new("motor_backward", "小车后退 速度", [10,132,255], "50"),
             Block::new("motor_stop", "小车停止", [10,132,255], ""),
+            Block::new("motor_turn_left", "左转 角度", [10,132,255], "90"),
+            Block::new("motor_turn_right", "右转 角度", [10,132,255], "90"),
             Block::new("servo_angle", "舵机转到 角度", [10,132,255], "90"),
         ]},
         Category { name: "感知", colour: [100, 210, 255], blocks: vec![
             Block::new("ultrasonic", "超声波距离", [100,210,255], ""),
             Block::new("line_sensor", "巡线传感器", [100,210,255], ""),
+            Block::new("light_sensor", "光线传感器", [100,210,255], ""),
+            Block::new("button_sensor", "按键按下", [100,210,255], ""),
         ]},
         Category { name: "逻辑", colour: [255, 159, 10], blocks: vec![
             Block::new("text_print", "输出 A", [255,159,10], "A"),
@@ -150,7 +158,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("RobotBlocks");
-                ui.label("v0.05");
+                ui.label("v0.06");
                 if ui.button(if self.dark { "☀" } else { "🌙" }).clicked() {
                     self.dark = !self.dark;
                 }
