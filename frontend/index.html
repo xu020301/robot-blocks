@@ -109,7 +109,7 @@
   body.dark #collapseBtn { background:rgba(255,255,255,.14); color:#f5f5f7; }
 
 
-  /* ===== v0.2.3 简约风 ===== */
+  /* ===== v0.2.4 简约风 ===== */
   body { background:#f5f5f7; color:#1d1d1f; }
   header, .card { background:#fff; border:1px solid #e5e5ea; border-radius:16px;
                   box-shadow:0 1px 3px rgba(0,0,0,.04); backdrop-filter:none; }
@@ -154,7 +154,7 @@
 
   /* 功能键左侧信号灯：未选中不亮，选中亮黄赤灯 */
   .blocklyTreeRow { position:relative; }
-  .blocklyTreeRow::before { content:''; position:absolute; left:5px; top:50%; transform:translateY(-50%);
+  .blocklyTreeRow::before { content:''; position:absolute; right:6px; top:6px;
     width:5px; height:5px; border-radius:50%; background:rgba(0,0,0,.28);
     box-shadow:inset 0 1px 1px rgba(0,0,0,.45), 0 0 0 1.5px rgba(255,255,255,.28); transition:all .25s; }
   .blocklyTreeSelected::before { background:radial-gradient(circle at 35% 35%, #fff3b0, #ffb340 55%, #ff453a);
@@ -164,7 +164,7 @@
 <body>
 <header>
   <div class="logo">R</div>
-  <div><h1>RobotBlocks<span id="ver">v0.2.3</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
+  <div><h1>RobotBlocks<span id="ver">v0.2.4</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
   <div class="spacer"></div>
   <div id="sizeSeg" title="积木大小">
     <button data-size="0.86">小</button><button data-size="1" class="on">中</button><button data-size="1.15">大</button>
