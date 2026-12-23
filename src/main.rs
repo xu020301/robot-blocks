@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.07
+//! RobotBlocks 全 Rust 原生版 v0.08
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -175,15 +175,15 @@ impl Block {
                     out.push("❌ while 循环超过 1000 次，已停止（可能死循环）".into());
                 }
             }
-            "motor_forward" => out.push(format!("🚗 小车前进 速度 {}", fmt_num(self.eval_param(vars)))),
-            "motor_backward" => out.push(format!("🚗 小车后退 速度 {}", fmt_num(self.eval_param(vars)))),
-            "motor_turn_left" => out.push(format!("↩ 左转 {}°", fmt_num(self.eval_param(vars)))),
-            "motor_turn_right" => out.push(format!("↪ 右转 {}°", fmt_num(self.eval_param(vars)))),
-            "motor_stop" => out.push("🛑 小车停止".into()),
-            "servo_angle" => out.push(format!("🦾 舵机转到 {}°", fmt_num(self.eval_param(vars)))),
-            "time_wait" => out.push(format!("⏱ 等待 {} 毫秒", fmt_num(self.eval_param(vars)))),
+            "motor_forward" => {}
+            "motor_backward" => {}
+            "motor_turn_left" => {}
+            "motor_turn_right" => {}
+            "motor_stop" => {}
+            "servo_angle" => {}
+            "time_wait" => {}
             "text_print" => match self.eval_param(vars) {
-                Some(v) => out.push(format!("🖨 {}", fmt_num(Some(v)))),
+                Some(v) => out.push(fmt_num(Some(v))),
                 None => out.push("❌ 空值：变量未赋值或传感器无数据".into()),
             },
             "var_set" => {
@@ -425,7 +425,7 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self { cats: categories(), selected_cat: None, canvas: vec![],
-               output: vec!["RobotBlocks v0.07 就绪".into()], dark: false,
+               output: vec!["RobotBlocks v0.08 就绪".into()], dark: false,
                undo_stack: vec![], term_input: String::new(),
                selected: None, zoom: 1.0, pan: egui::Vec2::ZERO }
     }
@@ -444,13 +444,14 @@ impl App {
         code
     }
     fn trial_run(&mut self) {
-        self.output.push("▶ 开始试运行".into());
         let mut vars = HashMap::new();
         let blocks = self.canvas.clone();
         for b in &blocks {
             if b.shape() != Shape::Expr { b.run(&mut vars, &mut self.output); }
         }
-        self.output.push("✅ 运行结束".into());
+        if self.output.is_empty() || !self.output.iter().any(|l| l.contains("❌")) {
+            // 无报错不刷屏
+        }
     }
 }
 
@@ -466,7 +467,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("RobotBlocks");
-                ui.label("v0.07");
+                ui.label("v0.08");
                 ui.separator();
                 if ui.button("▶ 试运行").clicked() { self.trial_run(); }
                 if ui.button("↩ 撤回").clicked() {
