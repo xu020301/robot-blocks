@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>RobotBlocks</title>
+<script src="https://unpkg.com/blockly@11.2.2/blockly_compressed.js"></script>
+<script src="https://unpkg.com/blockly@11.2.2/blocks_compressed.js"></script>
+<script src="https://unpkg.com/blockly@11.2.2/msg/zh-hans.js"></script>
+<style>
+  /* iOS 设计语言：毛玻璃、圆角、系统字体、柔和阴影、克制的色彩 */
+  * { box-sizing: border-box; }
+  body { margin:0; height:100vh; display:flex; flex-direction:column; overflow:hidden;
+         font-family:-apple-system,"SF Pro Display","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+         background:linear-gradient(160deg,#eef2ff 0%,#f5f5f7 45%,#fdf2f8 100%); color:#1d1d1f; }
+  header { margin:14px 16px 0; padding:12px 18px; display:flex; align-items:center; gap:14px;
+           background:rgba(255,255,255,.65); backdrop-filter:blur(20px) saturate(180%);
+           border:1px solid rgba(255,255,255,.8); border-radius:20px;
+           box-shadow:0 8px 32px rgba(31,38,135,.08); }
+  .logo { width:38px; height:38px; border-radius:11px; display:grid; place-items:center;
+          background:linear-gradient(145deg,#0a84ff,#5e5ce6); color:#fff; font-size:20px; font-weight:700;
+          box-shadow:0 4px 14px rgba(10,132,255,.35); }
+  header h1 { font-size:19px; margin:0; letter-spacing:-.02em; }
+  header p { margin:1px 0 0; font-size:12.5px; color:#6e6e73; }
+  .spacer { flex:1; }
+  .btn { border:none; cursor:pointer; font:inherit; font-size:13.5px; font-weight:600;
+         padding:8px 16px; border-radius:999px; transition:all .18s ease; }
+  .btn-ghost { background:rgba(118,118,128,.12); color:#1d1d1f; }
+  .btn-ghost:hover { background:rgba(118,118,128,.2); }
+  .btn-primary { background:#0a84ff; color:#fff; box-shadow:0 4px 14px rgba(10,132,255,.35); }
+  .btn-primary:hover { background:#0071e3; transform:translateY(-1px); }
+  .btn:disabled { opacity:.45; cursor:not-allowed; transform:none; }
+  main { flex:1; display:flex; gap:14px; padding:14px 16px 16px; min-height:0; }
+  .card { background:rgba(255,255,255,.72); backdrop-filter:blur(20px) saturate(180%);
+          border:1px solid rgba(255,255,255,.85); border-radius:22px;
+          box-shadow:0 8px 32px rgba(31,38,135,.08); overflow:hidden; }
+  #editorCard { flex:3; position:relative; }
+  #blocklyDiv { position:absolute; inset:0; }
+  #side { flex:2; display:flex; flex-direction:column; min-width:300px; }
+  #side .head { display:flex; align-items:center; padding:16px 18px 8px; }
+  #side h3 { margin:0; font-size:15px; letter-spacing:-.01em; }
+  #side .tag { margin-left:auto; font-size:11.5px; font-weight:600; color:#0a84ff;
+               background:rgba(10,132,255,.12); padding:3px 10px; border-radius:999px; }
+  #code { flex:1; margin:6px 14px 14px; padding:16px; overflow:auto; white-space:pre;
+          background:#1c1c1e; color:#a7f3d0; border-radius:16px;
+          font:13px/1.65 "SF Mono",Consolas,"Cascadia Code",monospace; }
+  /* Blockly 工具箱 iOS 化 */
+  .blocklyToolboxDiv { background:rgba(255,255,255,.55)!important; backdrop-filter:blur(16px);
+                       border-right:1px solid rgba(0,0,0,.05); padding:10px 6px; }
+  .blocklyTreeRow { height:38px; line-height:38px; border-radius:10px; margin:2px 4px; padding:0 10px!important; }
+  .blocklyTreeRow:hover { background:rgba(118,118,128,.12)!important; }
+  .blocklyTreeSelected { background:#0a84ff!important; }
+  .blocklyTreeLabel { font-size:14px; font-weight:500; }
+  .blocklyMainBackground { stroke:none!important; }
+  .blocklyScrollbarHandle { fill:rgba(118,118,128,.4)!important; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">R</div>
+  <div><h1>RobotBlocks</h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
+  <div class="spacer"></div>
+  <button class="btn btn-ghost" disabled title="后续版本">连接硬件</button>
+  <button class="btn btn-primary" disabled title="后续版本">下载运行</button>
+</header>
+<main>
+  <div class="card" id="editorCard"><div id="blocklyDiv"></div></div>
+  <div class="card" id="side">
+    <div class="head"><h3>代码预览</h3><span class="tag">MicroPython</span></div>
+    <div id="code"></div>
+  </div>
+</main>
+
+<xml id="toolbox" style="display:none">
+  <category name="运动" colour="#0a84ff">
+    <block type="motor_move"></block>
+    <block type="motor_stop"></block>
+    <block type="servo_angle"></block>
+  </category>
+  <category name="感知" colour="#30d158">
+    <block type="ultrasonic"></block>
+    <block type="line_sensor"></block>
+  </category>
+  <category name="逻辑" colour="#ff9f0a">
+    <block type="controls_if"></block>
+    <block type="logic_compare"></block>
+    <block type="logic_boolean"></block>
+  </category>
+  <category name="循环" colour="#5e5ce6">
+    <block type="controls_repeat_ext"><value name="TIMES"><shadow type="math_number"><field name="NUM">10</field></shadow></value></block>
+    <block type="controls_whileUntil"></block>
+  </category>
+  <category name="数学" colour="#64d2ff">
+    <block type="math_number"><field name="NUM">50</field></block>
+    <block type="math_arithmetic"></block>
+  </category>
+  <category name="时间" colour="#ff375f">
+    <block type="time_sleep"></block>
+  </category>
+</xml>
+
+<script>
+// 自定义机器人积木（clean room 设计）。硬件以模块形式附加，积木库可扩展。
+Blockly.defineBlocksWithJsonArray([
+  { type:'motor_move', message0:'小车 %1 速度 %2',
+    args0:[{type:'field_dropdown',name:'DIR',options:[['前进','forward'],['后退','backward'],['左转','left'],['右转','right']]},
+           {type:'input_value',name:'SPEED',check:'Number'}],
+    previousStatement:null, nextStatement:null, colour:'#0a84ff', tooltip:'控制小车移动方向和速度（0-100）' },
+  { type:'motor_stop', message0:'小车停止',
+    previousStatement:null, nextStatement:null, colour:'#0a84ff' },
+  { type:'servo_angle', message0:'舵机 %1 转到 %2 度',
+    args0:[{type:'field_number',name:'CH',value:0,min:0,max:15},
+           {type:'input_value',name:'ANGLE',check:'Number'}],
+    previousStatement:null, nextStatement:null, colour:'#0a84ff' },
+  { type:'ultrasonic', message0:'超声波距离(cm)', output:'Number', colour:'#30d158' },
+  { type:'line_sensor', message0:'巡线传感器 %1 在黑线上',
+    args0:[{type:'field_dropdown',name:'SIDE',options:[['左','left'],['右','right']]}],
+    output:'Boolean', colour:'#30d158' },
+  { type:'time_sleep', message0:'等待 %1 秒',
+    args0:[{type:'input_value',name:'SEC',check:'Number'}],
+    previousStatement:null, nextStatement:null, colour:'#ff375f' },
+]);
+
+// 代码生成器：积木 -> MicroPython（正式版由 Rust 核心生成，逻辑一一对应）
+const py = new Blockly.Generator('MicroPython');
+py.ORDER_ATOMIC = 0; py.ORDER_NONE = 99;
+py.scrub_ = function(block, code, thisOnly) {
+  const next = block.nextConnection && block.nextConnection.targetBlock();
+  return code + (thisOnly || !next ? '' : py.blockToCode(next));
+};
+const val = (b, name, dflt) => py.valueToCode(b, name, py.ORDER_NONE) || dflt;
+
+py.forBlock['motor_move'] = b => `car.${b.getFieldValue('DIR')}(${val(b,'SPEED','50')})\n`;
+py.forBlock['motor_stop'] = () => 'car.stop()\n';
+py.forBlock['servo_angle'] = b => `servo[${b.getFieldValue('CH')}].angle(${val(b,'ANGLE','90')})\n`;
+py.forBlock['ultrasonic'] = () => ['ultrasonic.distance_cm()', py.ORDER_ATOMIC];
+py.forBlock['line_sensor'] = b => [`line_sensor.${b.getFieldValue('SIDE')}_on_black()`, py.ORDER_ATOMIC];
+py.forBlock['time_sleep'] = b => `time.sleep(${val(b,'SEC','1')})\n`;
+py.forBlock['math_number'] = b => [String(b.getFieldValue('NUM')), py.ORDER_ATOMIC];
+py.forBlock['math_arithmetic'] = b => {
+  const op = {ADD:'+',MINUS:'-',MULTIPLY:'*',DIVIDE:'/',POWER:'**'}[b.getFieldValue('OP')];
+  return [`(${val(b,'A','0')} ${op} ${val(b,'B','0')})`, py.ORDER_ATOMIC];
+};
+py.forBlock['logic_boolean'] = b => [b.getFieldValue('BOOL') === 'TRUE' ? 'True' : 'False', py.ORDER_ATOMIC];
+py.forBlock['logic_compare'] = b => {
+  const op = {EQ:'==',NEQ:'!=',LT:'<',LTE:'<=',GT:'>',GTE:'>='}[b.getFieldValue('OP')];
+  return [`(${val(b,'A','0')} ${op} ${val(b,'B','0')})`, py.ORDER_ATOMIC];
+};
+py.forBlock['controls_if'] = b => {
+  let code = `if ${val(b,'IF0','False')}:\n${py.statementToCode(b,'DO0') || '    pass\n'}`;
+  if (b.getInput('ELSE')) code += `else:\n${py.statementToCode(b,'ELSE') || '    pass\n'}`;
+  return code;
+};
+py.forBlock['controls_repeat_ext'] = b =>
+  `for _ in range(int(${val(b,'TIMES','10')})):\n${py.statementToCode(b,'DO') || '    pass\n'}`;
+py.forBlock['controls_whileUntil'] = b => {
+  const cond = val(b,'BOOL','False');
+  return `while ${b.getFieldValue('MODE') === 'UNTIL' ? 'not ' : ''}${cond}:\n${py.statementToCode(b,'DO') || '    pass\n'}`;
+};
+
+// iOS 风格 Blockly 主题：系统色积木 + 圆润渲染
+const iosTheme = Blockly.Theme.defineTheme('ios', {
+  base: Blockly.Themes.Classic,
+  componentStyles: {
+    workspaceBackgroundColour: 'transparent',
+    toolboxBackgroundColour: 'transparent',
+    flyoutBackgroundColour: 'rgba(255,255,255,0.85)',
+    scrollbarColour: 'rgba(118,118,128,0.4)',
+    insertionMarkerColour: '#0a84ff',
+  },
+  fontStyle: { family: '-apple-system,"PingFang SC","Microsoft YaHei",sans-serif', weight: '500', size: 13 },
+});
+
+const workspace = Blockly.inject('blocklyDiv', {
+  toolbox: document.getElementById('toolbox'),
+  theme: iosTheme,
+  renderer: 'thrasos',
+  trashcan: true,
+  zoom: { controls: true, wheel: true, startScale: 0.95 },
+  grid: { spacing: 24, length: 2, colour: 'rgba(118,118,128,0.18)', snap: true },
+});
+const HEADER = '# RobotBlocks 生成\nimport time\nfrom robot import car, servo, ultrasonic, line_sensor\n\n';
+function refresh() {
+  document.getElementById('code').textContent =
+    HEADER + (py.workspaceToCode(workspace) || '# 拖几个积木进来试试\n');
+}
+workspace.addChangeListener(refresh);
+refresh();
+</script>
+</body>
+</html>
