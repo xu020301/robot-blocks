@@ -109,7 +109,7 @@
   body.dark #collapseBtn { background:rgba(255,255,255,.14); color:#f5f5f7; }
 
 
-  /* ===== v0.3.11 简约风 ===== */
+  /* ===== v0.3.12 简约风 ===== */
   body { background:#f5f5f7; color:#1d1d1f; }
   header, .card { background:#fff; border:1px solid #e5e5ea; border-radius:16px;
                   box-shadow:0 1px 3px rgba(0,0,0,.04); backdrop-filter:none; }
@@ -213,7 +213,7 @@
   /* ===== 自研功能分类栏（替代 Blockly 工具箱分类条） ===== */
   #editorCard { display:flex; }
   #catBar { display:flex; flex-direction:column; gap:8px; padding:12px 8px; flex:0 0 auto;
-            background:#fafafa; border-right:1px solid #e5e5ea; border-radius:16px 0 0 16px; z-index:5; }
+            background:#fafafa; border-right:1px solid #e5e5ea; border-radius:16px 0 0 16px; z-index:50; position:relative; }
   body.dark #catBar { background:#161617; border-right-color:#2c2c2e; }
   .catBtn { position:relative; width:100px; height:50px; border:none; border-radius:14px; cursor:pointer;
             color:#fff; font:inherit; font-size:16px; font-weight:700; letter-spacing:.18em;
@@ -239,7 +239,7 @@
 <body>
 <header>
   <div class="logo">R</div>
-  <div><h1>RobotBlocks<span id="ver">v0.3.11</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
+  <div><h1>RobotBlocks<span id="ver">v0.3.12</span></h1><p>图形化机器人编程 · 拖积木，生成代码，下载到硬件</p></div>
   <div class="menuWrap"><button class="btn btn-ghost" id="fileBtn">文件 ▾</button>
     <div class="menu" id="fileMenu">
       <button data-act="new">新建</button>
@@ -499,16 +499,20 @@ function applyFlyScale() {
 // 重写飞出面板缩放：Blockly 底层在画布 zoom 时调用 flyout.setScale(主画布比例)，
 // 这里拦截该调用，子功能大小只认档位 flyScale，画板怎么缩放都不变。
 (function lockFlyoutScale() {
+  // 原型级拦截：飞出面板每次打开可能重建，实例拦截会失效
+  const origFlySetScale = Blockly.Flyout.prototype.setScale;
+  Blockly.Flyout.prototype.setScale = function () {
+    return origFlySetScale.call(this, flyScale);
+  };
   const fly = workspace.getFlyout && workspace.getFlyout();
-  if (!fly) return;
-  const origSetScale = fly.setScale.bind(fly);
-  fly.setScale = () => origSetScale(flyScale);
-  const flyWs = fly.getWorkspace && fly.getWorkspace();
-  if (flyWs) {
-    const origWsSetScale = flyWs.setScale.bind(flyWs);
-    flyWs.setScale = () => origWsSetScale(flyScale);
-  }
-  origSetScale(flyScale);
+  if (fly) origFlySetScale.call(fly, flyScale);
+  // 滚轮缩放后兜底恢复（下一帧）
+  document.getElementById('blocklyDiv').addEventListener('wheel', () => {
+    requestAnimationFrame(() => {
+      const f = workspace.getFlyout && workspace.getFlyout();
+      if (f) origFlySetScale.call(f, flyScale);
+    });
+  }, { passive: true });
 })();
 // 拖到垃圾桶删除
 (function () {
@@ -523,6 +527,18 @@ function applyFlyScale() {
                   mouse.y >= r.top - 14 && mouse.y <= r.bottom + 14;
       trash.classList.toggle('hot', hot);
     }
+  });
+  document.addEventListener('pointerup', e => {
+    if (!draggingId) return;
+    const r = trash.getBoundingClientRect();
+    const hot = e.clientX >= r.left - 14 && e.clientX <= r.right + 14 &&
+                e.clientY >= r.top - 14 && e.clientY <= r.bottom + 14;
+    if (hot) {
+      const block = workspace.getBlockById(draggingId);
+      if (block) block.dispose(true);
+    }
+    draggingId = null;
+    trash.classList.remove('hot');
   });
   workspace.addChangeListener(e => {
     if (e.type === Blockly.Events.BLOCK_DRAG) {
@@ -679,7 +695,7 @@ window.loadSettings = function () {
     exportPy() { download('main.py', new Blob([$('code').textContent], { type: 'text/plain' })); out('已导出 main.py'); },
     exportPng() { out('导出积木图：开发中'); },
     autosave(btn) { autosave = !autosave; btn.textContent = '自动保存：' + (autosave ? '开' : '关'); saveSettings({ autosave }); },
-    about() { alert('RobotBlocks v0.3.11\n开源图形化机器人编程软件\nApache-2.0'); },
+    about() { alert('RobotBlocks v0.3.12\n开源图形化机器人编程软件\nApache-2.0'); },
   };
   document.querySelectorAll('.menu button').forEach(btn => {
     btn.onclick = () => actions[btn.dataset.act] && actions[btn.dataset.act](btn);
@@ -841,8 +857,8 @@ window.loadSettings = function () {
             out('✅ 更新完成，正在重启');
             await window.__TAURI__.process.relaunch();
           }
-        } else if (manual) out('✅ 已是最新版本');
-      } catch (e) { if (manual) out('检查更新失败：' + e); }
+        } else if (manual) { out('✅ 已是最新版本'); alert('已是最新版本'); }
+      } catch (e) { if (manual) { out('检查更新失败：' + e); alert('检查更新失败：' + e); } }
       return;
     }
     const cur = document.getElementById('ver').textContent.replace('v', '');
@@ -868,7 +884,7 @@ window.loadSettings = function () {
     const b = document.querySelector(`#sizeSeg button[data-size="${saved.size}"]`);
     if (b) b.click();
   }
-  out('RobotBlocks v0.3.11 就绪，输入 help 查看终端命令');
+  out('RobotBlocks v0.3.12 就绪，输入 help 查看终端命令');
 })();
 </script>
 
