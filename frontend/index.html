@@ -306,10 +306,6 @@ function applyScale() {
   // 子功能列表默认小尺寸：中档 0.66
   if (fly && fly.getWorkspace) fly.getWorkspace().setScale(0.66 * (baseScale / 0.95));
 }
-// 每次打开子功能列表时重新应用大小（Blockly 打开时会重置）
-workspace.addChangeListener(e => {
-  if (e.type === Blockly.Events.TOOLBOX_ITEM_SELECT) requestAnimationFrame(applyScale);
-});
 document.getElementById('zoomIn').onclick = () => { baseScale = Math.min(2, baseScale * 1.2); applyScale(); };
 document.getElementById('zoomOut').onclick = () => { baseScale = Math.max(0.35, baseScale / 1.2); applyScale(); };
 document.getElementById('zoomReset').onclick = () => { baseScale = 0.95; applyScale(); workspace.scrollCenter(); };
