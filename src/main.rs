@@ -108,12 +108,13 @@ struct App {
     canvas: Vec<Block>,
     output: Vec<String>,
     dark: bool,
+    undo_stack: Vec<Vec<Block>>,
 }
 
 impl Default for App {
     fn default() -> Self {
         Self { cats: categories(), selected_cat: None, canvas: vec![],
-               output: vec!["RobotBlocks 原生版就绪".into()], dark: false }
+               output: vec!["RobotBlocks 原生版就绪".into()], dark: false, undo_stack: vec![] }
     }
 }
 
@@ -141,16 +142,22 @@ impl eframe::App for App {
         if self.dark { ctx.set_visuals(egui::Visuals::dark()); }
         else { ctx.set_visuals(egui::Visuals::light()); }
 
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
+            if let Some(prev) = self.undo_stack.pop() { self.canvas = prev; }
+        }
         // 顶栏
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("RobotBlocks");
-                ui.label("v0.03");
+                ui.label("v0.04");
                 if ui.button(if self.dark { "☀" } else { "🌙" }).clicked() {
                     self.dark = !self.dark;
                 }
                 if ui.button("▶ 试运行").clicked() { self.trial_run(); }
                 if ui.button("清空输出").clicked() { self.output.clear(); }
+                if ui.button("↩ 撤回").clicked() {
+                    if let Some(prev) = self.undo_stack.pop() { self.canvas = prev; }
+                }
             });
         });
 
@@ -212,6 +219,7 @@ impl eframe::App for App {
                             .color(egui::Color32::WHITE))
                         .fill(colour).rounding(10.0);
                     if ui.add_sized([200.0, 40.0], btn).clicked() {
+                        self.undo_stack.push(self.canvas.clone());
                         let mut nb = b.clone();
                         nb.x = 60.0;
                         nb.y = 60.0 + self.canvas.len() as f32 * 52.0;
@@ -274,6 +282,7 @@ impl eframe::App for App {
                     egui::FontId::proportional(15.0), egui::Color32::WHITE);
             }
             if let Some(i) = delete_idx {
+                self.undo_stack.push(self.canvas.clone());
                 self.canvas.remove(i);
             }
             if self.canvas.is_empty() {
