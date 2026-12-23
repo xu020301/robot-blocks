@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.09
+//! RobotBlocks 全 Rust 原生版 v0.10
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,12 +6,12 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const BLOCK_W: f32 = 260.0;
-const BLOCK_H: f32 = 44.0;
-const EXPR_W: f32 = 160.0;
-const EXPR_H: f32 = 36.0;
-const INDENT: f32 = 28.0;
-const BOTTOM_BAR: f32 = 18.0;
+const BLOCK_H: f32 = 40.0;
+const EXPR_H: f32 = 32.0;
+const INDENT: f32 = 24.0;
+const BOTTOM_BAR: f32 = 16.0;
+const EMPTY_BODY_H: f32 = 36.0;
+const SLOT_H: f32 = 28.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Shape { Statement, CBlock, Expr }
@@ -45,15 +45,50 @@ impl Block {
     fn has_param(&self) -> bool {
         !matches!(self.kind.as_str(), "motor_stop")
     }
+    fn text_w(text: &str) -> f32 {
+        text.chars().map(|c| if c.is_ascii() { 8.0 } else { 15.0 }).sum()
+    }
+    fn slot_w(&self) -> f32 {
+        match &self.input {
+            Some(e) => e.width(),
+            None => (Self::text_w(&self.value) + 30.0).clamp(56.0, 150.0),
+        }
+    }
+    fn slot_x(&self) -> f32 { 14.0 + Self::text_w(&self.label) + 12.0 }
+    fn header_w(&self) -> f32 {
+        if self.has_param() { self.slot_x() + self.slot_w() + 10.0 }
+        else { Self::text_w(&self.label) + 28.0 }
+    }
     fn width(&self) -> f32 {
-        if self.shape() == Shape::Expr { EXPR_W } else { BLOCK_W }
+        match self.shape() {
+            Shape::Expr => {
+                let text = if self.value.is_empty() { self.label.clone() }
+                    else { format!("{} {}", self.label, self.value) };
+                (Self::text_w(&text) + 30.0).max(76.0)
+            }
+            Shape::Statement => self.header_w().max(140.0),
+            Shape::CBlock => {
+                let body_w = self.body.as_ref()
+                    .map(|b| INDENT + b.chain_width() + 10.0)
+                    .unwrap_or(INDENT + 150.0);
+                self.header_w().max(body_w).max(180.0)
+            }
+        }
+    }
+    fn chain_width(&self) -> f32 {
+        self.width().max(self.next.as_ref().map(|n| n.chain_width()).unwrap_or(0.0))
+    }
+    fn slot_rect(&self, origin: egui::Pos2) -> egui::Rect {
+        egui::Rect::from_min_size(
+            origin + egui::vec2(self.slot_x(), (BLOCK_H - SLOT_H) / 2.0),
+            egui::vec2(self.slot_w(), SLOT_H))
     }
     fn height(&self) -> f32 {
         match self.shape() {
             Shape::Expr => EXPR_H,
             Shape::Statement => BLOCK_H,
             Shape::CBlock => BLOCK_H
-                + self.body.as_ref().map(|b| b.chain_height()).unwrap_or(BLOCK_H)
+                + self.body.as_ref().map(|b| b.chain_height()).unwrap_or(EMPTY_BODY_H)
                 + BOTTOM_BAR,
         }
     }
@@ -287,15 +322,14 @@ fn collect_targets(block: &Block, origin: egui::Pos2, head: usize,
                    path: &mut Vec<u8>, out: &mut Vec<SnapTarget>) {
     // 参数槽（语句/C形头部右侧）
     if block.shape() != Shape::Expr && block.has_param() {
-        let slot = egui::Rect::from_min_size(
-            origin + egui::vec2(BLOCK_W - 110.0, 6.0), egui::vec2(102.0, 32.0));
+        let slot = block.slot_rect(origin);
         out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Input, rect: slot });
     }
     // C形内部
     if block.shape() == Shape::CBlock {
-        let inner_h = block.body.as_ref().map(|b| b.chain_height()).unwrap_or(BLOCK_H);
+        let inner_h = block.body.as_ref().map(|b| b.chain_height()).unwrap_or(EMPTY_BODY_H);
         let inner = egui::Rect::from_min_size(
-            origin + egui::vec2(INDENT, BLOCK_H), egui::vec2(BLOCK_W - INDENT, inner_h));
+            origin + egui::vec2(INDENT, BLOCK_H), egui::vec2(block.width() - INDENT, inner_h));
         out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Body, rect: inner });
         if let Some(body) = &block.body {
             path.push(1);
@@ -314,7 +348,7 @@ fn collect_targets(block: &Block, origin: egui::Pos2, head: usize,
             if block.shape() != Shape::Expr {
                 let tail = egui::Rect::from_min_size(
                     origin + egui::vec2(0.0, block.height() - 16.0),
-                    egui::vec2(BLOCK_W, 48.0));
+                    egui::vec2(block.width(), 48.0));
                 out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Next, rect: tail });
             }
         }
@@ -330,80 +364,128 @@ fn append_next(block: &mut Block, new: Block) {
 }
 
 // ---------- 绘制 ----------
-fn draw_block(painter: &egui::Painter, block: &Block, origin: egui::Pos2, zoom: f32) {
-    let colour = egui::Color32::from_rgb(block.colour[0], block.colour[1], block.colour[2]);
-    let w = block.width() * zoom;
+// 组合式轮廓（圆角矩形+梯形凸口+凹口阴影），避免凹多边形填充问题
+fn darken(c: [u8;3], f: f32) -> egui::Color32 {
+    egui::Color32::from_rgb((c[0] as f32*f) as u8, (c[1] as f32*f) as u8, (c[2] as f32*f) as u8)
+}
+fn tab_points(origin: egui::Pos2, y: f32, zoom: f32) -> Vec<egui::Pos2> {
+    vec![
+        origin + egui::vec2(18.0*zoom, y),
+        origin + egui::vec2(48.0*zoom, y),
+        origin + egui::vec2(43.0*zoom, y + 7.0*zoom),
+        origin + egui::vec2(23.0*zoom, y + 7.0*zoom),
+    ]
+}
+fn draw_silhouette(painter: &egui::Painter, block: &Block, origin: egui::Pos2,
+                   zoom: f32, colour: egui::Color32, stroke: egui::Stroke) {
+    let w = block.width()*zoom;
     match block.shape() {
         Shape::Expr => {
-            let rect = egui::Rect::from_min_size(origin, egui::vec2(w, EXPR_H * zoom));
-            painter.rect_filled(rect, EXPR_H * zoom / 2.0, colour);
+            let r = egui::Rect::from_min_size(origin, egui::vec2(w, EXPR_H*zoom));
+            painter.rect_filled(r, EXPR_H*zoom/2.0, colour);
+            if stroke.width > 0.0 { painter.rect_stroke(r, EXPR_H*zoom/2.0, stroke); }
+        }
+        Shape::Statement => {
+            let r = egui::Rect::from_min_size(origin, egui::vec2(w, BLOCK_H*zoom));
+            painter.rect_filled(r, 9.0*zoom, colour);
+            painter.add(egui::Shape::convex_polygon(
+                tab_points(origin, (BLOCK_H-2.0)*zoom, zoom), colour, stroke));
+            if stroke.width > 0.0 { painter.rect_stroke(r, 9.0*zoom, stroke); }
+        }
+        Shape::CBlock => {
+            let inner_h = block.body.as_ref().map(|b| b.chain_height()).unwrap_or(EMPTY_BODY_H);
+            let header = egui::Rect::from_min_size(origin, egui::vec2(w, BLOCK_H*zoom));
+            let spine = egui::Rect::from_min_size(
+                origin + egui::vec2(0.0, BLOCK_H*zoom),
+                egui::vec2(INDENT*zoom, inner_h*zoom));
+            let bottom = egui::Rect::from_min_size(
+                origin + egui::vec2(0.0, (BLOCK_H+inner_h)*zoom),
+                egui::vec2(w, BOTTOM_BAR*zoom));
+            painter.rect_filled(header, 9.0*zoom, colour);
+            painter.rect_filled(spine, 0.0, colour);
+            painter.rect_filled(bottom, 9.0*zoom, colour);
+            // 填平 header/spine/bottom 圆角接缝
+            painter.rect_filled(egui::Rect::from_min_size(
+                origin + egui::vec2(0.0, (BLOCK_H-9.0)*zoom),
+                egui::vec2(INDENT*zoom, 18.0*zoom)), 0.0, colour);
+            painter.rect_filled(egui::Rect::from_min_size(
+                origin + egui::vec2(0.0, (BLOCK_H+inner_h-2.0)*zoom),
+                egui::vec2(INDENT*zoom, 10.0*zoom)), 0.0, colour);
+            painter.add(egui::Shape::convex_polygon(
+                tab_points(origin, (block.height()-2.0)*zoom, zoom), colour, stroke));
+            if stroke.width > 0.0 {
+                painter.rect_stroke(header, 9.0*zoom, stroke);
+                painter.rect_stroke(bottom, 9.0*zoom, stroke);
+                painter.line_segment([spine.left_top(), spine.left_bottom()], stroke);
+            }
+        }
+    }
+}
+fn draw_block(painter: &egui::Painter, block: &Block, origin: egui::Pos2, zoom: f32) {
+    // 先画 next，使本块底部凸口压在下一块凹口上，严丝合缝
+    if let Some(next) = &block.next {
+        draw_block(painter, next, origin + egui::vec2(0.0, block.height()*zoom), zoom);
+    }
+    let colour = egui::Color32::from_rgb(block.colour[0], block.colour[1], block.colour[2]);
+    let edge = egui::Stroke::new(1.2, darken(block.colour, 0.72));
+    // 轻微阴影
+    draw_silhouette(painter, block, origin + egui::vec2(2.0, 3.0)*zoom, zoom,
+        egui::Color32::from_rgba_unmultiplied(0,0,0,38), egui::Stroke::NONE);
+    draw_silhouette(painter, block, origin, zoom, colour, edge);
+    match block.shape() {
+        Shape::Expr => {
+            let rect = egui::Rect::from_min_size(origin,
+                egui::vec2(block.width()*zoom, EXPR_H*zoom));
             let text = if block.value.is_empty() { block.label.clone() }
                 else { format!("{} {}", block.label, block.value) };
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, text,
-                egui::FontId::proportional(14.0 * zoom), egui::Color32::WHITE);
+                egui::FontId::proportional(14.0*zoom), egui::Color32::WHITE);
         }
         Shape::Statement | Shape::CBlock => {
-            let header = egui::Rect::from_min_size(origin, egui::vec2(w, BLOCK_H * zoom));
-            painter.rect_filled(header, 10.0 * zoom, colour);
-            // 底部凸口
-            painter.rect_filled(egui::Rect::from_min_size(
-                egui::pos2(origin.x + 18.0 * zoom,
-                           origin.y + block.height() * zoom - 2.0),
-                egui::vec2(28.0 * zoom, 8.0 * zoom)), 3.0, colour);
-            painter.text(header.left_center() + egui::vec2(14.0 * zoom, 0.0),
+            // 顶部凹口（深色梯形阴影，上块凸口落入此处）
+            painter.add(egui::Shape::convex_polygon(
+                tab_points(origin, 0.0, zoom),
+                egui::Color32::from_rgba_unmultiplied(0,0,0,42), egui::Stroke::NONE));
+            painter.text(origin + egui::vec2(14.0*zoom, BLOCK_H*zoom/2.0),
                 egui::Align2::LEFT_CENTER, &block.label,
-                egui::FontId::proportional(15.0 * zoom), egui::Color32::WHITE);
-            // 参数槽
+                egui::FontId::proportional(15.0*zoom), egui::Color32::WHITE);
             if block.has_param() {
+                let slot0 = block.slot_rect(egui::Pos2::ZERO);
                 let slot = egui::Rect::from_min_size(
-                    origin + egui::vec2((BLOCK_W - 110.0) * zoom, 6.0 * zoom),
-                    egui::vec2(102.0 * zoom, 32.0 * zoom));
+                    origin + slot0.min.to_vec2()*zoom, slot0.size()*zoom);
                 match &block.input {
                     Some(e) => {
                         let ec = egui::Color32::from_rgb(e.colour[0], e.colour[1], e.colour[2]);
-                        painter.rect_filled(slot, 16.0 * zoom, ec);
-                        painter.rect_stroke(slot, 16.0 * zoom,
-                            egui::Stroke::new(1.5, egui::Color32::WHITE));
+                        painter.rect_filled(slot, SLOT_H*zoom/2.0, ec);
+                        painter.rect_stroke(slot, SLOT_H*zoom/2.0,
+                            egui::Stroke::new(1.2, darken(e.colour, 0.72)));
                         let text = if e.value.is_empty() { e.label.clone() }
                             else { format!("{} {}", e.label, e.value) };
                         painter.text(slot.center(), egui::Align2::CENTER_CENTER, text,
-                            egui::FontId::proportional(13.0 * zoom), egui::Color32::WHITE);
+                            egui::FontId::proportional(13.0*zoom), egui::Color32::WHITE);
                     }
                     None => {
-                        painter.rect_filled(slot, 16.0 * zoom,
-                            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 55));
+                        painter.rect_filled(slot, SLOT_H*zoom/2.0,
+                            egui::Color32::from_rgba_unmultiplied(0,0,0,55));
                         painter.text(slot.center(), egui::Align2::CENTER_CENTER, &block.value,
-                            egui::FontId::proportional(14.0 * zoom), egui::Color32::WHITE);
+                            egui::FontId::proportional(14.0*zoom), egui::Color32::WHITE);
                     }
                 }
             }
             if block.shape() == Shape::CBlock {
-                let inner_h = block.body.as_ref()
-                    .map(|b| b.chain_height()).unwrap_or(BLOCK_H);
-                // 左侧竖脊 + 底部横条（C形）
-                painter.rect_filled(egui::Rect::from_min_size(
-                    origin + egui::vec2(0.0, BLOCK_H * zoom),
-                    egui::vec2(INDENT * zoom, inner_h * zoom)), 0.0, colour);
-                painter.rect_filled(egui::Rect::from_min_size(
-                    origin + egui::vec2(0.0, (BLOCK_H + inner_h) * zoom),
-                    egui::vec2(w, BOTTOM_BAR * zoom)), 8.0 * zoom, colour);
                 match &block.body {
                     Some(body) => draw_block(painter, body,
-                        origin + egui::vec2(INDENT * zoom, BLOCK_H * zoom), zoom),
+                        origin + egui::vec2(INDENT*zoom, BLOCK_H*zoom), zoom),
                     None => {
-                        painter.text(
-                            origin + egui::vec2((INDENT + 12.0) * zoom,
-                                                (BLOCK_H + BLOCK_H / 2.0) * zoom),
+                        painter.text(origin + egui::vec2((INDENT+12.0)*zoom,
+                            (BLOCK_H + EMPTY_BODY_H/2.0)*zoom),
                             egui::Align2::LEFT_CENTER, "把积木拖到这里",
-                            egui::FontId::proportional(13.0 * zoom),
-                            egui::Color32::from_rgba_unmultiplied(128, 128, 128, 180));
+                            egui::FontId::proportional(13.0*zoom),
+                            egui::Color32::from_rgba_unmultiplied(128,128,128,180));
                     }
                 }
             }
         }
-    }
-    if let Some(next) = &block.next {
-        draw_block(painter, next, origin + egui::vec2(0.0, block.height() * zoom), zoom);
     }
 }
 
@@ -424,7 +506,7 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self { cats: categories(), selected_cat: None, canvas: vec![],
-               output: vec!["RobotBlocks v0.09 就绪".into()], dark: false,
+               output: vec!["RobotBlocks v0.10 就绪".into()], dark: false,
                undo_stack: vec![], term_input: String::new(),
                selected: None, zoom: 1.0, pan: egui::Vec2::ZERO }
     }
@@ -466,7 +548,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("RobotBlocks");
-                ui.label("v0.09");
+                ui.label("v0.10");
                 ui.separator();
                 if ui.button("▶ 试运行").clicked() { self.trial_run(); }
                 if ui.button("↩ 撤回").clicked() {
@@ -576,14 +658,16 @@ impl eframe::App for App {
                 ui.add_space(4.0);
                 let blocks = self.cats[ci].blocks.clone();
                 for b in blocks {
-                    let colour = egui::Color32::from_rgb(b.colour[0], b.colour[1], b.colour[2]);
-                    let text = if b.value.is_empty() { b.label.clone() }
-                        else { format!("{} {}", b.label, b.value) };
-                    let rounding = if b.shape() == Shape::Expr { 20.0 } else { 10.0 };
-                    let btn = egui::Button::new(
-                        egui::RichText::new(text).color(egui::Color32::WHITE))
-                        .fill(colour).rounding(rounding);
-                    if ui.add_sized([212.0, 42.0], btn).clicked() {
+                    let scale = (212.0 / b.width()).min(0.92);
+                    let size = egui::vec2(b.width()*scale, b.height()*scale + 8.0);
+                    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                    let painter = ui.painter_at(rect);
+                    draw_block(&painter, &b, rect.min, scale);
+                    if resp.hovered() {
+                        painter.rect_stroke(rect.expand(2.0), 10.0,
+                            egui::Stroke::new(1.5, egui::Color32::from_rgb(255,179,64)));
+                    }
+                    if resp.clicked() {
                         self.snapshot();
                         let mut nb = b.clone();
                         nb.x = 60.0;
@@ -591,7 +675,7 @@ impl eframe::App for App {
                         self.canvas.push(nb);
                         self.selected = Some(self.canvas.len() - 1);
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                 }
             });
         }
@@ -641,7 +725,7 @@ impl eframe::App for App {
             for i in 0..self.canvas.len() {
                 let (bx, by, bw, bh) = {
                     let b = &self.canvas[i];
-                    (b.x, b.y, b.width(), b.chain_height())
+                    (b.x, b.y, b.chain_width(), b.chain_height())
                 };
                 let pos = canvas_rect.min + pan + egui::vec2(bx, by) * zoom;
                 let rect = egui::Rect::from_min_size(pos, egui::vec2(bw * zoom, bh * zoom));
@@ -722,7 +806,7 @@ impl eframe::App for App {
                         }
                     }
                     if let Some(mut old) = evicted {
-                        old.x = self.canvas[t].x + BLOCK_W + 24.0;
+                        old.x = self.canvas[t].x + self.canvas[t].width() + 24.0;
                         old.y = self.canvas[t].y;
                         self.canvas.push(old);
                     }
