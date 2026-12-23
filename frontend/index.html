@@ -74,14 +74,15 @@
   body.dark #code { background:#000; }
   body.dark .blocklyToolboxDiv { background:rgba(28,28,30,.8)!important; border-right-color:rgba(255,255,255,.12); }
   body.dark .blocklyFlyoutBackground { fill:rgba(36,36,38,.88)!important; }
-  .blocklyTreeRow { text-align:center; will-change:transform; }
+  .blocklyTreeRow { display:flex!important; align-items:center; justify-content:center; will-change:transform; }
+  .blocklyTreeIcon { display:none!important; }
   .blocklyToolboxContents > div:nth-child(1) .blocklyTreeRow { background:#0a84ff; }
   .blocklyToolboxContents > div:nth-child(2) .blocklyTreeRow { background:#64d2ff; }
   .blocklyToolboxContents > div:nth-child(3) .blocklyTreeRow { background:#ff9f0a; }
   .blocklyToolboxContents > div:nth-child(4) .blocklyTreeRow { background:#5e5ce6; }
   .blocklyToolboxContents > div:nth-child(5) .blocklyTreeRow { background:#30d158; }
   .blocklyToolboxContents > div:nth-child(6) .blocklyTreeRow { background:#ff375f; }
-  .blocklyTreeLabel { display:inline-block; text-align:center; }
+  .blocklyTreeLabel { text-align:center; margin:0; padding:0; }
   #controls { position:absolute; right:16px; bottom:16px; display:flex; flex-direction:column; gap:8px; z-index:10; }
   .ctl { width:42px; height:42px; border-radius:14px; border:1px solid rgba(255,255,255,.85);
          background:rgba(255,255,255,.72); backdrop-filter:blur(16px) saturate(180%);
