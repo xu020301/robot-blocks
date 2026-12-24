@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.61
+//! RobotBlocks 全 Rust 原生版 v0.62
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.61";
+const VERSION: &str = "0.62";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -2901,7 +2901,10 @@ struct SnapHint {
 fn snap_candidate(targets: &[SnapTarget], drag: &Block,
              drag_pos: egui::Pos2, zoom: f32,
              radius_factor: f32) -> Option<SnapHint> {
-    if drag.is_hat() || drag.kind == "module_def" { return None; }
+    if drag.kind == "module_def" { return None; }
+    // 帽子块此前被整体排除：拖「程序开始」到链上方永远不建链，
+    // 视觉堆叠成假连接。帽子只允许插入链头上方（其底边接链头），
+    // 不进 C腔/链尾/链中间。
     let is_expr = drag.shape() == Shape::Expr;
     let anchor = snap_anchor(drag, drag_pos);
     let drag_bool = drag.is_bool_expr();
@@ -2915,22 +2918,23 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
                 (28.0, 0.0, t.rect.center())
             }
             SnapKind::Body | SnapKind::Body2 => {
-                if is_expr { continue; }
-                (30.0, 4.0, t.rect.min + egui::vec2(2.0, BLOCK_H / 2.0))
+                if is_expr || drag.is_hat() { continue; }
+                (48.0, 4.0, t.rect.min + egui::vec2(2.0, BLOCK_H / 2.0))
             }
             SnapKind::Next => {
-                if is_expr { continue; }
-                (30.0, 8.0,
+                if is_expr || drag.is_hat() { continue; }
+                (48.0, 8.0,
                  egui::pos2(t.rect.min.x + 2.0,
                             t.rect.min.y + 8.0 + BLOCK_H / 2.0))
             }
             SnapKind::Before => {
                 if is_expr { continue; }
+                if drag.is_hat() && !t.path.is_empty() { continue; }
                 // 理想落位：拖拽链底边贴目标顶边、左缘对齐；
                 // 锚点（左缘中点）理想位置随拖拽链高上移。
                 // 容差放宽到一块高：自上往下拖到与目标重叠时仍插入，
                 // 不必精确停在贴边位置
-                (44.0, 2.0,
+                (64.0, 2.0,
                  egui::pos2(t.rect.min.x + 2.0,
                             t.rect.min.y - drag.chain_height()
                                 + BLOCK_H / 2.0))
@@ -4305,6 +4309,7 @@ struct App {
     context_menu_pre: Option<((Vec<Block>, Vec<String>, Vec<String>), String)>,
     canvas_rect: Option<egui::Rect>,
     drag_chain: Option<usize>, // 正在拖拽的链（松手判定删除/吸附，不依赖 drag_stopped）
+    drag_grab: egui::Vec2, // 整链抓取偏移（画布坐标）：绝对定位防增量丢帧假连接
     drag_last_pos: Option<egui::Pos2>, // 拖拽速度跟踪：上一帧指针位置
     drag_velocity: egui::Vec2, // 平滑后的拖拽速度向量（px/s），三角删除探测用
     inline_edit: Option<InlineEdit>, // 点击参数槽的内联编辑
@@ -4377,7 +4382,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.61 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.62 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -4397,7 +4402,7 @@ impl Default for App {
                detach_drag: None, detach_grab: egui::Vec2::ZERO, context_menu: None, context_menu_just_opened: false, context_menu_pre: None,
                workspace_menu: None, workspace_menu_just_opened: false,
                confirm_delete_all: false,
-               drag_chain: None, drag_last_pos: None,
+               drag_chain: None, drag_grab: egui::Vec2::ZERO, drag_last_pos: None,
                drag_velocity: egui::Vec2::ZERO, inline_edit: None,
                project_path: None, dirty: false, last_hash: 0, last_autosave: 0.0,
                pending_new: false, pending_open: false, pending_hash: 0, target_lang: TargetLang::Python,
@@ -6304,16 +6309,30 @@ impl eframe::App for App {
                     && resp.drag_started() {
                     // 移动整链前快照：否则撤销会跳过移动、误撤上一步操作
                     self.snapshot();
+                    if let Some(press) = ctx.input(|inp| inp.pointer.press_origin())
+                        .or_else(|| ctx.pointer_latest_pos()) {
+                        let point = ((press - canvas_rect.min - pan) / zoom).to_pos2();
+                        self.drag_grab = point - egui::pos2(bx, by);
+                    }
                 }
                 if self.detach_drag.is_none() && detach_req.is_none()
                     && (resp.drag_started() || resp.dragged()) {
                     dragging = Some(i);
                     self.drag_chain = Some(i);
                 }
-                if self.detach_drag.is_none() && detach_req.is_none() && resp.dragged() {
+                if self.detach_drag.is_none() && detach_req.is_none()
+                    && self.drag_chain == Some(i)
+                    && (resp.dragged() || resp.drag_stopped()
+                        || ctx.input(|inp| inp.pointer.primary_released())) {
+                    // 绝对定位：旧版增量 drag_delta 在松手帧不触发 dragged()，
+                    // 最后一段位移丢失，积木停在视觉贴合处但吸附判定坐标偏出，
+                    // 松手只落位置不建链（假连接）。按抓取偏移对齐指针终点。
                     any_block_dragged = true;
-                    self.canvas[i].x += resp.drag_delta().x / zoom;
-                    self.canvas[i].y += resp.drag_delta().y / zoom;
+                    if let Some(pointer) = ctx.pointer_latest_pos() {
+                        let point = ((pointer - canvas_rect.min - pan) / zoom).to_pos2();
+                        self.canvas[i].x = point.x - self.drag_grab.x;
+                        self.canvas[i].y = point.y - self.drag_grab.y;
+                    }
                 }
                 if resp.double_clicked() && self.detach_drag.is_none() {
                     // 双击左键同样打开功能菜单（命中具体子积木）；
@@ -8268,5 +8287,53 @@ mod tests {
         let mid = canvas[idx].next.as_ref().expect("应有第二块");
         assert_eq!(mid.value, "B");
         assert_eq!(mid.next.as_ref().map(|x| x.value.as_str()), Some("C"));
+    }
+
+    #[test]
+    fn snap_actually_links_chain() {
+        // 截图场景：程序开始拖到设A上方、输出拖到重复执行直到下方，
+        // 必须真建 next 链，遍历顺序完整，不是视觉堆叠
+        fn kinds(b: &Block, out: &mut Vec<String>) {
+            out.push(b.kind.clone());
+            if let Some(n) = &b.next { kinds(n, out); }
+        }
+        let mut set_a = Block::new("var_set", "设 A 为", [255,55,95], "0");
+        set_a.x = 200.0; set_a.y = 244.0;
+        let mut hat = Block::new("program_start", "程序开始", [255,159,10], "");
+        hat.x = 200.0; hat.y = 200.0;
+        let mut ts = Vec::new();
+        collect_targets(&set_a, egui::pos2(200.0, 244.0), 0,
+                        &mut Vec::new(), &mut ts);
+        let t = find_snap(&ts, &hat, egui::pos2(hat.x, hat.y))
+            .expect("帽子拖到链头上方应吸附建链");
+        assert!(t.kind == SnapKind::Before);
+        let mut canvas = vec![set_a, hat];
+        let idx = apply_snap(&mut canvas, 1, &t).expect("应建链");
+        assert_eq!(canvas.len(), 1);
+        let mut ks = Vec::new(); kinds(&canvas[idx], &mut ks);
+        assert_eq!(ks, vec!["program_start", "var_set"]);
+        // 视觉贴合带小间隙/重叠也建链：输出在 C块下方 12px、左偏 10px
+        let mut rep = Block::new("while", "重复执行直到", [94,92,230], "真");
+        rep.x = 200.0; rep.y = 200.0;
+        let out_b = Block::new("text_print", "输出", [255,159,10], "1");
+        let mut ts2 = Vec::new();
+        collect_targets(&rep, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts2);
+        let pos = egui::pos2(210.0, 200.0 + rep.height() + 12.0);
+        let t = find_snap(&ts2, &out_b, pos).expect("贴合间隙应吸附");
+        assert!(t.kind == SnapKind::Next);
+        let mut canvas = vec![rep, out_b];
+        let idx = apply_snap(&mut canvas, 1, &t).expect("应接链尾");
+        let mut ks = Vec::new(); kinds(&canvas[idx], &mut ks);
+        assert_eq!(ks, vec!["while", "text_print"]);
+        // 帽子不进 C腔/链中间
+        let ifb = Block::new("if", "如果", [255,159,10], "真");
+        let mut ts3 = Vec::new();
+        collect_targets(&ifb, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut ts3);
+        let hat2 = Block::new("program_start", "程序开始", [255,159,10], "");
+        assert!(find_snap(&ts3, &hat2,
+                          egui::pos2(INDENT, BLOCK_H)).is_none(),
+                "帽子不应进 C腔");
     }
 }
