@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.59
+//! RobotBlocks 全 Rust 原生版 v0.60
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.59";
+const VERSION: &str = "0.60";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -3641,9 +3641,9 @@ fn outline_quad(pts: &mut Vec<egui::Vec2>, ctrl: egui::Vec2, end: egui::Vec2) {
     let start = *pts.last().unwrap();
     for i in 1..=6 {
         let t = i as f32 / 6.0;
-        let a = start.lerp(ctrl, t);
-        let b = ctrl.lerp(end, t);
-        pts.push(a.lerp(b, t));
+        let a = start + (ctrl - start) * t;
+        let b = ctrl + (end - ctrl) * t;
+        pts.push(a + (b - a) * t);
     }
 }
 /// 积木轮廓点列（本地坐标，与 block_svg 路径一致）
@@ -4313,7 +4313,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.59 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.60 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
