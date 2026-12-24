@@ -112,6 +112,21 @@ pub(crate) fn cat_panel_width(names: &[String]) -> f32 {
     btn + 16.0
 }
 
+/// 范围槽手打值钳制：纯数字（含小数）四舍五入后钳到
+/// [lo, hi] 并写成整数；空值/变量名/表达式原样保留
+/// （嵌入表达式的范围由试运行校验，不在这里改写）。
+pub(crate) fn clamp_range_text(range: (i32, i32), text: &str) -> String {
+    let t = text.trim();
+    match t.parse::<f64>() {
+        Ok(v) if v.is_finite() => {
+            let n = (v.round() as i64)
+                .clamp(range.0 as i64, range.1 as i64);
+            n.to_string()
+        }
+        _ => t.to_string(),
+    }
+}
+
 pub(crate) fn categories() -> Vec<Category> { categories_lang(false) }
 
 /// 分类/分节/积木标签按界面语言生成；kind 与 value 内部值不变
@@ -2777,6 +2792,35 @@ impl Block {
             | ("hw_spi_write", Left) | ("hw_spi_transfer", Left) => HW_BUS0,
             ("hw_timer_start", Left) | ("hw_timer_read", Left)
             | ("hw_timer_stop", Value) => HW_TIMERS,
+            _ => return None,
+        })
+    }
+    /// 有固定范围的数值槽：点槽/属性框里给横滑块，滑块本身
+    /// 出不了界；手打纯数字超范围时确认即钳到边界（见
+    /// clamp_range_text）。表达式/变量仍可嵌入，试运行时
+    /// 按同一范围真校验报错。无固定上限的（延时/频率/周期）
+    /// 不给滑块，只在试运行校验非负/正整数。
+    pub(crate) fn slot_range(&self, field: EditField)
+        -> Option<(i32, i32)> {
+        use EditField::*;
+        Some(match (self.kind.as_str(), field) {
+            // PWM 占空比与 SPI 字节都是 8 位：0-255
+            ("hw_pwm_write", Value) | ("hw_spi_write", Value)
+            | ("hw_spi_transfer", Right) => (0, 255),
+            // 重复次数试运行上限 1000（防死循环步数预算）
+            ("repeat", Value) => (0, 1000),
+            // 舵机角度 0-180 度，小车转弯角度 0-360 度
+            ("ext_servo_angle", Value) => (0, 180),
+            ("ext_car_turn_left", Value)
+            | ("ext_car_turn_right", Value) => (0, 360),
+            // 速度/亮度/音量按百分比 0-100
+            ("ext_car_forward", Value) | ("ext_car_backward", Value)
+            | ("ext_car_set_speed", Value)
+            | ("ext_motor_run", Value) | ("ext_motor_reverse", Value)
+            | ("ext_servo_speed", Value)
+            | ("ext_led_on", Value) | ("ext_led_breathe", Value)
+            | ("ext_display_brightness", Value)
+            | ("ext_buzzer_volume", Value) => (0, 100),
             _ => return None,
         })
     }

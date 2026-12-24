@@ -1723,9 +1723,11 @@ impl Block {
                 vars.get(&format!("__hw_adc_{key}"))
                     .and_then(|v| v.as_num()).unwrap_or(0.0))),
             "hw_pwm_write" => {
-                if !(0.0..=100.0).contains(&num(1)) {
+                // 占空比 8 位 0-255（与滑块范围 slot_range 一致，
+                // 默认值 128 即半亮；此前误写 0-100 与默认值矛盾）
+                if !(0.0..=255.0).contains(&num(1)) {
                     return Err(format!(
-                        "PWM占空比须为 0 到 100，实际 {}", num(1)));
+                        "PWM占空比须为 0 到 255，实际 {}", num(1)));
                 }
                 vars.insert(format!("__hw_pin_{key}_pwm"), args[1].clone());
                 Ok(Value::None)
@@ -3550,7 +3552,8 @@ impl Block {
         let out_before = out.len();
         let flow = match self.kind.as_str() {
             "repeat" => match self.eval_param_num(vars, out, modules, depth) {
-                Ok(v) if !v.is_finite() || v.fract() != 0.0 || v > 1000.0 => {
+                Ok(v) if !v.is_finite() || v.fract() != 0.0
+                    || v < 0.0 || v > 1000.0 => {
                     out.push(format!(
                         "错误：重复次数须为 0 到 1000 的整数，实际 {v}"));
                     Flow::Error
@@ -3924,6 +3927,16 @@ impl Block {
                         }
                     } else {
                         self.eval_param_num(vars, out, modules, depth)
+                    };
+                    // 范围槽（舵机角度/速度/亮度/音量等）嵌入
+                    // 变量算出超范围值时同样真报错，不静默钳制
+                    let check = match (check, self.slot_range(
+                        EditField::Value)) {
+                        (Ok(v), Some((lo, hi)))
+                            if v < lo as f64 || v > hi as f64 =>
+                            Err(format!(
+                                "参数须为 {lo} 到 {hi}，实际 {v}")),
+                        (other, _) => other,
                     };
                     if let Err(e) = check {
                         out.push(format!("错误：{e}（{}参数）", self.label));

@@ -198,6 +198,28 @@ pub(crate) fn pin_menu_options(ui: &mut egui::Ui, options: &[&str],
     (chosen, rect.union(row.response.rect), confirmed)
 }
 
+/// 范围槽横滑块：滑块值恒在 [lo, hi] 内出不了界，拖动即
+/// 写回文本；文本是变量/表达式时滑块停在下限、不改文本，
+/// 只有真拖动才把文本换成滑块数值。右侧标范围端点。
+pub(crate) fn range_slider(ui: &mut egui::Ui, text: &mut String,
+                            range: (i32, i32), width: f32)
+    -> egui::Rect {
+    let (lo, hi) = range;
+    let mut val: i32 = text.trim().parse::<f64>()
+        .map(|v| v.round() as i64)
+        .unwrap_or(lo as i64)
+        .clamp(lo as i64, hi as i64) as i32;
+    ui.spacing_mut().slider_width = width.max(60.0);
+    let row = ui.horizontal(|ui| {
+        let resp = ui.add(egui::Slider::new(&mut val, lo..=hi));
+        if resp.changed() {
+            *text = val.to_string();
+        }
+        ui.label(format!("{lo}–{hi}"));
+    });
+    row.response.rect
+}
+
 /// 子功能面板分节标题 + 分割线
 pub(crate) fn section_header(ui: &mut egui::Ui, title: &str) {
     ui.add_space(8.0);
@@ -291,9 +313,6 @@ pub(crate) fn module_panel_entry(ui: &mut egui::Ui) -> bool {
         painter.line_segment([egui::pos2(chip.right(), center.y + off),
             egui::pos2(chip.right() + 4.5, center.y + off)], pin);
     }
-    // 右下小圆点：导入/添加的单强调色标记
-    painter.circle_filled(egui::pos2(chip.right() + 3.0, chip.bottom() + 3.0),
-        3.2, accent);
     let resp = resp.on_hover_text(tr("模块面板 · 导入开发板", "Modules · Import board"));
     resp.clicked()
 }
@@ -3649,15 +3668,23 @@ impl eframe::App for App {
                                         || old.field != field {
                                         self.snapshot();
                                         if old.head < self.canvas.len() {
+                                            // 范围槽切换提交同样钳制超范围手打值
+                                            let old_range = self.canvas[old.head]
+                                                .get_path(&old.path)
+                                                .and_then(|ob| ob.slot_range(old.field));
+                                            let old_text = match old_range {
+                                                Some(r) => clamp_range_text(r, &old.text),
+                                                None => old.text.trim().to_string(),
+                                            };
                                             if let Some(ob) = self.canvas[old.head]
                                                 .get_mut_path(&old.path) {
                                                 match old.field {
                                                     EditField::Value =>
-                                                        ob.value = old.text.trim().to_string(),
+                                                        ob.value = old_text,
                                                     EditField::Left =>
-                                                        ob.left_text = old.text.trim().to_string(),
+                                                        ob.left_text = old_text,
                                                     EditField::Right =>
-                                                        ob.right_text = old.text.trim().to_string(),
+                                                        ob.right_text = old_text,
                                                 }
                                             }
                                         }
@@ -4106,6 +4133,7 @@ impl eframe::App for App {
                 // 不用手打；其余槽仍是文本内联编辑。
                 let dropdown = b.dropdown_options(edit.field);
                 let pin_field = b.is_pin_field(edit.field);
+                let range = b.slot_range(edit.field);
                 let inline_area = egui::Area::new(egui::Id::new("inline_edit"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(screen.min)
@@ -4136,6 +4164,33 @@ impl eframe::App for App {
                                         }
                                     }
                                 });
+                        } else if let Some(range) = range {
+                            // 范围槽：输入框 + 横滑块。滑块出不了界，
+                            // 手打超范围确认时钳到边界；点滑块会让
+                            // 输入框失焦，所以这里失焦不确认，
+                            // 回车或点框外才确认，右键/Esc 取消。
+                            egui::Frame::popup(ui.style())
+                                .inner_margin(egui::Margin::same(6.0))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(260.0);
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut edit.text)
+                                        .desired_width(220.0)
+                                        .font(egui::FontId::proportional(
+                                            (14.0 * self.zoom)
+                                                .clamp(11.0, 20.0))));
+                                    if !edit.focused {
+                                        resp.request_focus();
+                                        edit.focused = true;
+                                    }
+                                    if resp.lost_focus() && ctx.input(|i|
+                                        i.key_pressed(egui::Key::Enter)) {
+                                        confirm = true;
+                                    }
+                                    range_slider(ui, &mut edit.text,
+                                                 range, 150.0);
+                                });
                         } else {
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut edit.text)
@@ -4157,25 +4212,40 @@ impl eframe::App for App {
                         }
                     });
                 // 下拉选择框：右键任意位置或左键点框外空白取消
-                // （与属性框一致），不写回；文本内联编辑保持失焦确认
-                if dropdown.is_some() && !confirm {
+                // （与属性框一致），不写回；文本内联编辑保持失焦确认。
+                // 范围滑块框：右键取消，左键点框外确认（同失焦）。
+                if (dropdown.is_some() || range.is_some()) && !confirm {
                     let pointer_in_popup = ctx.pointer_latest_pos()
                         .map(|pointer| inline_area.response.rect
                             .contains(pointer))
                         .unwrap_or(false);
-                    if inline_dropdown_cancel(edit.just_opened,
-                        ctx.input(|i| i.pointer.secondary_clicked()),
-                        ctx.input(|i| i.pointer.primary_clicked()),
-                        pointer_in_popup) {
-                        cancel = true;
+                    if dropdown.is_some() {
+                        if inline_dropdown_cancel(edit.just_opened,
+                            ctx.input(|i| i.pointer.secondary_clicked()),
+                            ctx.input(|i| i.pointer.primary_clicked()),
+                            pointer_in_popup) {
+                            cancel = true;
+                        }
+                    } else if !edit.just_opened {
+                        if ctx.input(|i| i.pointer.secondary_clicked()) {
+                            cancel = true;
+                        } else if ctx.input(|i|
+                            i.pointer.primary_clicked())
+                            && !pointer_in_popup {
+                            confirm = true;
+                        }
                     }
                 }
                 edit.just_opened = false;
                 if cancel {
                     // Esc/右键/空白点击取消，不写回
                 } else if confirm {
-                    // 无变化不入撤销栈、不清重做栈
-                    let new_text = edit.text.trim().to_string();
+                    // 无变化不入撤销栈、不清重做栈；
+                    // 范围槽手打超范围在此钳到边界
+                    let new_text = match range {
+                        Some(r) => clamp_range_text(r, &edit.text),
+                        None => edit.text.trim().to_string(),
+                    };
                     let old_text = self.canvas[edit.head]
                         .get_path(&edit.path).map(|b| match edit.field {
                             EditField::Value => b.value.clone(),
@@ -4367,6 +4437,15 @@ impl eframe::App for App {
                                                 &mut b.left_text)
                                                 .desired_width(menu_w - 12.0));
                                             interactive.push(te.rect);
+                                            // 范围槽：横滑块 + 失焦钳制，超范围进不去
+                                            if let Some(r) = b.slot_range(EditField::Left) {
+                                                if !te.has_focus() {
+                                                    b.left_text = clamp_range_text(r, &b.left_text);
+                                                }
+                                                interactive.push(range_slider(ui,
+                                                    &mut b.left_text, r,
+                                                    (menu_w - 110.0).max(80.0)));
+                                            }
                                         }
                                         // 同类功能下拉切换：比较/四则/逻辑与或
                                         let op_options: &[&str] = match b.kind.as_str() {
@@ -4405,6 +4484,15 @@ impl eframe::App for App {
                                                 &mut b.right_text)
                                                 .desired_width(menu_w - 12.0));
                                             interactive.push(te.rect);
+                                            // 范围槽：横滑块 + 失焦钳制，超范围进不去
+                                            if let Some(r) = b.slot_range(EditField::Right) {
+                                                if !te.has_focus() {
+                                                    b.right_text = clamp_range_text(r, &b.right_text);
+                                                }
+                                                interactive.push(range_slider(ui,
+                                                    &mut b.right_text, r,
+                                                    (menu_w - 110.0).max(80.0)));
+                                            }
                                         }
                                     } else if b.kind == "logic_bool" {
                                         let cur = b.expr_text();
@@ -4464,6 +4552,15 @@ impl eframe::App for App {
                                                 &mut b.left_text)
                                                 .desired_width(menu_w - 12.0));
                                             interactive.push(te.rect);
+                                            // 范围槽：横滑块 + 失焦钳制，超范围进不去
+                                            if let Some(r) = b.slot_range(EditField::Left) {
+                                                if !te.has_focus() {
+                                                    b.left_text = clamp_range_text(r, &b.left_text);
+                                                }
+                                                interactive.push(range_slider(ui,
+                                                    &mut b.left_text, r,
+                                                    (menu_w - 110.0).max(80.0)));
+                                            }
                                         }
                                     } else if b.is_two_slot() {
                                         // 左槽标签按块种：引脚/端口/总线/编号
@@ -4510,6 +4607,15 @@ impl eframe::App for App {
                                                     &mut b.left_text)
                                                 .desired_width(menu_w - 12.0));
                                             interactive.push(te.rect);
+                                            // 范围槽：横滑块 + 失焦钳制，超范围进不去
+                                            if let Some(r) = b.slot_range(EditField::Left) {
+                                                if !te.has_focus() {
+                                                    b.left_text = clamp_range_text(r, &b.left_text);
+                                                }
+                                                interactive.push(range_slider(ui,
+                                                    &mut b.left_text, r,
+                                                    (menu_w - 110.0).max(80.0)));
+                                            }
                                         }
                                         ui.label(if en { "Parameter:" } else { "参数:" });
                                         if let Some(name) = &embedded_input {
@@ -4552,6 +4658,15 @@ impl eframe::App for App {
                                                     &mut b.value)
                                                 .desired_width(menu_w - 12.0));
                                             interactive.push(te.rect);
+                                            // 范围槽：横滑块 + 失焦钳制，超范围进不去
+                                            if let Some(r) = b.slot_range(EditField::Value) {
+                                                if !te.has_focus() {
+                                                    b.value = clamp_range_text(r, &b.value);
+                                                }
+                                                interactive.push(range_slider(ui,
+                                                    &mut b.value, r,
+                                                    (menu_w - 110.0).max(80.0)));
+                                            }
                                         }
                                     } else if let Some(name) = &embedded_input {
                                         // 条件槽/语句参数槽已嵌入：只显示元素+拆卸
@@ -4592,6 +4707,15 @@ impl eframe::App for App {
                                         let te = ui.add(egui::TextEdit::singleline(
                                             &mut b.value).desired_width(menu_w - 12.0));
                                         interactive.push(te.rect);
+                                        // 范围槽：横滑块 + 失焦钳制，超范围进不去
+                                        if let Some(r) = b.slot_range(EditField::Value) {
+                                            if !te.has_focus() {
+                                                b.value = clamp_range_text(r, &b.value);
+                                            }
+                                            interactive.push(range_slider(ui,
+                                                &mut b.value, r,
+                                                (menu_w - 110.0).max(80.0)));
+                                        }
                                     }
                                 }
                             }

@@ -789,7 +789,7 @@
         let (_, out) = run_block(&empty);
         assert!(out.iter().any(|l| l.contains("参数应为 2 个")), "{out:?}");
         let bad_pwm = Block::hw("hw_pwm_write", "引脚",
-                                [10,132,255], "D9", "150");
+                                [10,132,255], "D9", "300");
         let (_, out) = run_block(&bad_pwm);
         assert!(out.iter().any(|l| l.contains("占空比")), "{out:?}");
         // 引脚块：代码 D13->13/A0 保留，试运行 A0=14；可嵌入参数槽
@@ -2471,6 +2471,54 @@
         // 长扩展名自动放宽，不截断
         assert!(cat_button_width("智能小车") > cat_button_width("硬件"));
         assert!(cat_panel_width(&["硬件".into(), "智能小车".into()]) > 86.0);
+    }
+
+    #[test]
+    fn slot_range_slider_and_clamp() {
+        // 范围槽清单：PWM/SPI 字节 0-255、重复 0-1000、
+        // 舵机角度 0-180、转弯 0-360、速度/亮度/音量 0-100
+        let pwm = Block::hw("hw_pwm_write", "引脚",
+                            [10,132,255], "D9", "128");
+        assert_eq!(pwm.slot_range(EditField::Value), Some((0, 255)));
+        assert_eq!(pwm.slot_range(EditField::Left), None);
+        let spi = Block::hw("hw_spi_transfer", "SPI",
+                            [10,132,255], "0", "255");
+        assert_eq!(spi.slot_range(EditField::Right), Some((0, 255)));
+        let repeat = Block::new("repeat", "重复执行", [94,92,230], "10");
+        assert_eq!(repeat.slot_range(EditField::Value), Some((0, 1000)));
+        let servo = Block::new("ext_servo_angle", "舵机转到 角度",
+                               [63,81,181], "90");
+        assert_eq!(servo.slot_range(EditField::Value), Some((0, 180)));
+        let vol = Block::new("ext_buzzer_volume", "设置音量",
+                             [156,39,176], "50");
+        assert_eq!(vol.slot_range(EditField::Value), Some((0, 100)));
+        // 无固定上限的不给滑块：延时/频率/数字
+        let delay = Block::new("hw_delay_ms", "延时", [10,132,255], "1000");
+        assert_eq!(delay.slot_range(EditField::Value), None);
+        // 手打超范围钳到边界；表达式/变量/空值原样保留
+        assert_eq!(clamp_range_text((0, 255), "300"), "255");
+        assert_eq!(clamp_range_text((0, 255), "-5"), "0");
+        assert_eq!(clamp_range_text((0, 255), "128"), "128");
+        assert_eq!(clamp_range_text((0, 180), "90.6"), "91");
+        assert_eq!(clamp_range_text((0, 255), "x + 1"), "x + 1");
+        assert_eq!(clamp_range_text((0, 255), ""), "");
+        // 试运行同一范围：PWM 默认 128 与 255 合法，300 报错；
+        // 舵机角度 200 报错；重复负数报错
+        for ok in ["128", "255", "0"] {
+            let b = Block::hw("hw_pwm_write", "引脚",
+                              [10,132,255], "D9", ok);
+            let (_, out) = run_block(&b);
+            assert!(!out.iter().any(|l| l.contains("占空比")),
+                    "{ok} 应合法: {out:?}");
+        }
+        let bad_servo = Block::new("ext_servo_angle", "舵机转到 角度",
+                                   [63,81,181], "200");
+        let (_, out) = run_block(&bad_servo);
+        assert!(out.iter().any(|l| l.contains("0 到 180")), "{out:?}");
+        let bad_repeat = Block::new("repeat", "重复执行",
+                                    [94,92,230], "-3");
+        let (_, out) = run_block(&bad_repeat);
+        assert!(out.iter().any(|l| l.contains("重复次数")), "{out:?}");
     }
 
     #[test]
