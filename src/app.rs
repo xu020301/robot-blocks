@@ -889,7 +889,7 @@ impl Default for App {
         // 启动恢复自动保存
         let restored = std::fs::read_to_string(autosave_path()).ok()
             .and_then(|t| serde_json::from_str::<Project>(&t).ok());
-        let (mut canvas0, variables0, mut modules0, project_ext0, restored_msg) =
+        let (mut canvas0, variables0, modules0, project_ext0, restored_msg) =
             match restored {
             Some(pr) => {
                 let n = pr.canvas.len();
@@ -902,7 +902,6 @@ impl Default for App {
         };
         // 旧自动保存里锁定下拉槽误嵌的表达式弹出、恢复下拉默认值
         sanitize_locked_slots(&mut canvas0);
-        canvas0.extend(eject_locked_from(&mut modules0));
         let (auto_update0, mut enabled_ext0, favorite_ext0, recent_ext0,
              ai_settings0, custom_ext0, lang_en0, flyout_width0) =
             load_settings();
@@ -3089,7 +3088,7 @@ impl eframe::App for App {
                                                 egui::FontId::proportional(28.0),
                                                 egui::Color32::WHITE);
                                             if on {
-                                                draw_module_light(painter,
+                                                draw_module_light(&painter,
                                                     egui::pos2(icon.right() - 2.0,
                                                                icon.top() + 2.0),
                                                     6.0,
@@ -5443,8 +5442,6 @@ impl App {
         sanitize_locked_slots(&mut self.canvas);
         self.variables = if pr.variables.is_empty() { vec!["A".into()] } else { pr.variables };
         self.modules = pr.modules;
-        let ejected = eject_locked_from(&mut self.modules);
-        self.canvas.extend(ejected);
         for id in pr.extensions {
             if !self.enabled_extensions.contains(&id) {
                 self.enabled_extensions.push(id);

@@ -2861,11 +2861,12 @@ impl Block {
         } else { EditField::Value };
         if self.slot_locked(input_field) {
             if let Some(e) = self.input.take() { ejected.push(*e); }
+            let default = self.locked_slot_default(input_field);
             let text = if input_field == EditField::Left {
                 &mut self.left_text
             } else { &mut self.value };
             if text.trim().is_empty() {
-                *text = self.locked_slot_default(input_field).into();
+                *text = default.into();
             }
         }
         if self.slot_locked(EditField::Right) {
