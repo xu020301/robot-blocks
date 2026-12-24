@@ -42,7 +42,7 @@ pub(crate) fn fmt_num(v: Option<f64>) -> String {
 }
 
 pub(crate) fn parse_val(s: &str, vars: &HashMap<String, Value>) -> Option<f64> {
-    if let Ok(v) = s.trim().parse::<f64>() { return Some(v); }
+    if let Some(v) = py_number_value(s) { return Some(v); }
     vars.get(s.trim()).and_then(|v| v.as_num())
 }
 
@@ -806,7 +806,7 @@ pub(crate) fn py_method_eval(name: &str, base: Value, args: Vec<Value>)
 pub(crate) fn parse_value_text(s: &str, vars: &HashMap<String, Value>) -> Result<Value, String> {
     let t = s.trim();
     if t.is_empty() { return Err("空值：未填写".into()); }
-    if let Ok(v) = t.parse::<f64>() { return Ok(Value::Num(v)); }
+    if let Some(v) = py_number_value(t) { return Ok(Value::Num(v)); }
     match t {
         "None" => return Ok(Value::None),
         "True" | "真" => return Ok(Value::Bool(true)),
@@ -869,7 +869,7 @@ pub(crate) fn cond_text_valid(expr: &str) -> bool {
     let expr = expr.trim();
     if expr.is_empty() { return false; }
     if matches!(expr, "True" | "False" | "真" | "假") { return true; }
-    if expr.parse::<f64>().is_ok() { return false; }
+    if py_number_value(expr).is_some() { return false; }
     for kw in [" and ", " or "] {
         if let Some((l, r)) = expr.split_once(kw) {
             return cond_text_valid(l) && cond_text_valid(r);
@@ -894,7 +894,7 @@ pub(crate) fn eval_cond_text(expr: &str, vars: &HashMap<String, Value>) -> Resul
     }
     if matches!(expr, "True" | "真") { return Ok(true); }
     if matches!(expr, "False" | "假") { return Ok(false); }
-    if expr.parse::<f64>().is_ok() {
+    if py_number_value(expr).is_some() {
         return Err("条件不能是纯数字，须用比较或逻辑表达式".into());
     }
     // or 优先级低于 and，先拆 or（短路）
@@ -1554,12 +1554,9 @@ impl Block {
         if t.is_empty() { return Err("空值：硬件参数未填写".into()); }
         let generic = |vars: &mut HashMap<String, Value>,
                        out: &mut Vec<String>| -> Result<Value, String> {
-            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                if let Ok(v) = i64::from_str_radix(hex, 16) {
-                    return Ok(Value::Num(v as f64));
-                }
+            if let Some(v) = py_number_value(t) {
+                return Ok(Value::Num(v));
             }
-            if let Ok(v) = t.parse::<f64>() { return Ok(Value::Num(v)); }
             match py_expr(t, 0) {
                 Ok(b) => b.eval_expr(vars, out, modules, depth),
                 Err(_) => parse_value_text(t, vars),
@@ -1590,17 +1587,18 @@ impl Block {
                 } else if let Some(pin) = Self::hw_custom_pin(t) {
                     // 自定义引脚归一（gpio21 与 GPIO21 同一状态键）；
                     // 纯数字编号也走这里，与引脚块嵌入时一致
-                    if pin.parse::<f64>().is_ok() {
-                        Ok(Value::Num(pin.parse().unwrap()))
-                    } else { Ok(Value::Str(pin)) }
-                } else if t.parse::<f64>().is_ok() || t.starts_with('"')
+                    match py_number_value(&pin) {
+                        Some(n) => Ok(Value::Num(n)),
+                        None => Ok(Value::Str(pin)),
+                    }
+                } else if py_number_value(t).is_some() || t.starts_with('"')
                     || t.starts_with('\'') {
                     generic(vars, out)
                 } else { Ok(Value::Str(t.into())) }
             }
             't' => {
                 if t.starts_with('"') || t.starts_with('\'')
-                    || t.parse::<f64>().is_ok() || vars.contains_key(t)
+                    || py_number_value(t).is_some() || vars.contains_key(t)
                     || t.contains(['+', '*', '(', '[']) {
                     generic(vars, out)
                 } else { Ok(Value::Str(t.into())) }
@@ -1908,9 +1906,9 @@ impl Block {
             };
         }
         match self.kind.as_str() {
-            "math_number" => self.value.trim().parse::<f64>()
+            "math_number" => py_number_value(&self.value)
                 .map(Value::Num)
-                .map_err(|_| "空值：数字未填写".to_string()),
+                .ok_or_else(|| "空值：数字未填写".to_string()),
             "var_get" => vars.get(self.var()).cloned()
                 .ok_or_else(|| format!("空值：变量 {} 未赋值", self.var())),
             "logic_true" => Ok(Value::Bool(true)),

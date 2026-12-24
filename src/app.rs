@@ -10,12 +10,53 @@ pub(crate) const VERSION: &str = "0.95";
 /// 代码反向生成框不固定，见 code_reverse_input。
 pub(crate) const AI_FIXED_INPUT_WIDTH: f32 = 480.0;
 pub(crate) const AI_FIXED_SHORT_INPUT_WIDTH: f32 = 400.0;
-pub(crate) const AI_CHAT_INPUT_WIDTH: f32 = 320.0;
+pub(crate) const AI_CHAT_INPUT_WIDTH: f32 = 328.0;
+/// 悬浮聊天区右侧滑块占位：消息内容宽恒扣这 14px，
+/// 滑块常显也不会因消息多少出现/消失而挤动气泡。
+pub(crate) const AI_CHAT_SCROLLBAR_WIDTH: f32 = 14.0;
 pub(crate) const AI_PROMPT_INPUT_HEIGHT: f32 = 56.0;
 pub(crate) const AI_SOUL_INPUT_HEIGHT: f32 = 168.0;
 
 pub(crate) fn fixed_input_length(available: f32, fixed: f32) -> f32 {
     available.max(0.0).min(fixed)
+}
+
+/// 生成状态内联预览的显示宽度上限（汉字按 2、其它字符按 1）。
+/// 完整报错/结果进输出栏，按钮旁和反向窗口只显示一小段，
+/// 长文本不再把窗口横向拉长。
+pub(crate) const STATUS_MSG_PREVIEW_MAX_WIDTH: usize = 64;
+pub(crate) const STATUS_MSG_PREVIEW_WIDTH: usize = 56;
+
+fn status_msg_char_width(c: char) -> usize {
+    if (c as u32) > 0x2e7f { 2 } else { 1 }
+}
+
+pub(crate) fn status_msg_preview(msg: &str,
+                                  detail_in_output: bool) -> String {
+    // 内联状态只占一行：换行和连续空白先压成单个空格
+    let one_line = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    let width: usize = one_line.chars()
+        .map(status_msg_char_width).sum();
+    if width <= STATUS_MSG_PREVIEW_MAX_WIDTH {
+        return one_line;
+    }
+    let mut preview = String::new();
+    let mut preview_width = 0usize;
+    for c in one_line.chars() {
+        let char_width = status_msg_char_width(c);
+        if preview_width + char_width > STATUS_MSG_PREVIEW_WIDTH {
+            break;
+        }
+        preview.push(c);
+        preview_width += char_width;
+    }
+    let preview = preview.trim_end_matches(|c| matches!(c,
+        ' ' | '，' | '。' | '；' | '：' | ',' | '.' | ';' | ':'));
+    if detail_in_output {
+        format!("{preview}… 详情见输出栏")
+    } else {
+        format!("{preview}…")
+    }
 }
 
 /// 终端快捷「串口监视」开关：返回 (是否显示, 是否刚打开)。
@@ -146,13 +187,23 @@ pub(crate) fn draw_module_light_state(painter: &egui::Painter,
 }
 
 /// 文件保存状态灯颜色：已保存绿灯、有未保存修改黄灯。
-/// 文件菜单状态行只显示灯、不再写“已保存/未保存”文字，
-/// 具体含义放悬停提示（见文件菜单状态行）。
+/// 文件菜单状态行是“状态 + 灯 + 同色文字”（见文件菜单状态行），
+/// 文字颜色与灯共用这一判定，灯和字永远同色。
 pub(crate) fn file_status_light_color(dirty: bool) -> egui::Color32 {
     if dirty {
         egui::Color32::from_rgb(255, 204, 0)
     } else {
         module_light_color()
+    }
+}
+
+/// 文件保存状态文字：灯后跟的样式文字，与灯同色加粗显示。
+pub(crate) fn file_status_text(dirty: bool, en: bool) -> &'static str {
+    match (dirty, en) {
+        (true, true) => "Unsaved",
+        (true, false) => "未保存",
+        (false, true) => "Saved",
+        (false, false) => "已保存",
     }
 }
 
@@ -292,7 +343,7 @@ pub(crate) fn range_slider(ui: &mut egui::Ui, text: &mut String,
                             range: (i32, i32), width: f32)
     -> egui::Rect {
     let (lo, hi) = range;
-    let mut val: i32 = text.trim().parse::<f64>()
+    let mut val: i32 = py_number_value(text)
         .map(|v| v.round() as i64)
         .unwrap_or(lo as i64)
         .clamp(lo as i64, hi as i64) as i32;
@@ -688,6 +739,18 @@ pub(crate) fn ai_panel_size(screen: egui::Vec2) -> egui::Vec2 {
     egui::vec2(
         (screen.x - 36.0).clamp(300.0, AI_PANEL_FIXED_SIZE.x),
         (screen.y - 100.0).clamp(360.0, AI_PANEL_FIXED_SIZE.y))
+}
+
+/// 聊天消息内容宽：固定扣右侧滑块占位，气泡宽不随
+/// 滑块出现/消失变化。正常面板内容宽 376，消息区 362。
+pub(crate) fn ai_chat_content_width(content_w: f32) -> f32 {
+    (content_w - AI_CHAT_SCROLLBAR_WIDTH).max(40.0)
+}
+
+/// 聊天输入框宽：正常面板固定 328px，与 8px 间距和
+/// 40px 发送按钮正好填满 376px 内容宽；小窗口只收窄。
+pub(crate) fn ai_chat_input_width(content_w: f32) -> f32 {
+    fixed_input_length(content_w - 48.0, AI_CHAT_INPUT_WIDTH)
 }
 
 /// 气泡文字宽度估算（与气泡收窄判定同一把尺）。
@@ -1797,12 +1860,12 @@ impl eframe::App for App {
                 }
                 Ok(Err(err)) => {
                     self.ai_blocks_pending_cache_key = None;
-                    self.ai_blocks_msg = format!("错误：{err}");
+                    self.set_ai_blocks_error(format!("错误：{err}"));
                     self.ai_blocks_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.ai_blocks_msg =
-                        "错误：AI 生成代码线程异常结束，请重试。".into();
+                    self.set_ai_blocks_error(
+                        "错误：AI 生成代码线程异常结束，请重试。".into());
                     self.ai_blocks_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1963,20 +2026,19 @@ impl eframe::App for App {
                         ui.close_menu();
                     }
                     ui.separator();
-                    // 状态行：文字只留“状态”，后面用状态灯表示
-                    // 已保存（绿灯）/ 有未保存修改（黄灯），
-                    // 悬停灯上看文字说明。
+                    // 状态行：“状态” + 状态灯 + 同色加粗文字，
+                    // 已保存绿灯绿字 / 未保存黄灯黄字。
                     ui.horizontal(|ui| {
                         ui.label(if en { "Status" } else { "状态" });
-                        let (rect, resp) = ui.allocate_exact_size(
+                        let (rect, _) = ui.allocate_exact_size(
                             egui::vec2(16.0, 16.0), egui::Sense::hover());
                         draw_status_light(ui.painter(), rect.center(),
                             5.0, ui.visuals().window_fill,
                             file_status_light_color(self.dirty));
-                        resp.on_hover_text(if self.dirty {
-                            if en { "Unsaved changes" }
-                            else { "有未保存修改" }
-                        } else if en { "Saved" } else { "已保存" });
+                        ui.label(egui::RichText::new(
+                            file_status_text(self.dirty, en))
+                            .color(file_status_light_color(self.dirty))
+                            .strong());
                     });
                 });
                 ui.menu_button(if en { "Settings" } else { "设置" }, |ui| {
@@ -2484,7 +2546,11 @@ impl eframe::App for App {
                     if !self.code_reverse_msg.is_empty() {
                         let is_err =
                             self.code_reverse_msg.starts_with("错误");
-                        ui.label(egui::RichText::new(&self.code_reverse_msg)
+                        // 完整结果已进输出栏，这里只显示短预览，
+                        // 长报错不再拉长反向生成窗口
+                        let preview = status_msg_preview(
+                            &self.code_reverse_msg, true);
+                        ui.label(egui::RichText::new(preview)
                             .size(12.0)
                             .color(if is_err {
                                 egui::Color32::from_rgb(255, 59, 48)
@@ -3458,8 +3524,16 @@ impl eframe::App for App {
                             if !self.ai_blocks_msg.is_empty() {
                                 let is_err = self.ai_blocks_msg
                                     .starts_with("错误");
-                                ui.label(egui::RichText::new(
-                                    &self.ai_blocks_msg).size(12.0)
+                                // 报错与生成结果全文进输出栏，
+                                // 按钮旁只留短预览，不拉长窗口
+                                let detail_in_output = is_err
+                                    || self.ai_blocks_msg
+                                        .starts_with("AI 已生成代码");
+                                let preview = status_msg_preview(
+                                    &self.ai_blocks_msg,
+                                    detail_in_output);
+                                ui.label(egui::RichText::new(preview)
+                                    .size(12.0)
                                     .color(if is_err {
                                         egui::Color32::from_rgb(255, 59, 48)
                                     } else {
@@ -3496,7 +3570,9 @@ impl eframe::App for App {
                         });
                         if !self.code_reverse_msg.is_empty() {
                             let is_err = self.code_reverse_msg.starts_with("错误");
-                            ui.label(egui::RichText::new(&self.code_reverse_msg)
+                            let preview = status_msg_preview(
+                                &self.code_reverse_msg, true);
+                            ui.label(egui::RichText::new(preview)
                                 .size(12.0)
                                 .color(if is_err {
                                     egui::Color32::from_rgb(255, 59, 48)
@@ -5574,25 +5650,33 @@ impl eframe::App for App {
                                     });
                                 });
                                 ui.add_space(10.0);
+                                let chat_content_w =
+                                    ai_chat_content_width(content_w);
                                 egui::ScrollArea::vertical()
                                     .id_salt("ai_chat")
-                                    // 视口宽高钉死：不钉宽时气泡长行
-                                    // 会把视口和面板一起撑宽占满屏
+                                    // 视口宽高钉死、滑块常显贴右：
+                                    // 不钉宽时气泡长行会把视口和
+                                    // 面板一起撑宽占满屏；滑块占位
+                                    // 恒定，消息多少都不挤动气泡
                                     .auto_shrink([false, false])
+                                    .scroll_bar_visibility(
+                                        egui::containers::scroll_area::
+                                            ScrollBarVisibility::
+                                                AlwaysVisible)
                                     .min_scrolled_width(content_w)
                                     .max_width(content_w)
                                     .max_height(chat_h)
                                     .min_scrolled_height(chat_h)
                                     .stick_to_bottom(true)
                                     .show(ui, |ui| {
-                                        ui.set_width(content_w - 14.0);
-                                        ui.set_max_width(content_w - 14.0);
+                                        ui.set_width(chat_content_w);
+                                        ui.set_max_width(chat_content_w);
                                         if self.ai_messages.is_empty()
                                             && self.ai_rx.is_none() {
                                             let (empty, _) =
                                                 ui.allocate_exact_size(
                                                     egui::vec2(
-                                                        content_w - 14.0,
+                                                        chat_content_w,
                                                         chat_h),
                                                     egui::Sense::hover());
                                             draw_ai_spark(ui.painter(),
@@ -5628,7 +5712,7 @@ impl eframe::App for App {
                                                 .fold(0.0_f32, f32::max);
                                             let bubble_w = longest
                                                 .min(ai_bubble_max_width(
-                                                    content_w - 14.0))
+                                                    chat_content_w))
                                                 .max(24.0);
                                             // 预换行：长代码/链接等不可断
                                             // 长行也断在气泡宽内，不撑面板
@@ -5734,8 +5818,9 @@ impl eframe::App for App {
                                     });
                                 }
                                 ui.add_space(8.0);
-                                // 输入区：固定高输入框 + 圆形发送图标，
-                                // 面板够宽时输入框保持 320px 固定长
+                                // 输入区：328px 固定宽输入框（右侧
+                                // 滑块常显）+ 圆形发送图标，正好
+                                // 填满面板内容宽，不随文字变宽
                                 let mut send_clicked = false;
                                 let mut ctrl_enter = false;
                                 ui.horizontal(|ui| {
@@ -5745,10 +5830,9 @@ impl eframe::App for App {
                                         if en { "Ask anything" }
                                         else { "问点什么" },
                                         egui::vec2(
-                                            (content_w - 48.0)
-                                                .min(AI_CHAT_INPUT_WIDTH),
+                                            ai_chat_input_width(content_w),
                                             AI_PROMPT_INPUT_HEIGHT),
-                                        2, false, false);
+                                        2, false, true);
                                     ctrl_enter = resp.has_focus()
                                         && ui.input(|i| i.modifiers.ctrl
                                             && i.key_pressed(
@@ -5992,26 +6076,37 @@ impl App {
             "Language: English".to_string()
         } else { "界面语言：中文".to_string() }));
     }
+    /// AI 生成代码报错：全文进输出栏，配置页按钮旁只显示
+    /// status_msg_preview 的短预览。连续同一报错不重复刷输出。
+    pub(crate) fn set_ai_blocks_error(&mut self, msg: String) {
+        if self.output.last().map(|line| line.text.as_str())
+                != Some(msg.as_str()) {
+            self.output.push(msg.clone().into());
+        }
+        self.ai_blocks_msg = msg;
+    }
+
     /// AI 生成代码：输入框在模块面板「AI 助手配置」页签，描述需求
     /// -> AI 生成受限 Python -> 写入代码反向输入框。
     /// 默认关闭：未开启/未配置/空描述如实报错，不发请求。
     pub(crate) fn start_ai_blocks_generation(&mut self, prompt: String) {
         if self.ai_blocks_rx.is_some() { return; }
         if !self.ai_settings.assistant_on {
-            self.ai_blocks_msg =
-                "错误：AI 助手未启动，请先在「AI 助手配置」页签启动。".into();
+            self.set_ai_blocks_error(
+                "错误：AI 助手未启动，请先在「AI 助手配置」页签启动。".into());
             return;
         }
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() {
-            self.ai_blocks_msg = "错误：先描述想要的程序，如「重复 5 次输出计数」".into();
+            self.set_ai_blocks_error(
+                "错误：先描述想要的程序，如「重复 5 次输出计数」".into());
             return;
         }
         let (provider, model) = match self.ai_settings.active() {
             Ok(active) => active,
             Err(e) => {
-                self.ai_blocks_msg = format!(
-                    "错误：AI 模型未配置（{e}）。请先在模块面板「AI 助手配置」页签选服务商、拉取/手填模型、勾选启用并选默认模型。");
+                self.set_ai_blocks_error(format!(
+                    "错误：AI 模型未配置（{e}）。请先在模块面板「AI 助手配置」页签选服务商、拉取/手填模型、勾选启用并选默认模型。"));
                 return;
             }
         };

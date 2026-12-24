@@ -5,7 +5,7 @@ use crate::*;
 pub(crate) struct PyLine { pub(crate) no: usize, pub(crate) indent: usize, pub(crate) text: String }
 
 pub(crate) fn py_err(line: usize, msg: &str) -> String {
-    format!("第 {line} 行：{msg}。已支持 print 多参数/赋值与下标切片赋值/if/for/while/def/return/列表推导/enumerate/切片/幂运算等常见写法")
+    format!("第 {line} 行：{msg}")
 }
 
 pub(crate) fn py_is_ident(s: &str) -> bool {
@@ -363,7 +363,7 @@ pub(crate) fn py_expr(src: &str, line: usize) -> Result<Block, String> {
     }
     let s = py_strip_parens(src);
     if s.is_empty() { return Err(py_err(line, "表达式为空")); }
-    if s.parse::<f64>().is_ok() {
+    if py_number_value(s).is_some() {
         return Ok(Block::new("math_number", "数字", [48,209,88], s));
     }
     if s.contains("lambda") {
@@ -474,7 +474,7 @@ pub(crate) fn py_expr(src: &str, line: usize) -> Result<Block, String> {
     // 一元负号
     if let Some(rest) = s.strip_prefix('-') {
         let rest = rest.trim();
-        if rest.parse::<f64>().is_ok() {
+        if py_number_value(rest).is_some() {
             return Ok(Block::new("math_number", "数字", [48,209,88], s));
         }
         return py_binary("math_arith", "运算", [48,209,88], "-",
@@ -484,7 +484,7 @@ pub(crate) fn py_expr(src: &str, line: usize) -> Result<Block, String> {
         return py_expr(rest, line);
     }
     // 字面量
-    if s.parse::<f64>().is_ok() {
+    if py_number_value(s).is_some() {
         return Ok(Block::new("math_number", "数字", [48,209,88], s));
     }
     if s == "True" || s == "False" {
@@ -1006,7 +1006,7 @@ pub(crate) fn py_expr(src: &str, line: usize) -> Result<Block, String> {
         }
         for dot in dots.into_iter().rev() {
             let (base, rest) = (s[..dot].trim(), s[dot + 1..].trim());
-            if base.is_empty() || base.parse::<f64>().is_ok() { continue; }
+            if base.is_empty() || py_number_value(base).is_some() { continue; }
             let Some(open) = rest.find('(') else { continue };
             let method = rest[..open].trim();
             if !py_is_ident(method) { continue; }
@@ -1033,7 +1033,7 @@ pub(crate) fn py_expr(src: &str, line: usize) -> Result<Block, String> {
         if let Some(dot) = s.rfind('.') {
             let (base, attr) = (s[..dot].trim(), s[dot + 1..].trim());
             if py_is_ident(attr) && !base.is_empty()
-                && base.parse::<f64>().is_err()
+                && py_number_value(base).is_none()
                 && !matches!(base, "math" | "random" | "os" | "sys"
                              | "time" | "json") {
                 if let Ok(base_block) = py_expr(base, line) {
@@ -1159,7 +1159,7 @@ pub(crate) fn py_make_assign(target: &str, rhs: &str, no: usize,
         let (base, attr) = (target[..dot].trim(),
                             target[dot + 1..].trim());
         if py_is_ident(attr) && !base.is_empty()
-            && base.parse::<f64>().is_err() {
+            && py_number_value(base).is_none() {
             // base 须是合法表达式（变量/属性链/下标链）
             py_expr(base, no)?;
             let root = base.split(|c| c == '.' || c == '[')
@@ -1880,7 +1880,7 @@ pub(crate) fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
         }
         for dot in dots.into_iter().rev() {
             let (base, rest) = (t[..dot].trim(), t[dot + 1..].trim());
-            if base.is_empty() || base.parse::<f64>().is_ok() {
+            if base.is_empty() || py_number_value(base).is_some() {
                 continue;
             }
             let Some(open) = rest.find('(') else { continue };

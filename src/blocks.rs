@@ -112,13 +112,84 @@ pub(crate) fn cat_panel_width(names: &[String]) -> f32 {
     btn + 16.0
 }
 
+/// Python 数字字面量求值：十进制（含小数/科学计数）与
+/// 0x 十六进制 / 0o 八进制 / 0b 二进制，下划线分隔
+/// （1_000、0x_ff）按 Python 规则只许在数字之间或进制
+/// 前缀后。AI 生成代码常用 0x7fffffff、0xff 掩码等，
+/// 此前只认十进制 f64，整段反向生成直接报暂不支持。
+/// 返回 None 表示不是合法数字字面量（变量名/inf/nan 不算）。
+pub(crate) fn py_number_value(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if t.is_empty() { return None; }
+    let (sign, body) = match t.strip_prefix('-') {
+        Some(rest) => (-1.0, rest.trim_start()),
+        None => (1.0, t.strip_prefix('+').map(|r| r.trim_start())
+            .unwrap_or(t)),
+    };
+    if body.is_empty() { return None; }
+    // 下划线位置校验：前须是数字或进制前缀字母，后须是数字
+    let chars: Vec<char> = body.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if *c == '_' {
+            let prev_ok = i > 0 && (chars[i - 1].is_ascii_alphanumeric());
+            let next_ok = chars.get(i + 1)
+                .map(|n| n.is_ascii_alphanumeric()).unwrap_or(false);
+            if !prev_ok || !next_ok { return None; }
+        }
+    }
+    let cleaned: String = body.chars().filter(|c| *c != '_').collect();
+    // 进制字面量 0x/0o/0b
+    let lower = cleaned.to_ascii_lowercase();
+    for (prefix, radix) in [("0x", 16u32), ("0o", 8), ("0b", 2)] {
+        if let Some(digits) = lower.strip_prefix(prefix) {
+            if digits.is_empty() { return None; }
+            let mut v = 0.0f64;
+            for c in digits.chars() {
+                let d = c.to_digit(radix)?;
+                v = v * radix as f64 + d as f64;
+            }
+            return Some(sign * v);
+        }
+    }
+    // 十进制：整数部/小数部至少一处有数字，可带指数；
+    // 整数部多位且以 0 开头非全零（如 0123）Python 不合法
+    let (mantissa, exp) = match cleaned.find(['e', 'E']) {
+        Some(i) => (&cleaned[..i], Some(&cleaned[i + 1..])),
+        None => (&cleaned[..], None),
+    };
+    if let Some(e) = exp {
+        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+        if e.is_empty() || !e.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (mantissa, None),
+    };
+    if !int_part.chars().all(|c| c.is_ascii_digit())
+        || frac_part.map(|f| !f.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false) {
+        return None;
+    }
+    if int_part.is_empty()
+        && frac_part.map(|f| f.is_empty()).unwrap_or(true) {
+        return None;
+    }
+    if int_part.len() > 1 && int_part.starts_with('0')
+        && int_part.chars().any(|c| c != '0') {
+        return None;
+    }
+    cleaned.parse::<f64>().ok().map(|v| sign * v)
+}
+
 /// 范围槽手打值钳制：纯数字（含小数）四舍五入后钳到
 /// [lo, hi] 并写成整数；空值/变量名/表达式原样保留
 /// （嵌入表达式的范围由试运行校验，不在这里改写）。
 pub(crate) fn clamp_range_text(range: (i32, i32), text: &str) -> String {
     let t = text.trim();
-    match t.parse::<f64>() {
-        Ok(v) if v.is_finite() => {
+    match py_number_value(t) {
+        Some(v) if v.is_finite() => {
             let n = (v.round() as i64)
                 .clamp(range.0 as i64, range.1 as i64);
             n.to_string()
@@ -1643,7 +1714,7 @@ pub(crate) fn draw_snap_hint(painter: &egui::Painter, hint: &SnapHint, drag: &Bl
 pub(crate) fn evicted_text_block(text: &str) -> Option<Block> {
     let v = text.trim();
     if v.is_empty() { return None; }
-    if v.parse::<f64>().is_ok() {
+    if py_number_value(v).is_some() {
         Some(Block::new("math_number", "数字", [48, 209, 88], v))
     } else if matches!(v, "真" | "假" | "True" | "False") {
         Some(Block::new("logic_bool", "真假", [255, 159, 10],
@@ -3626,13 +3697,13 @@ impl Block {
             // GPIO21/PA5 等标识符原样，P1.13 等非标识符加引号；
             // 混合大小写无数字的标识符是变量引用，不当引脚字面量
             'p' if Self::hw_custom_pin(t).as_deref() == Some(t) => {
-                if t.parse::<f64>().is_ok() || py_is_ident(t) {
+                if py_number_value(t).is_some() || py_is_ident(t) {
                     t.to_string()
                 } else { format!("{t:?}") }
             }
             'p' | 't' => {
                 if t.starts_with('"') || t.starts_with('\'')
-                    || t.parse::<f64>().is_ok() || py_is_ident(t)
+                    || py_number_value(t).is_some() || py_is_ident(t)
                     || t.contains(['+', '-', '*', '/', '%', '(', '[']) {
                     t.to_string()
                 } else { format!("{t:?}") }
@@ -3690,7 +3761,7 @@ impl Block {
             },
             'n' => match &value {
                 Value::Num(n) if n.is_finite() => Ok(Value::Num(*n)),
-                Value::Str(t) => t.trim().parse::<f64>().ok()
+                Value::Str(t) => py_number_value(t)
                     .filter(|n| n.is_finite()).map(Value::Num)
                     .ok_or_else(|| format!(
                         "{label}的参数不是数值：{}", value.display())),

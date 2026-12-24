@@ -313,7 +313,7 @@ pub(crate) const FAQ: &[Faq] = &[
         answer: "开发板在分类栏底部的模块面板里，应用面板式图标网格，点格子导入/停用；目前 OpenMV/K230/ESP32 等还是「未开通」，只能看不能装。独立模块把 GitHub 链接粘到面板顶部导入框即可导入（仓库根目录放 robotblocks-extension.json），也可以点应用面板末尾加号格选择本地 .json 模块文件导入，导入后功能列表新增分类，试运行是模拟值。" },
     Faq { title: "模块面板", core: &["模块面板", "扩展面板"],
         keys: &["打开", "在哪", "芯片"],
-        answer: "点分类栏最底部的芯片图标打开模块面板，里面有模块、AI 助手配置、代码反向生成三个页签，面板可以拖动和缩放。AI 助手默认关闭，启动开关只在「AI 助手配置」页签里，手动开启后右下角才出现圆形四角星悬浮入口，点开是聊天面板。" },
+        answer: "点分类栏最底部的芯片图标打开模块面板，里面有模块、AI 助手配置、代码反向生成三个页签，面板可以拖动和缩放。AI 助手默认关闭，启动开关只在「AI 助手配置」页签里，手动开启后右下角才出现圆形四角星悬浮入口；悬浮助手只做帮助（讲概念、看终端输出和报错、说软件怎么用），不生成代码，生成去「AI 助手配置」页签的「AI 生成代码」。" },
     Faq { title: "AI 模型配置", core: &["模型配置", "配置ai", "配置模型", "连通测试", "闪电", "api key", "apikey"],
         keys: &["ai", "模型", "连接", "测试"],
         answer: "模块面板「AI 助手配置」页签：选服务商→拉取模型列表（或手填）→勾选启用→选默认模型。模型行尾的小闪电可以单独测这个模型通不通，显示延迟或失败原因。助教推荐非推理的免费模型。" },
@@ -325,7 +325,7 @@ pub(crate) const FAQ: &[Faq] = &[
         answer: "SOUL 是 AI 助教的人格说明，默认收起，在模块面板「AI 助手配置」里点「查看 SOUL」展开后可以改、单独保存，也能打开/导出 SOUL.md 文件，改乱了可以重置为默认。" },
     Faq { title: "AI 生成代码", core: &["生成代码模式", "ai生成代码", "生成积木模式", "描述生成"],
         keys: &["ai", "生成", "程序"],
-        answer: "AI 生成代码在模块面板「AI 助手配置」页签里，默认关闭：先在本页签启动 AI 助手并配置好模型，再描述需求生成，生成完会自动弹出代码反向生成快捷窗口，代码已写入其中，检查后点「解析并生成积木」。AI 助手与 AI 生成代码描述框都是固定宽高，长内容只在框内滚动，不会把框无限撑长。" },
+        answer: "悬浮助手只做帮助，不生成代码。要生成，去模块面板「AI 助手配置」页签的「AI 生成代码」里描述需求；生成后会弹出代码反向生成窗口，检查后点「解析并生成积木」。" },
     Faq { title: "代码反向生成", core: &["反向生成", "代码变积木", "粘贴代码"],
         keys: &["python", "解析"],
         answer: "右侧「查看代码」旁点「反向生成」（或模块面板「代码反向生成」页签）粘贴 Python 代码，点解析就生成积木链。代码框不固定，填满面板，滚动条吸附右侧边栏，长代码双向滚动、超长行不换行。支持基础语法（print/赋值/if/for/while/def 等）、三引号文档字符串、常见库 import（无操作/模拟），超出范围会报行号、整段不生成，改掉那行再试。" },
@@ -464,6 +464,43 @@ pub(crate) fn match_faq(prompt: &str) -> Option<&'static Faq> {
         "帮我做", "帮我写", "做一个程序", "写一个程序", "生成一个"];
     if CONTEXT_ONLY.iter().any(|k| q.contains(k)) { return None; }
     faq_score_match(&q)
+}
+
+/// 悬浮助手固定话术：只做帮助，不生成代码/积木。
+/// 生成类请求本地直答这句（0 token、不发请求），
+/// 系统提示里也原样带上，漏检时模型只能照此回复。
+pub(crate) const AI_HELP_ONLY_REPLY: &str = "我这里只做帮助：讲概念、看终端输出和报错、说软件怎么用，不生成代码或积木。要生成，去模块面板「AI 助手配置」页签的「AI 生成代码」里描述需求，生成后会弹出代码反向生成窗口。";
+
+/// 是否在要求悬浮助手生成/代写代码、程序或积木。
+/// 只拦明确的产出请求；问功能在哪、为什么失败、概念怎么理解
+/// 属于帮助，照常走 FAQ/AI，不误拦。
+pub(crate) fn is_code_generation_request(prompt: &str) -> bool {
+    let q = normalize_faq_text(prompt);
+    if q.is_empty() { return false; }
+    // 问功能本身/故障/位置：是帮助问题，不是让它产出
+    const ABOUT_FEATURE: &[&str] = &["生成代码在哪", "生成代码怎么用",
+        "生成代码入口", "生成失败", "解析失败", "为什么不能生成",
+        "生成不了", "生成不出来", "在哪生成", "哪里生成",
+        "生成代码功能", "代码生成在哪", "代码生成怎么用"];
+    if ABOUT_FEATURE.iter().any(|k| q.contains(k)) { return false; }
+    // 直接点名产出
+    const DIRECT: &[&str] = &["生成代码", "生成积木", "生成程序",
+        "写代码", "写程序", "编程序", "代写", "完整代码",
+        "代码给我", "把代码发", "直接给代码", "输出代码",
+        "贴出代码", "来段代码", "写段代码", "generatecode",
+        "generateaprogram", "writecode", "writeaprogram",
+        "codefor"];
+    if DIRECT.iter().any(|k| q.contains(k)) { return true; }
+    // 产出动词 + 产出对象（中间可隔需求描述）
+    const VERBS: &[&str] = &["帮我写", "帮我做", "帮我生成", "帮我编",
+        "帮我实现", "给我写", "给我做", "给我生成", "写一个", "写个",
+        "做一个", "做个", "生成一个", "生成个", "编一个", "编个",
+        "实现一个", "来一个", "来个", "给我一个", "给我个"];
+    const OBJECTS: &[&str] = &["代码", "程序", "积木", "算法",
+        "python", "micropython", "脚本", "函数", "pid", "循迹",
+        "避障", "小车", "机器人", "排序", "游戏"];
+    VERBS.iter().any(|v| q.contains(v))
+        && OBJECTS.iter().any(|o| q.contains(o))
 }
 
 /// 悬浮助手只识别终端输出：用户问输出/报错/结果时，
@@ -1655,6 +1692,15 @@ impl App {
             // 启动开关关闭时悬浮助手不显示，正常到不了这里
             return;
         }
+        // 悬浮助手只做帮助：生成/代写类请求固定话术直答，
+        // 不发请求、不生成代码，引导去配置页的代码生成
+        if is_code_generation_request(&prompt) {
+            self.ai_messages.push((true, prompt));
+            self.ai_messages.push((false, AI_HELP_ONLY_REPLY.into()));
+            self.ai_last_usage =
+                "本次用量：固定回复，0 token（未发请求）".into();
+            return;
+        }
         // 常见问题先本地匹配：先按提问、再按终端输出匹配 FAQ 库，
         // 命中直接答、0 token，未配置模型也能答；未命中再走 AI
         if let Some(faq) = match_faq(&prompt)
@@ -1684,7 +1730,7 @@ impl App {
             }
         };
         // 悬浮助手只识别终端输出：上下文只带最近终端输出，
-        // 不带积木代码/选中链；生成代码只在模块面板代码反向页
+        // 不带积木代码/选中链；生成代码只在「AI 助手配置」页签，悬浮只做帮助
         let reasoning = model_is_reasoning(&model);
         let level = classify_ai_context(&prompt, !self.canvas.is_empty());
         let context = self.ai_terminal_context(reasoning);
@@ -1720,7 +1766,7 @@ impl App {
             reasoning || level == AiContextLevel::None);
         let mut system = soul;
         system.push_str(&format!(
-            "\n\n只根据下面终端输出得出结果或对应常见问题，不要生成代码：\n{context}"));
+            "\n\n你是悬浮帮助助手，只做帮助：讲概念、根据下面终端输出得出结果或对应常见问题、说软件怎么用。不生成或代写代码、程序、积木，不贴可直接照抄的完整代码；解释时只点名积木和一小步方向。用户要求生成/代写时，只原样回复这一句、不加别的内容：「{AI_HELP_ONLY_REPLY}」\n{context}"));
         if !summary.is_empty() {
             system.push_str(&format!("\n\n更早对话摘要：{summary}"));
         }
@@ -1750,9 +1796,11 @@ impl App {
             }
             Err(e) => {
                 self.ai_blocks_msg = format!(
-                    "错误：AI 生成代码解析失败，{e}。可直接改代码框后点「解析并生成积木」，或重新生成。{usage_note}");
+                    "错误：AI 生成代码解析失败，{e}。{usage_note}");
             }
         }
+        // 全文进输出栏；配置页与反向窗口只显示短预览，
+        // 长报错/长用量信息不再横向拉长窗口
         self.output.push(self.ai_blocks_msg.clone().into());
         // 生成完直接弹出代码反向生成快捷窗口（与右侧「反向生成」
         // 入口同一窗口），状态同步到窗口里；关掉模块面板，

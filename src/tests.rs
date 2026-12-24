@@ -16,6 +16,12 @@
             egui::Color32::from_rgb(255, 204, 0));
         assert_ne!(file_status_light_color(false),
             file_status_light_color(true));
+        // 灯后样式文字：已保存/未保存，中英同步，
+        // 颜色与灯共用 file_status_light_color 判定
+        assert_eq!(file_status_text(false, false), "已保存");
+        assert_eq!(file_status_text(true, false), "未保存");
+        assert_eq!(file_status_text(false, true), "Saved");
+        assert_eq!(file_status_text(true, true), "Unsaved");
     }
 
 
@@ -1391,6 +1397,10 @@
             &extract_python_code(
                 "```python\nimport unknown_lib_xyz\n```")).unwrap_err();
         assert!(err3.contains("第 1 行"), "{err3}");
+        // 解析错误只报行号与具体原因，不带已支持写法/改框重生成等废话
+        assert!(!err3.contains("已支持"), "{err3}");
+        assert!(!err3.contains("可直接改"), "{err3}");
+        assert!(!err3.contains("重新生成"), "{err3}");
         // 缩进容错：tab/空格混用、兄弟宽度不一、整段前导缩进
         let (chain_tab, _, _) = parse_python_to_blocks(
             "def f():\n\tx = 1\n        y = 2\n    return x + y\nprint(f())\n")
@@ -1475,6 +1485,21 @@
             .map(|f| f.title), Some("空值报错"));
         assert!(match_faq_terminal("什么是循环",
             &[OutputLine::new("错误：空值".into())]).is_none());
+        // 悬浮助手只做帮助：生成/代写类请求固定话术拦截，
+        // 问功能/故障/概念不误拦
+        for ask in ["帮我写一个循迹程序", "生成代码", "给我写个 PID 算法",
+                    "做一个猜数字游戏", "把完整代码发我",
+                    "write code for a robot"] {
+            assert!(is_code_generation_request(ask), "{ask}");
+        }
+        for ask in ["AI 生成代码在哪", "生成代码怎么用",
+                    "AI 生成代码解析失败怎么办", "什么是 PID",
+                    "循环怎么写", "终端报错什么意思"] {
+            assert!(!is_code_generation_request(ask), "{ask}");
+        }
+        assert!(AI_HELP_ONLY_REPLY.contains("只做帮助"));
+        assert!(AI_HELP_ONLY_REPLY.contains("AI 助手配置"));
+        assert!(AI_HELP_ONLY_REPLY.contains("AI 生成代码"));
         // token 估算与历史摘要
         assert!(estimate_tokens("你好世界") >= 4);
         assert!(estimate_tokens("hello world hello") < 6);
@@ -2510,12 +2535,51 @@
                    AI_FIXED_SHORT_INPUT_WIDTH);
         assert_eq!(fixed_input_length(2000.0, AI_CHAT_INPUT_WIDTH),
                    AI_CHAT_INPUT_WIDTH);
+        // 悬浮聊天固定宽幅：正常内容宽 376 时消息区扣
+        // 14px 常显滑块为 362，输入框固定 328 并与发送
+        // 按钮填满整行；容器更宽也不再变宽
+        assert_eq!(AI_CHAT_SCROLLBAR_WIDTH, 14.0);
+        assert_eq!(ai_chat_content_width(376.0), 362.0);
+        assert_eq!(ai_chat_content_width(2000.0), 1986.0);
+        assert_eq!(AI_CHAT_INPUT_WIDTH, 328.0);
+        assert_eq!(ai_chat_input_width(376.0), 328.0);
+        assert_eq!(ai_chat_input_width(2000.0), 328.0);
+        assert_eq!(ai_chat_input_width(300.0), 252.0);
         // 容器比固定尺寸窄时只收窄防溢出，不反向撑大
         assert_eq!(fixed_input_length(320.0, AI_FIXED_INPUT_WIDTH), 320.0);
         assert_eq!(fixed_input_length(-10.0, AI_FIXED_INPUT_WIDTH), 0.0);
         // 多行框固定高：描述/聊天 56、SOUL 168
         assert_eq!(AI_PROMPT_INPUT_HEIGHT, 56.0);
         assert_eq!(AI_SOUL_INPUT_HEIGHT, 168.0);
+    }
+
+    #[test]
+    fn ai_generation_status_preview_truncates_long_error() {
+        // 短状态原样显示，不加多余后缀
+        assert_eq!(status_msg_preview("生成中...", false), "生成中...");
+        // 长解析报错只留开头一点，完整内容在输出栏
+        let long_error = "错误：AI 生成代码解析失败，第 4 行：表达式「0x7fffffff」暂不支持。（本次用量：输入 410 + 输出 1269 = 1679 token（服务商返回））";
+        let preview = status_msg_preview(long_error, true);
+        assert!(preview.starts_with(
+            "错误：AI 生成代码解析失败，第 4 行：表达式「0x7fffffff」"),
+            "{preview}");
+        assert!(preview.ends_with("… 详情见输出栏"), "{preview}");
+        assert!(!preview.contains("1679 token"), "{preview}");
+        assert!(preview.chars().count() < long_error.chars().count());
+        // 多行长报错压成一行预览，不把窗口纵向/横向撑开
+        let multiline = format!("错误：{}\n{}",
+                                "服务商返回异常".repeat(12),
+                                "detail ".repeat(30));
+        let preview = status_msg_preview(&multiline, true);
+        assert!(!preview.contains('\n'), "{preview}");
+        assert!(preview.ends_with("… 详情见输出栏"), "{preview}");
+        // 生成中状态不在输出栏，截断时不误导去输出栏找
+        let generating = format!("正在用 {} / {} 生成代码…",
+                                 "provider".repeat(8),
+                                 "model".repeat(8));
+        let preview = status_msg_preview(&generating, false);
+        assert!(preview.ends_with('…'), "{preview}");
+        assert!(!preview.contains("详情见输出栏"), "{preview}");
     }
 
     #[test]
@@ -2761,4 +2825,43 @@
         assert_eq!(wrapped.replace('\n', " ").split_whitespace()
             .collect::<Vec<_>>(),
             sentence.split_whitespace().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn hex_and_radix_number_literals() {
+        // AI 生成代码的 0x7fffffff 此前整段反向生成报暂不支持：
+        // 数字字面量统一认 0x/0o/0b 与下划线分隔
+        assert_eq!(py_number_value("0x7fffffff"), Some(2147483647.0));
+        assert_eq!(py_number_value("0XFF"), Some(255.0));
+        assert_eq!(py_number_value("-0x10"), Some(-16.0));
+        assert_eq!(py_number_value("0o17"), Some(15.0));
+        assert_eq!(py_number_value("0b1010"), Some(10.0));
+        assert_eq!(py_number_value("1_000_000"), Some(1000000.0));
+        assert_eq!(py_number_value("0x_ff"), Some(255.0));
+        assert_eq!(py_number_value("3.14"), Some(3.14));
+        assert_eq!(py_number_value(".5"), Some(0.5));
+        assert_eq!(py_number_value("1e3"), Some(1000.0));
+        for bad in ["0x", "0xG", "0b2", "0123", "inf", "nan",
+                    "1__0", "_1", "1_", "1_.5", "1e", ".", "",
+                    "abc", "1.2.3"] {
+            assert_eq!(py_number_value(bad), None, "{bad}");
+        }
+        // 反向生成 + 试运行 + 代码生成原样保留十六进制写法
+        let (chain, _, _) = parse_python_to_blocks(
+            "LIMIT = 0x7fffffff\nmask = 0xff\nprint(LIMIT)\n\
+             print(0b1010 & mask)\nprint(-0x10 + 0o17)\n\
+             print([0x1, 0x2][1])\n").unwrap();
+        let mut out = Vec::new();
+        chain.run(&mut HashMap::new(), &mut out, &HashMap::new(),
+                  0, 0, 0);
+        assert_eq!(out, vec!["2147483647".to_string(),
+                             "10".to_string(), "-1".to_string(),
+                             "2".to_string()]);
+        assert!(chain.code(0).contains("0x7fffffff"),
+                "{}", chain.code(0));
+        // 槽位文本/范围钳制同样认十六进制
+        assert_eq!(parse_value_text("0xff", &HashMap::new())
+            .unwrap().as_num(), Some(255.0));
+        assert_eq!(clamp_range_text((0, 255), "0xff"), "255");
+        assert_eq!(clamp_range_text((0, 255), "0x1ff"), "255");
     }
