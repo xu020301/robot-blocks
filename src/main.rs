@@ -7,7 +7,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.86";
+const VERSION: &str = "0.87";
 /// 界面语言（中/英）：顶栏小地球图标切换，持久化 settings.json
 /// 的 ui_language；积木绘制层无 App 引用，用全局标志同步，
 /// App.lang_en 为真值源，启动/切换时写入。
@@ -8484,13 +8484,14 @@ fn snap_anchor_for(kind: SnapKind, drag: &Block,
 
 /// 吸附容差按大小等比缩放：大块插小目标容差等比减小（防大块
 /// 一蹭就误吸），小块吸大目标容差等比放大（小块好对准）。
-/// ratio = 目标尺寸 / 拖拽尺寸，钳制 0.55..1.5 防极端。
+/// ratio = 目标尺寸 / 拖拽尺寸，钳制 0.7..1.15：只微调，
+/// 不再把容差放大到老远就吸。
 fn snap_size_ratio(target_size: egui::Vec2, drag: &Block) -> f32 {
     let dw = drag.chain_width().max(1.0);
     let dh = drag.chain_height().max(1.0);
     let rx = target_size.x.max(1.0) / dw;
     let ry = target_size.y.max(1.0) / dh;
-    (rx * ry).sqrt().clamp(0.55, 1.5)
+    (rx * ry).sqrt().clamp(0.7, 1.15)
 }
 
 /// 在候选目标中选最近的一个吸附：前端小点到「理想对齐点」的距离判定，
@@ -8500,6 +8501,8 @@ fn snap_size_ratio(target_size: egui::Vec2, drag: &Block) -> f32 {
 /// 自下往上松手时小点刚进 rect 就吸，自上往下则容易冲过下缘判定失效。
 /// 改为小点与理想对齐点的欧氏距离，容差内最近优先；
 /// 同距优先参数槽 > C腔 > 链尾。判定仍小范围，不吸到别处。
+/// 排名严格就近：宽捕获区只决定资格（区内可吸），名次按锚点到
+/// 理想落点的真实欧氏距离，远处宽捕获目标不得抢赢就近目标。
 fn find_snap(targets: &[SnapTarget], drag: &Block,
              drag_pos: egui::Pos2) -> Option<SnapTarget> {
     find_snap_zoom(targets, drag, drag_pos, 1.0)
@@ -8548,24 +8551,24 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
                 if t.bool_slot && !drag_bool && !drag_flex { continue; }
                 if !t.bool_slot && drag_bool && !drag_flex { continue; }
                 // 左缘中点锚点对准槽中心（左侧居中插入）
-                (28.0, 0.0, t.rect.center(), None)
+                (16.0, 0.0, t.rect.center(), None)
             }
             SnapKind::HeaderInput => {
                 // 表达式自上而下压到头部上方即入槽：捕获区为头部上方
                 // 一带（锚点略压入头部 10px 内仍算），不靠槽中心精确对准。
-                // 数学/数据/变量/模块表达式/传感器此前只有 28px 精确判定，
+                // 数学/数据/变量/模块表达式/传感器此前只有精确判定，
                 // 左对齐拖下来毫无反应，与逻辑语句块的宽判定不对称。
                 if !is_expr { continue; }
                 if t.bool_slot && !drag_bool && !drag_flex { continue; }
                 if !t.bool_slot && drag_bool && !drag_flex { continue; }
                 let zone = egui::Rect::from_min_max(
-                    egui::pos2(t.capture.left() - 64.0,
-                               t.capture.top() - EXPR_H - 32.0),
-                    egui::pos2(t.capture.right() + 16.0,
+                    egui::pos2(t.capture.left() - 16.0,
+                               t.capture.top() - EXPR_H - 8.0),
+                    egui::pos2(t.capture.right() + 8.0,
                                t.capture.top()));
                 // 双槽时离哪个槽中心近选哪个
                 let near = ((anchor.x - t.rect.center().x).abs() / 16.0).min(8.0);
-                (8.0, 6.0 + near, t.rect.center(),
+                (4.0, 6.0 + near, t.rect.center(),
                  Some(zone_dist(zone)))
             }
             SnapKind::HatNext => {
@@ -8573,10 +8576,10 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
                 // 压到帽子上即真接帽子下方，不必停在帽子底边下方窄区
                 if is_expr || drag.is_hat() { continue; }
                 let zone = egui::Rect::from_min_max(
-                    egui::pos2(t.capture.left() - 64.0, t.capture.top() - 48.0),
-                    egui::pos2(t.capture.right() + 16.0,
-                               t.capture.bottom() + 10.0));
-                (16.0, 2.0,
+                    egui::pos2(t.capture.left() - 16.0, t.capture.top() - 20.0),
+                    egui::pos2(t.capture.right() + 8.0,
+                               t.capture.bottom() + 4.0));
+                (6.0, 2.0,
                  egui::pos2(t.rect.min.x + drag.chain_width() / 2.0,
                             t.rect.min.y + 8.0),
                  Some(zone_dist(zone)))
@@ -8592,23 +8595,23 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
                     continue;
                 }
                 let zone = egui::Rect::from_min_max(
-                    egui::pos2(t.capture.left() - 64.0,
-                               t.capture.top() - drag.chain_height() - 42.0),
-                    egui::pos2(t.capture.right() + 16.0, t.capture.bottom()));
-                (16.0, 6.0,
+                    egui::pos2(t.capture.left() - 16.0,
+                               t.capture.top() - drag.chain_height() - 16.0),
+                    egui::pos2(t.capture.right() + 8.0, t.capture.bottom()));
+                (6.0, 6.0,
                  egui::pos2(t.capture.min.x + drag.chain_width() / 2.0,
                             t.capture.min.y),
                  Some(zone_dist(zone)))
             }
             SnapKind::Body | SnapKind::Body2 => {
                 if is_expr || drag.is_hat() { continue; }
-                (48.0, 4.0,
+                (24.0, 4.0,
                  t.rect.min + egui::vec2(drag.chain_width() / 2.0, 0.0),
                  None)
             }
             SnapKind::Next => {
                 if is_expr || drag.is_hat() { continue; }
-                (48.0, 8.0,
+                (24.0, 8.0,
                  egui::pos2(t.rect.min.x + drag.chain_width() / 2.0,
                             t.rect.min.y + 8.0), None)
             }
@@ -8617,9 +8620,9 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
                 if drag.is_hat() && !t.path.is_empty() { continue; }
                 // 理想落位：拖拽链底边贴目标顶边、左缘对齐；
                 // 锚点（左缘中点）理想位置随拖拽链高上移。
-                // 容差放宽到一块高：自上往下拖到与目标重叠时仍插入，
-                // 不必精确停在贴边位置
-                (64.0, 2.0,
+                // 基础容差 24px 贴近才吸，与 Body/Next 一致；
+                // 旧版 48px 再等比放大老远就吸，手感差
+                (24.0, 2.0,
                  egui::pos2(t.rect.min.x + drag.chain_width() / 2.0,
                             t.rect.min.y), None)
             }
@@ -8633,14 +8636,23 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
         };
         let limit = limit * snap_size_ratio(target_size, drag)
             / zoom.max(0.1);
-        // 切比雪夫距离（方形容差）：四方向及斜向接近同等容差，
-        // 欧氏圆形容差在斜向（自上往下常带横向偏移）时提前失效
+        // 资格判定：宽捕获区（HeaderInput/HatNext/AdoptInput）内为 0、
+        // 其余切比雪夫距离（方形容差，四方向及斜向接近同等容差，
+        // 欧氏圆形容差在斜向带横向偏移时提前失效）
         let d = anchor - ideal;
-        let dist = zone.unwrap_or_else(|| d.x.abs().max(d.y.abs()));
-        if dist > limit * radius_factor { continue; }
-        let score = dist + penalty;
+        let gate = zone.unwrap_or_else(|| d.x.abs().max(d.y.abs()));
+        if gate > limit * radius_factor { continue; }
+        // 就近排名：按锚点到理想落点的真实欧氏距离选最近，
+        // 资格距离不参与排名——旧版宽捕获区内距离记 0、只剩低
+        // penalty，远处目标会抢赢真正就近的槽位/链尾，表现为
+        // 偶尔跳到远处吸附；切比雪夫排名同理会让斜向远目标
+        // （dx=dy=35，真实 49.5）抢赢正向近目标（dx=40）。
+        // penalty 只作同距附近的种类 tie-break（槽 > 腔 > 链尾），
+        // 缩小到 1/4，不再压过几 px 的真实距离差。
+        let dist = (d.x * d.x + d.y * d.y).sqrt();
+        let score = dist + penalty * 0.25;
         if best.as_ref().map(|(bs, _, _, _)| score < *bs).unwrap_or(true) {
-            best = Some((score, t.clone(), dist, limit));
+            best = Some((score, t.clone(), gate, limit));
         }
     }
     best.map(|(_, target, dist, limit)| SnapHint {
@@ -10287,14 +10299,19 @@ fn check_latest_version() -> UpdateEvent {
         Err(_) => UpdateEvent::Done,
     }
 }
+/// 更新包下载到系统临时目录，不落在 exe 旁（桌面不留 .new）。
+fn update_tmp_path() -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "robot-blocks-update-{}-{}.exe.new",
+        std::process::id(), nanos))
+}
 fn download_update(url: &str, size: u64,
                    tx: &std::sync::mpsc::Sender<UpdateEvent>) {
     use std::io::{Read, Write};
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(_) => { let _ = tx.send(UpdateEvent::Done); return; }
-    };
-    let tmp = exe.with_extension("exe.new");
+    let tmp = update_tmp_path();
     let resp = match ureq::get(url)
         .set("User-Agent", "RobotBlocks")
         .timeout(std::time::Duration::from_secs(600))
@@ -10328,6 +10345,8 @@ fn download_update(url: &str, size: u64,
         }
     }
     if file.flush().is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
         let _ = tx.send(UpdateEvent::Done); return;
     }
     drop(file);
@@ -10350,8 +10369,16 @@ fn install_update(tmp: &std::path::Path) -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let old = exe.with_extension("exe.old");
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(&exe, &old).ok()?;
-    if std::fs::rename(tmp, &exe).is_err() {
+    if std::fs::rename(&exe, &old).is_err() {
+        let _ = std::fs::remove_file(tmp);
+        return None;
+    }
+    // 临时目录与 exe 可能不同盘，rename 失败时改复制再删临时文件
+    let moved = std::fs::rename(tmp, &exe).is_ok()
+        || std::fs::copy(tmp, &exe).is_ok();
+    let _ = std::fs::remove_file(tmp);
+    if !moved {
+        let _ = std::fs::remove_file(&exe);
         let _ = std::fs::rename(&old, &exe);
         return None;
     }
@@ -10359,7 +10386,26 @@ fn install_update(tmp: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 fn cleanup_old_exe() {
     if let Ok(exe) = std::env::current_exe() {
+        // 清理旧版留在 exe 旁（桌面）的 .old 与 .new 残留
         let _ = std::fs::remove_file(exe.with_extension("exe.old"));
+        let _ = std::fs::remove_file(exe.with_extension("exe.new"));
+    }
+    // 清理临时目录里超过一天的更新残留（不动正在下载的）
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("robot-blocks-update-")
+                && name.ends_with(".exe.new") {
+                let stale = entry.metadata()
+                    .and_then(|m| m.modified()).ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|age| age > std::time::Duration::from_secs(86_400))
+                    .unwrap_or(false);
+                if stale {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
     }
 }
 
@@ -12807,6 +12853,8 @@ impl eframe::App for App {
                                 .spawn().is_ok() {
                                 std::process::exit(0);
                             }
+                        } else {
+                            let _ = std::fs::remove_file(&tmp);
                         }
                     }
                     UpdateEvent::Done => {
@@ -13199,6 +13247,11 @@ impl eframe::App for App {
                         if self.auto_update {
                             self.start_update_check();
                         }
+                    }
+                    if ui.add_enabled(self.update_rx.is_none(),
+                        egui::Button::new(if en { "Check for updates" }
+                            else { "检测更新" })).clicked() {
+                        self.start_update_check();
                     }
                 });
                 ui.separator();
@@ -15011,7 +15064,7 @@ impl eframe::App for App {
                 }
             }
 
-            // 吸附接近反馈：拖动中提前 2.4 倍容差探测最近槽位，
+            // 吸附接近反馈：拖动中提前 1.6 倍容差探测最近槽位，
             // 槽位呼吸高亮+流光+落点影子，画在宿主之上、拖拽链之下；
             // 拖向垃圾桶/功能区或已松手时不提示，避免误导
             let mut hint_shown = false;
@@ -15030,7 +15083,7 @@ impl eframe::App for App {
                         let drag_pos = egui::pos2(
                             self.canvas[d].x, self.canvas[d].y);
                         if let Some(hint) = snap_candidate(&targets,
-                                &self.canvas[d], drag_pos, zoom, 2.4) {
+                                &self.canvas[d], drag_pos, zoom, 1.6) {
                             self.snap_hint_spring.target = 1.0;
                             let drag_clone = self.canvas[d].clone();
                             draw_snap_hint(&painter, &hint, &drag_clone,
@@ -15944,7 +15997,7 @@ impl eframe::App for App {
                                             j, &mut Vec::new(), &mut targets);
                         }
                         if let Some(hint) = snap_candidate(&targets, &block,
-                                pos.to_pos2(), self.zoom, 2.4) {
+                                pos.to_pos2(), self.zoom, 1.6) {
                             self.snap_hint_spring.target = 1.0;
                             draw_snap_hint(&painter, &hint, &block,
                                 pos.to_pos2(), rect.min + self.pan, self.zoom,
@@ -16992,6 +17045,38 @@ mod tests {
     }
 
     #[test]
+    fn snap_nearest_wins_over_far_wide_zone() {
+        // 就近原则：远处宽捕获目标不得抢赢真正就近的槽位。
+        // 旧版 HeaderInput 宽捕获区内距离记 0、只剩 penalty，
+        // 下方宿主的头部捕获区会抢走上方近槽，跳到远处吸附。
+        let host = Block::new("text_print", "输出", [255,159,10], "");
+        let num = Block::new("math_number", "数字", [48,209,88], "50");
+        let mut targets = Vec::new();
+        // 近宿主在上（head 0），远宿主在下 60px（head 1）：
+        // 锚点距近槽中心 8px，同时落入远宿主头部宽捕获区
+        collect_targets(&host, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut targets);
+        collect_targets(&host, egui::pos2(0.0, 60.0), 1,
+                        &mut Vec::new(), &mut targets);
+        let slot = host.slot_rect(egui::pos2(0.0, 0.0));
+        let pos = slot.center() + egui::vec2(8.0, 0.0)
+            - egui::vec2(2.0, EXPR_H / 2.0);
+        let t = find_snap(&targets, &num, pos).expect("应吸附到近槽");
+        assert_eq!(t.head, 0, "远处宽捕获区不得抢赢就近槽位");
+        // 斜向远目标不得抢赢正向近目标：近槽距锚点 (8,0) 真实 8，
+        // 远槽距锚点 (7,7) 切比雪夫 7 但真实约 9.9
+        let slot0 = host.slot_rect(egui::Pos2::ZERO).center().to_vec2();
+        let mut ts = Vec::new();
+        collect_targets(&host, egui::pos2(208.0, 200.0) - slot0, 0,
+                        &mut Vec::new(), &mut ts);
+        collect_targets(&host, egui::pos2(207.0, 207.0) - slot0, 1,
+                        &mut Vec::new(), &mut ts);
+        let pos = egui::pos2(200.0, 200.0) - egui::vec2(2.0, EXPR_H / 2.0);
+        let t = find_snap(&ts, &num, pos).expect("应吸附到正向近槽");
+        assert_eq!(t.head, 0, "斜向远槽不得抢赢正向近槽");
+    }
+
+    #[test]
     fn selection_outline_fits_shape() {
         // 胶囊：轮廓贴合本体宽高（非包围盒外扩），左右为半圆弧
         let num = Block::new("math_number", "数字", [48,209,88], "10");
@@ -17016,7 +17101,7 @@ mod tests {
 
     #[test]
     fn snap_hint_approach_feedback() {
-        // 接近反馈：容差外 2.4 倍内提前提示，strength 随接近增大，
+        // 接近反馈：容差外 1.6 倍内提前提示，strength 随接近增大，
         // 但松手吸附判定（1.0 倍）不变
         let host = Block::new("text_print", "输出", [255,159,10], "");
         let mut targets = Vec::new();
@@ -17025,14 +17110,14 @@ mod tests {
         let num = Block::new("math_number", "数字", [48,209,88], "50");
         let slot = host.slot_rect(egui::pos2(0.0, 0.0));
         let on_slot = slot.center() - egui::vec2(2.0, EXPR_H / 2.0);
-        // 距槽中心 50px：已超出 28 吸附容差（不吸），但在提示圈内
-        let near = on_slot + egui::vec2(0.0, 50.0);
+        // 距槽中心 16px：已超出吸附容差（不吸），但在提示圈内
+        let near = on_slot + egui::vec2(0.0, 16.0);
         assert!(find_snap(&targets, &num, near).is_none());
-        let hint = snap_candidate(&targets, &num, near, 1.0, 2.4)
+        let hint = snap_candidate(&targets, &num, near, 1.0, 1.6)
             .expect("接近槽位应给出提示候选");
         assert!(hint.strength > 0.0 && hint.strength < 1.0);
         // 对准槽位：strength 满格，落点影子居中于槽、按槽高缩放
-        let hint = snap_candidate(&targets, &num, on_slot, 1.0, 2.4)
+        let hint = snap_candidate(&targets, &num, on_slot, 1.0, 1.6)
             .expect("对准槽位应有候选");
         assert_eq!(hint.strength, 1.0);
         let land = snap_landing_rect(&hint, &num, on_slot);
@@ -17043,7 +17128,7 @@ mod tests {
         assert!((land.height() - slot.height()).abs() < 0.01);
         // 远离提示圈：无候选，默认静态
         assert!(snap_candidate(&targets, &num,
-            on_slot + egui::vec2(0.0, 200.0), 1.0, 2.4).is_none());
+            on_slot + egui::vec2(0.0, 200.0), 1.0, 1.6).is_none());
         // 流光周长点在框上
         let r = egui::Rect::from_min_size(egui::pos2(0.0, 0.0),
                                           egui::vec2(100.0, 40.0));
@@ -17277,7 +17362,7 @@ mod tests {
 
     #[test]
     fn snap_four_directions_symmetric() {
-        // 槽位：表达式从上/下/左/右接近理想点 20px 都吸，40px 都不吸
+        // 槽位：表达式从上/下/左/右接近理想点 8px 都吸，24px 都不吸
         let host = Block::new("text_print", "输出", [255,159,10], "");
         let mut ts = Vec::new();
         collect_targets(&host, egui::pos2(200.0, 200.0), 0,
@@ -17286,12 +17371,12 @@ mod tests {
         let num = Block::new("math_number", "数字", [48,209,88], "50");
         // 理想 drag_pos：前端小点对准槽中心
         let ideal = slot.center() - egui::vec2(2.0, EXPR_H / 2.0);
-        for off in [egui::vec2(0.0, -20.0), egui::vec2(0.0, 20.0),
-                    egui::vec2(-20.0, 0.0), egui::vec2(20.0, 0.0)] {
+        for off in [egui::vec2(0.0, -8.0), egui::vec2(0.0, 8.0),
+                    egui::vec2(-8.0, 0.0), egui::vec2(8.0, 0.0)] {
             assert!(find_snap(&ts, &num, ideal + off).is_some(),
                     "槽位方向 {off:?} 应吸附");
-            assert!(find_snap(&ts, &num, ideal + off * 2.0).is_none(),
-                    "槽位方向 {off:?} 40px 不应吸附");
+            assert!(find_snap(&ts, &num, ideal + off * 3.0).is_none(),
+                    "槽位方向 {off:?} 24px 不应吸附");
         }
         // 链尾 + C腔：语句四方向同理（自上往下与自下往上一致）
         let ifb = Block::new("if", "如果", [255,159,10], "真");
@@ -17304,8 +17389,8 @@ mod tests {
         // 链尾理想原点 (200, 200+ifb.height())
         let next_ideal = egui::pos2(200.0, 200.0 + ifb.height());
         for (name, ideal) in [("C腔", body_ideal), ("链尾", next_ideal)] {
-            for off in [egui::vec2(0.0, -20.0), egui::vec2(0.0, 20.0),
-                        egui::vec2(-20.0, 0.0), egui::vec2(20.0, 0.0)] {
+            for off in [egui::vec2(0.0, -12.0), egui::vec2(0.0, 12.0),
+                        egui::vec2(-12.0, 0.0), egui::vec2(12.0, 0.0)] {
                 assert!(find_snap(&ts2, &stmt, ideal + off).is_some(),
                         "{name}方向 {off:?} 应吸附");
             }
@@ -17313,20 +17398,20 @@ mod tests {
             assert!(find_snap(&ts2, &stmt,
                               ideal + egui::vec2(90.0, 90.0)).is_none());
         }
-        // 自上往下冲过链尾理想点 25px（旧版 rect 下缘外失效）仍吸链尾
-        let t = find_snap(&ts2, &stmt, next_ideal + egui::vec2(0.0, 25.0))
-            .expect("自上往下过冲 25px 应吸附");
+        // 自上往下冲过链尾理想点 15px 仍吸链尾
+        let t = find_snap(&ts2, &stmt, next_ideal + egui::vec2(0.0, 15.0))
+            .expect("自上往下过冲 15px 应吸附");
         assert!(t.kind == SnapKind::Next);
         // 自下往上同距也吸链尾，方向对称
-        let t = find_snap(&ts2, &stmt, next_ideal + egui::vec2(0.0, -25.0))
-            .expect("自下往上 25px 应吸附");
+        let t = find_snap(&ts2, &stmt, next_ideal + egui::vec2(0.0, -15.0))
+            .expect("自下往上 15px 应吸附");
         assert!(t.kind == SnapKind::Next);
         // 自上往下拖到积木顶部：插入上方目标（此前无此目标必失败）
         // 理想原点：拖拽链底边贴 ifb 顶边
         let before_ideal = egui::pos2(200.0, 200.0 - stmt.chain_height());
-        for off in [egui::vec2(0.0, -20.0), egui::vec2(0.0, 20.0),
-                    egui::vec2(-20.0, 0.0), egui::vec2(20.0, 0.0),
-                    egui::vec2(25.0, -25.0)] {
+        for off in [egui::vec2(0.0, -12.0), egui::vec2(0.0, 12.0),
+                    egui::vec2(-12.0, 0.0), egui::vec2(12.0, 0.0),
+                    egui::vec2(15.0, -15.0)] {
             let t = find_snap(&ts2, &stmt, before_ideal + off)
                 .expect("顶部方向应吸附");
             assert!(t.kind == SnapKind::Before, "应插入上方而非其它目标");
@@ -17708,6 +17793,15 @@ mod tests {
         assert_eq!(variable_blocks_lang("A", true)[0].label, "set A to");
         assert_eq!(module_blocks_lang("run", true)[0].label, "define run");
         assert_eq!(categories_lang(false)[2].name, "逻辑");
+    }
+
+    #[test]
+    fn update_tmp_in_temp_dir() {
+        let tmp = update_tmp_path();
+        assert_eq!(tmp.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(tmp.file_name().unwrap().to_string_lossy()
+            .starts_with("robot-blocks-update-"));
+        assert!(tmp.to_string_lossy().ends_with(".exe.new"));
     }
 
     #[test]
