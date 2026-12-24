@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.78
+//! RobotBlocks 全 Rust 原生版 v0.79
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.71";
+const VERSION: &str = "0.79";
 /// 代码反向生成示例：模块面板页签与右侧快速面板共用同一份
 const CODE_REVERSE_EXAMPLE: &str =
     "total = 0\nfor i in range(5):\n    total += i\nif total >= 10:\n    print(total)\nelse:\n    print(\"small\")\n";
@@ -9235,7 +9235,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.78 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.79 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -11205,13 +11205,8 @@ impl eframe::App for App {
                     ui.label(egui::RichText::new(
                         "粘贴 Python 代码，真解析生成积木链（全有或全无，超出范围报行号）。")
                         .size(12.0).color(ui.visuals().weak_text_color()));
-                    ui.add(egui::TextEdit::multiline(
-                        &mut self.code_reverse_input)
-                        .hint_text("粘贴 Python 代码，如 print(1 + 2)")
-                        .font(egui::TextStyle::Monospace)
-                        .desired_rows(((ui.available_height() - 110.0)
-                            / 18.0).clamp(6.0, 60.0) as usize)
-                        .desired_width(f32::INFINITY));
+                    // 按钮顶部常驻：代码再长也顶不走「解析并生成积木」，
+                    // 代码框只占剩余高度并在框内滚动。
                     ui.horizontal(|ui| {
                         if ui.button("填入示例").clicked() {
                             self.code_reverse_input =
@@ -11235,6 +11230,34 @@ impl eframe::App for App {
                                 egui::Color32::from_rgb(255, 59, 48)
                             } else { ui.visuals().weak_text_color() }));
                     }
+                    let fill_h = (ui.available_height() - 8.0).max(80.0);
+                    // 常显滑动条：长代码拖右侧/底部滑动条滚动查看，
+                    // 不靠滚轮猜；按钮在顶部始终可达。
+                    egui::ScrollArea::both()
+                        .id_salt("code_reverse_quick")
+                        .auto_shrink([false, false])
+                        .min_scrolled_height(fill_h)
+                        .max_height(fill_h)
+                        .scroll_bar_visibility(
+                            egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        .show(ui, |ui| {
+                            let rows = self.code_reverse_input
+                                .lines().count().max(6) + 2;
+                            // 按最长行给宽，长行不折行、靠底部滑动条横滚
+                            let longest = self.code_reverse_input.lines()
+                                .map(|l| l.chars().map(|c| {
+                                    if c.is_ascii() { 1.0 } else { 2.0 }
+                                }).sum::<f32>())
+                                .fold(0.0_f32, f32::max);
+                            let code_w = (longest * 7.5 + 24.0)
+                                .max(ui.available_width());
+                            ui.add(egui::TextEdit::multiline(
+                                &mut self.code_reverse_input)
+                                .hint_text("粘贴 Python 代码，如 print(1 + 2)")
+                                .font(egui::TextStyle::Monospace)
+                                .desired_rows(rows)
+                                .desired_width(code_w));
+                        });
                 });
             if let Some(resp) = resp {
                 self.reverse_panel_rect = Some(resp.response.rect);
@@ -11860,13 +11883,8 @@ impl eframe::App for App {
                         ui.label(egui::RichText::new(
                             "粘贴 Python 代码。真解析生成积木链（全有或全无）。支持 print 多参数/赋值与下标切片赋值/解包交换/if-elif-else/for/while/def+return/列表推导/enumerate/zip/切片/幂整除/字典/字符串方法/try 等常见写法；超出范围报行号且不生成半截链。")
                             .size(12.0).color(ui.visuals().weak_text_color()));
-                        ui.add(egui::TextEdit::multiline(
-                            &mut self.code_reverse_input)
-                            .hint_text("粘贴 Python 代码，如 print(1 + 2)")
-                            .font(egui::TextStyle::Monospace)
-                            .desired_rows(((ui.available_height() - 120.0)
-                                / 18.0).clamp(4.0, 80.0) as usize)
-                            .desired_width(f32::INFINITY));
+                        // 按钮顶部常驻：长代码只在下方框内滚动，
+                        // 顶不走「解析并生成积木」。
                         ui.horizontal(|ui| {
                             if ui.button("填入示例").clicked() {
                                 self.code_reverse_input =
@@ -11889,6 +11907,33 @@ impl eframe::App for App {
                                     egui::Color32::from_rgb(255, 59, 48)
                                 } else { ui.visuals().weak_text_color() }));
                         }
+                        let fill_h = (ui.available_height() - 8.0).max(80.0);
+                        // 常显滑动条：长代码拖右侧/底部滑动条滚动查看，
+                        // 按钮在顶部始终可达。
+                        egui::ScrollArea::both()
+                            .id_salt("code_reverse_tab")
+                            .auto_shrink([false, false])
+                            .min_scrolled_height(fill_h)
+                            .max_height(fill_h)
+                            .scroll_bar_visibility(
+                                egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                            .show(ui, |ui| {
+                                let rows = self.code_reverse_input
+                                    .lines().count().max(4) + 2;
+                                let longest = self.code_reverse_input.lines()
+                                    .map(|l| l.chars().map(|c| {
+                                        if c.is_ascii() { 1.0 } else { 2.0 }
+                                    }).sum::<f32>())
+                                    .fold(0.0_f32, f32::max);
+                                let code_w = (longest * 7.5 + 24.0)
+                                    .max(ui.available_width());
+                                ui.add(egui::TextEdit::multiline(
+                                    &mut self.code_reverse_input)
+                                    .hint_text("粘贴 Python 代码，如 print(1 + 2)")
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_rows(rows)
+                                    .desired_width(code_w));
+                            });
                     } else if shown.is_empty() {
                         ui.label("没有符合的开发板/模块，换个关键词或筛选试试");
                     } else {
