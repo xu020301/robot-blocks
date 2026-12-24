@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.60
+//! RobotBlocks 全 Rust 原生版 v0.61
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.60";
+const VERSION: &str = "0.61";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -2750,7 +2750,7 @@ fn parse_python_to_blocks(code: &str)
 
 // ---------- 吸附目标收集 ----------
 #[derive(Clone, Copy, PartialEq)]
-enum SnapKind { Next, Body, Body2, Input, Input2 }
+enum SnapKind { Next, Body, Body2, Input, Input2, Before }
 #[derive(Clone)]
 struct SnapTarget { head: usize, path: Vec<u8>, kind: SnapKind, rect: egui::Rect, bool_slot: bool }
 
@@ -2768,6 +2768,16 @@ fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: usize,
     // 把未缩放 rect（以 origin 为基准算出）变换到实际绘制位置
     let sr = |rect: egui::Rect| egui::Rect::from_min_size(
         origin + (rect.min - origin) * scale, rect.size() * scale);
+    // 插入到本块上方（自上往下拖到积木顶部吸附）：此前只有链尾/C腔/槽位，
+    // 从上方接近积木顶部没有任何目标，只能自下往上接链尾，故方向不对称。
+    // 帽子/模块定义上方不可插入；表达式不走语句插入。
+    if block.shape() != Shape::Expr && !block.is_hat()
+        && block.kind != "module_def" {
+        let top = egui::Rect::from_min_size(origin,
+            egui::vec2(block.width(), BLOCK_H) * scale);
+        out.push(SnapTarget { head, path: path.clone(),
+            kind: SnapKind::Before, rect: top, bool_slot: false });
+    }
     // 双槽表达式左右值槽（比较/逻辑/四则/取项/范围/随机）
     if block.is_binary_expr() {
         let mut lp = path.clone(); lp.push(2);
@@ -2914,9 +2924,23 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
                  egui::pos2(t.rect.min.x + 2.0,
                             t.rect.min.y + 8.0 + BLOCK_H / 2.0))
             }
+            SnapKind::Before => {
+                if is_expr { continue; }
+                // 理想落位：拖拽链底边贴目标顶边、左缘对齐；
+                // 锚点（左缘中点）理想位置随拖拽链高上移。
+                // 容差放宽到一块高：自上往下拖到与目标重叠时仍插入，
+                // 不必精确停在贴边位置
+                (44.0, 2.0,
+                 egui::pos2(t.rect.min.x + 2.0,
+                            t.rect.min.y - drag.chain_height()
+                                + BLOCK_H / 2.0))
+            }
         };
         let limit = limit / zoom.max(0.1);
-        let dist = anchor.distance(ideal);
+        // 切比雪夫距离（方形容差）：四方向及斜向接近同等容差，
+        // 欧氏圆形容差在斜向（自上往下常带横向偏移）时提前失效
+        let d = anchor - ideal;
+        let dist = d.x.abs().max(d.y.abs());
         if dist > limit * radius_factor { continue; }
         let score = dist + penalty;
         if best.as_ref().map(|(bs, _, _, _)| score < *bs).unwrap_or(true) {
@@ -2944,6 +2968,10 @@ fn snap_landing_rect(hint: &SnapHint, drag: &Block) -> egui::Rect {
             t.rect.min, egui::vec2(drag.chain_width(), drag.chain_height())),
         SnapKind::Next => egui::Rect::from_min_size(
             t.rect.min + egui::vec2(0.0, 8.0),
+            egui::vec2(drag.chain_width(), drag.chain_height())),
+        SnapKind::Before => egui::Rect::from_min_size(
+            egui::pos2(t.rect.min.x,
+                       t.rect.min.y - drag.chain_height()),
             egui::vec2(drag.chain_width(), drag.chain_height())),
     }
 }
@@ -2994,6 +3022,8 @@ fn draw_snap_hint(painter: &egui::Painter, hint: &SnapHint, drag: &Block,
         SnapKind::Body | SnapKind::Body2 => egui::Rect::from_min_size(
             slot.min, egui::vec2(slot.width(),
                 slot.height().min(BLOCK_H * 0.55 * zoom))),
+        SnapKind::Before => egui::Rect::from_min_size(
+            slot.min, egui::vec2(slot.width(), 10.0 * zoom)),
         _ => slot,
     };
     let expand = (1.5 + 2.5 * breathe) * glow;
@@ -3048,6 +3078,39 @@ fn apply_snap(canvas: &mut Vec<Block>, drag: usize,
     }
     let dragged = canvas.remove(drag);
     let t = if drag < target.head { target.head - 1 } else { target.head };
+    // 插入到目标块上方：拖拽链尾接目标块，原位置由拖拽链占据
+    if target.kind == SnapKind::Before {
+        let mut dragged = dragged;
+        if target.path.is_empty() {
+            // 链头上方：新链头为拖拽链，旧链头接在其尾
+            let old = canvas.remove(t);
+            dragged.x = old.x;
+            dragged.y = old.y - dragged.chain_height();
+            append_next(&mut dragged, old);
+            canvas.insert(t, dragged);
+            return Some(t);
+        }
+        let (parent_path, last) = target.path.split_at(target.path.len() - 1);
+        let slot = canvas[t].get_mut_path(parent_path).and_then(|parent| {
+            match last[0] {
+                0 => Some(&mut parent.next),
+                1 => Some(&mut parent.body),
+                4 => Some(&mut parent.body2),
+                _ => None,
+            }
+        });
+        return match slot {
+            Some(slot) => match slot.take() {
+                Some(old) => {
+                    append_next(&mut dragged, *old);
+                    *slot = Some(Box::new(dragged));
+                    Some(t)
+                }
+                None => { canvas.push(dragged); None }
+            },
+            None => { canvas.push(dragged); None }
+        };
+    }
     let mut evicted: Option<Block> = None;
     // 比较块左右槽的 target.path 末尾带 2/3，host 应为比较块本身
     let host_path: Vec<u8> = match target.kind {
@@ -3062,6 +3125,7 @@ fn apply_snap(canvas: &mut Vec<Block>, drag: usize,
     };
     if let Some(host) = canvas[t].get_mut_path(&host_path) {
         match target.kind {
+            SnapKind::Before => unreachable!(), // 上方已处理
             SnapKind::Next => append_next(host, dragged),
             SnapKind::Body => match &mut host.body {
                 Some(body) => append_next(body, dragged),
@@ -4313,7 +4377,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.60 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.61 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -8158,5 +8222,51 @@ mod tests {
         let t = find_snap(&ts2, &stmt, next_ideal + egui::vec2(0.0, -25.0))
             .expect("自下往上 25px 应吸附");
         assert!(t.kind == SnapKind::Next);
+        // 自上往下拖到积木顶部：插入上方目标（此前无此目标必失败）
+        // 理想原点：拖拽链底边贴 ifb 顶边
+        let before_ideal = egui::pos2(200.0, 200.0 - stmt.chain_height());
+        for off in [egui::vec2(0.0, -20.0), egui::vec2(0.0, 20.0),
+                    egui::vec2(-20.0, 0.0), egui::vec2(20.0, 0.0),
+                    egui::vec2(25.0, -25.0)] {
+            let t = find_snap(&ts2, &stmt, before_ideal + off)
+                .expect("顶部方向应吸附");
+            assert!(t.kind == SnapKind::Before, "应插入上方而非其它目标");
+        }
+        // 插入链头上方：新链头为拖拽块，旧链头接尾
+        let mut host2 = Block::new("text_print", "输出", [255,159,10], "2");
+        host2.x = 200.0; host2.y = 200.0;
+        let mut drag2 = stmt.clone(); drag2.x = 200.0;
+        drag2.y = 200.0 - drag2.chain_height();
+        let mut ts3 = Vec::new();
+        collect_targets(&host2, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts3);
+        let t = find_snap(&ts3, &drag2, egui::pos2(drag2.x, drag2.y))
+            .expect("链头顶部应吸附");
+        assert!(t.kind == SnapKind::Before);
+        let mut canvas = vec![host2, drag2];
+        let idx = apply_snap(&mut canvas, 1, &t).expect("应插入链头上方");
+        assert_eq!(canvas.len(), 1);
+        assert_eq!(canvas[idx].value, "1");
+        assert_eq!(canvas[idx].next.as_ref().map(|b| b.value.as_str()),
+                   Some("2"));
+        // 插入链中间上方：A->C 之间插入 B 得 A->B->C
+        let mut a = Block::new("text_print", "输出", [255,159,10], "A");
+        a.x = 0.0; a.y = 0.0;
+        a.next = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "C")));
+        let b = Block::new("text_print", "输出", [255,159,10], "B");
+        let mut ts4 = Vec::new();
+        collect_targets(&a, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut ts4);
+        // C 顶部理想原点 (0, BLOCK_H - B链高)
+        let t = find_snap(&ts4, &b,
+            egui::pos2(0.0, BLOCK_H - b.chain_height()))
+            .expect("链中间顶部应吸附");
+        assert!(t.kind == SnapKind::Before);
+        let mut canvas = vec![a, b];
+        let idx = apply_snap(&mut canvas, 1, &t).expect("应插入中间");
+        let mid = canvas[idx].next.as_ref().expect("应有第二块");
+        assert_eq!(mid.value, "B");
+        assert_eq!(mid.next.as_ref().map(|x| x.value.as_str()), Some("C"));
     }
 }
