@@ -3069,7 +3069,7 @@ impl eframe::App for App {
                                                 });
                                             if on {
                                                 painter.rect_stroke(rect, 14.0,
-                                                    egui::Stroke::new(1.5, colour));
+                                                    egui::Stroke::new(1.5_f32, colour));
                                             }
                                             // 应用图标：圆角色块 + 单字
                                             let icon = egui::Rect::from_center_size(
@@ -3182,7 +3182,7 @@ impl eframe::App for App {
                                         let accent = ui.visuals()
                                             .selection.stroke.color;
                                         painter.rect_stroke(rect, 14.0,
-                                            egui::Stroke::new(1.5,
+                                            egui::Stroke::new(1.5_f32,
                                                 if importing {
                                                     ui.visuals()
                                                         .weak_text_color()
@@ -3194,7 +3194,7 @@ impl eframe::App for App {
                                         painter.rect_filled(icon, 16.0,
                                             ui.visuals().faint_bg_color);
                                         painter.rect_stroke(icon, 16.0,
-                                            egui::Stroke::new(1.5,
+                                            egui::Stroke::new(1.5_f32,
                                                 if importing {
                                                     ui.visuals()
                                                         .weak_text_color()
@@ -3206,12 +3206,12 @@ impl eframe::App for App {
                                         painter.line_segment(
                                             [egui::pos2(c.x - 14.0, c.y),
                                              egui::pos2(c.x + 14.0, c.y)],
-                                            egui::Stroke::new(4.0,
+                                            egui::Stroke::new(4.0_f32,
                                                 plus_colour));
                                         painter.line_segment(
                                             [egui::pos2(c.x, c.y - 14.0),
                                              egui::pos2(c.x, c.y + 14.0)],
-                                            egui::Stroke::new(4.0,
+                                            egui::Stroke::new(4.0_f32,
                                                 plus_colour));
                                         painter.text(
                                             egui::pos2(rect.center().x,
@@ -3661,6 +3661,12 @@ impl eframe::App for App {
                                     EditField::Left => b.left_text.clone(),
                                     EditField::Right => b.right_text.clone(),
                                 };
+                                let custom = match b.dropdown_options(field) {
+                                    Some(opts) if b.is_pin_field(field)
+                                        && !opts.contains(&text.as_str()) =>
+                                        text.clone(),
+                                    _ => String::new(),
+                                };
                                 // 切换槽位先提交旧编辑，不静默丢弃
                                 if let Some(old) = self.inline_edit.take() {
                                     if old.head != i || old.path != path
@@ -3686,12 +3692,6 @@ impl eframe::App for App {
                                     .map(|e| e.head == i && e.path == path
                                          && e.field == field)
                                     .unwrap_or(false);
-                                let custom = match b.dropdown_options(field) {
-                                    Some(opts) if b.is_pin_field(field)
-                                        && !opts.contains(&text.as_str()) =>
-                                        text.clone(),
-                                    _ => String::new(),
-                                };
                                 self.inline_edit = if same { None } else {
                                     Some(InlineEdit {
                                         head: i, path, field, text, custom,
