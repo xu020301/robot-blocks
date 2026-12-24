@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! RobotBlocks 全 Rust 原生版 v0.84
+//! RobotBlocks 全 Rust 原生版 v0.85
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -11334,7 +11334,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.84 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.85 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false, lang_en: lang_en0,
@@ -15517,7 +15517,7 @@ impl eframe::App for App {
                                 format!("Delete all {count} chains?")
                             } else {
                                 format!("确定删除全部 {count} 条积木链？")
-                            }))
+                            })
                                 .color(egui::Color32::from_rgb(255, 59, 48)));
                             ui.horizontal(|ui| {
                                 if ui.button(if en { "Delete" } else { "确定删除" }).clicked() {
