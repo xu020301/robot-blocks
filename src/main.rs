@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.26
+//! RobotBlocks 全 Rust 原生版 v0.30
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -12,6 +12,34 @@ const INDENT: f32 = 24.0;
 const BOTTOM_BAR: f32 = 16.0;
 const EMPTY_BODY_H: f32 = 36.0;
 const SLOT_H: f32 = 28.0;
+const SLOT_W: f32 = 64.0; // 空输入框统一宽（条件槽同档），有内容才变宽
+const EXPR_MIN_W: f32 = 76.0; // 表达式胶囊统一最小宽（数字空/默认50同宽）
+const ELSE_BAR: f32 = 32.0; // if-else 一体块中间「否则」横栏高度
+
+/// 试运行控制流信号：break/continue 穿透嵌套传到最近循环
+#[derive(Clone, PartialEq, Debug)]
+enum Value { Num(f64), Bool(bool), Str(String), List(Vec<Value>) }
+impl Value {
+    fn as_num(&self) -> Option<f64> {
+        match self { Value::Num(n) => Some(*n),
+                     Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+                     _ => None }
+    }
+    fn display(&self) -> String {
+        match self {
+            Value::Num(n) => fmt_num(Some(*n)),
+            Value::Bool(b) => if *b { "True".into() } else { "False".into() },
+            Value::Str(t) => t.clone(),
+            Value::List(items) => format!("[{}]",
+                items.iter().map(|v| v.display()).collect::<Vec<_>>().join(", ")),
+        }
+    }
+}
+
+/// 试运行控制流信号：break/continue 穿透嵌套传到最近循环，
+/// return 穿透循环/条件传回模块调用处
+#[derive(Clone, PartialEq, Debug)]
+enum Flow { Normal, Break, Continue, Return(Value) }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Shape { Statement, CBlock, Expr }
@@ -28,6 +56,8 @@ struct Block {
     y: f32,
     next: Option<Box<Block>>,  // 下方拼接的语句链
     body: Option<Box<Block>>,  // C形块内部嵌套的语句链
+    #[serde(default)]
+    body2: Option<Box<Block>>, // if-else 一体块「否则」分支的语句链（路径码 4）
     input: Option<Box<Block>>, // 参数槽里嵌入的表达式块（比较块为左值）
     #[serde(default)]
     input2: Option<Box<Block>>, // 比较块右值嵌入的表达式块
@@ -41,7 +71,7 @@ impl Block {
     fn new(kind: &str, label: &str, colour: [u8; 3], value: &str) -> Self {
         Self { kind: kind.into(), label: label.into(), colour, value: value.into(),
                var_name: String::new(),
-               x: 0.0, y: 0.0, next: None, body: None, input: None,
+               x: 0.0, y: 0.0, next: None, body: None, body2: None, input: None,
                input2: None, left_text: String::new(), right_text: String::new() }
     }
     fn var_block(kind: &str, label: String, colour: [u8; 3], value: &str, var: &str) -> Self {
@@ -55,10 +85,24 @@ impl Block {
     }
     /// 表达式显示文本：变量块标签已含变量名，不再拼 value，避免「变量 啊 啊」
     fn expr_text(&self) -> String {
-        if self.kind == "compare" {
-            format!("{} {} {}", self.left_text, self.cmp_op(), self.right_text)
+        if self.is_binary_expr() {
+            let l = self.input.as_ref().map(|e| e.expr_text())
+                .unwrap_or_else(|| self.left_text.clone());
+            let r = self.input2.as_ref().map(|e| e.expr_text())
+                .unwrap_or_else(|| self.right_text.clone());
+            format!("{l} {} {r}", self.op_display())
+        } else if self.is_unary_expr() {
+            let inner = self.input.as_ref().map(|e| e.expr_text())
+                .unwrap_or_else(|| self.left_text.clone());
+            format!("{} {inner}", self.unary_label())
         } else if self.kind == "math_number" {
             self.value.clone()
+        } else if self.kind == "list_create" {
+            format!("[{}]", self.value)
+        } else if self.kind == "text" {
+            format!("\"{}\"", self.value)
+        } else if self.kind == "input" {
+            format!("输入 {}", self.value)
         } else if self.kind == "var_get" || self.value.is_empty() {
             self.label.clone()
         } else {
@@ -67,28 +111,85 @@ impl Block {
     }
     fn shape(&self) -> Shape {
         match self.kind.as_str() {
-            "repeat" | "if" | "while" | "module_def" => Shape::CBlock,
+            "repeat" | "if" | "if_else" | "elif" | "while" | "for_each"
+            | "module_def" => Shape::CBlock,
             "math_number" | "var_get" | "compare" | "ultrasonic" | "line_sensor"
-            | "light_sensor" | "button_sensor" => Shape::Expr,
+            | "light_sensor" | "button_sensor" | "logic_and" | "logic_or"
+            | "logic_not" | "logic_true" | "logic_false"
+            | "math_add" | "math_sub" | "math_mul" | "math_div" | "math_mod"
+            | "list_create" | "list_get" | "list_len" | "text" | "input"
+            | "range" | "random" | "math_abs" | "math_floor" | "module_call_expr"
+                => Shape::Expr,
             _ => Shape::Statement,
         }
     }
+    /// 双槽表达式：左框 | 运算符 | 右框（比较/逻辑与或/四则运算共用布局）
+    fn is_binary_expr(&self) -> bool {
+        matches!(self.kind.as_str(), "compare" | "logic_and" | "logic_or"
+            | "math_add" | "math_sub" | "math_mul" | "math_div" | "math_mod"
+            | "list_get" | "range" | "random")
+    }
+    /// 运算符显示文本（逻辑用中文，代码生成另行映射 and/or）
+    fn op_display(&self) -> &str {
+        match self.kind.as_str() {
+            "logic_and" => "与",
+            "logic_or" => "或",
+            "math_add" => "+",
+            "math_sub" => "-",
+            "math_mul" => "*",
+            "math_div" => "/",
+            "math_mod" => "%",
+            "list_get" => "第",
+            "range" | "random" => "到",
+            _ => self.cmp_op(),
+        }
+    }
     fn has_param(&self) -> bool {
-        !matches!(self.kind.as_str(), "motor_stop" | "module_def" | "module_call")
+        !matches!(self.kind.as_str(), "motor_stop"
+            | "break" | "continue" | "logic_true" | "logic_false")
+    }
+    /// 带「否则」第二腔的块（如果否则 / 否则如果）
+    fn has_else_branch(&self) -> bool {
+        matches!(self.kind.as_str(), "if_else" | "elif")
+    }
+    /// 双槽语句：前槽文本 + 后槽参数（遍历/列表添加）
+    fn is_two_slot(&self) -> bool {
+        matches!(self.kind.as_str(), "for_each" | "list_append")
+    }
+    /// 单槽表达式（非/长度/绝对值/取整/调用表达式）
+    fn is_unary_expr(&self) -> bool {
+        matches!(self.kind.as_str(), "logic_not" | "list_len" | "math_abs"
+            | "math_floor" | "module_call_expr")
+    }
+    fn unary_label(&self) -> String {
+        match self.kind.as_str() {
+            "logic_not" => "非".into(),
+            "list_len" => "长度".into(),
+            "math_abs" => "绝对值".into(),
+            "math_floor" => "取整".into(),
+            "module_call_expr" => format!("调用 {}", self.var()),
+            _ => self.label.clone(),
+        }
+    }
+    /// body 腔高度（空腔占位）
+    fn body_h(&self) -> f32 {
+        self.body.as_ref().map(|b| b.chain_height()).unwrap_or(EMPTY_BODY_H)
+    }
+    fn body2_h(&self) -> f32 {
+        self.body2.as_ref().map(|b| b.chain_height()).unwrap_or(EMPTY_BODY_H)
+    }
+    /// 「否则」分支腔原点相对块原点的偏移
+    fn body2_offset(&self) -> egui::Vec2 {
+        egui::vec2(INDENT, BLOCK_H + self.body_h() + ELSE_BAR)
     }
     fn text_w(text: &str) -> f32 {
         text.chars().map(|c| if c.is_ascii() { 8.0 } else { 15.0 }).sum()
     }
     fn slot_w(&self) -> f32 {
         match &self.input {
-            Some(e) => e.width(),
-            None => {
-                // 输入框不能丢：空值也保留可见参数槽，条件槽更宽
-                let min_w = if matches!(self.kind.as_str(), "if" | "while") {
-                    110.0
-                } else { 64.0 };
-                (Self::text_w(&self.value) + 30.0).clamp(min_w, 170.0)
-            }
+            Some(e) => e.width().max(SLOT_W),
+            // 无输入统一 64x28（含如果/当循环条件槽），内容超出才随内容变宽
+            None => (Self::text_w(&self.value) + 30.0).clamp(SLOT_W, 170.0),
         }
     }
     /// 前缀标签（输入框之前）：按 kind 归一化，保证顺序为 前缀【输入框】后缀，
@@ -98,7 +199,14 @@ impl Block {
             "time_wait" => "等待".into(),
             "repeat" => "重复".into(),
             "while" => "当".into(),
-            "if" => "如果".into(),
+            "if" | "if_else" => "如果".into(),
+            "elif" => "否则如果".into(),
+            "for_each" => "遍历".into(),
+            "list_append" => "向".into(),
+            "return" => "返回".into(),
+            "comment" => "注释".into(),
+            "break" => "跳出循环".into(),
+            "continue" => "继续".into(),
             "text_print" => "输出".into(),
             "var_set" => format!("设 {} 为", self.var()),
             "var_change" => format!("{} 增加", self.var()),
@@ -109,8 +217,14 @@ impl Block {
         }
     }
     fn slot_x(&self) -> f32 { 14.0 + Self::text_w(&self.prefix_label()) + 12.0 }
+    fn second_slot_x(&self) -> f32 {
+        self.slot_x() + self.first_slot_w() + 10.0
+            + Self::text_w(self.two_slot_mid()) + 10.0
+    }
     fn header_w(&self) -> f32 {
-        if self.has_param() {
+        if self.is_two_slot() {
+            self.second_slot_x() + self.slot_w() + 12.0
+        } else if self.has_param() {
             self.slot_x() + self.slot_w() + 10.0
                 + if self.suffix().is_empty() { 0.0 }
                   else { Self::text_w(self.suffix()) + 8.0 }
@@ -122,20 +236,49 @@ impl Block {
     }
     fn cmp_slot_w(text: &str, input: &Option<Box<Block>>) -> f32 {
         match input {
-            Some(e) => e.width().max(56.0),
-            None => (Self::text_w(text) + 24.0).clamp(56.0, 120.0),
+            Some(e) => e.width().max(SLOT_W),
+            // 比较左右框空时与普通参数槽同为 64x28
+            None => (Self::text_w(text) + 24.0).clamp(SLOT_W, 120.0),
         }
     }
     fn cmp_left_w(&self) -> f32 { Self::cmp_slot_w(&self.left_text, &self.input) }
     fn cmp_right_w(&self) -> f32 { Self::cmp_slot_w(&self.right_text, &self.input2) }
+    /// 双槽表达式左侧标签宽（范围/随机带标签，其余为 0）
+    fn binary_label_w(&self) -> f32 {
+        match self.kind.as_str() {
+            "range" | "random" => 48.0,
+            _ => 0.0,
+        }
+    }
     fn cmp_left_rect(&self, origin: egui::Pos2) -> egui::Rect {
-        egui::Rect::from_min_size(origin + egui::vec2(10.0, 2.0),
+        egui::Rect::from_min_size(
+            origin + egui::vec2(10.0 + self.binary_label_w(), 2.0),
             egui::vec2(self.cmp_left_w(), EXPR_H - 4.0))
     }
     fn cmp_right_rect(&self, origin: egui::Pos2) -> egui::Rect {
         egui::Rect::from_min_size(
-            origin + egui::vec2(10.0 + self.cmp_left_w() + 40.0, 2.0),
+            origin + egui::vec2(10.0 + self.binary_label_w()
+                + self.cmp_left_w() + 40.0, 2.0),
             egui::vec2(self.cmp_right_w(), EXPR_H - 4.0))
+    }
+    /// 单槽表达式的槽（复用 left_text/input 存操作数）
+    fn not_slot_w(&self) -> f32 { Self::cmp_slot_w(&self.left_text, &self.input) }
+    fn unary_slot_x(&self) -> f32 { 14.0 + Self::text_w(&self.unary_label()) + 10.0 }
+    fn not_slot_rect(&self, origin: egui::Pos2) -> egui::Rect {
+        egui::Rect::from_min_size(origin + egui::vec2(self.unary_slot_x(), 2.0),
+            egui::vec2(self.not_slot_w(), EXPR_H - 4.0))
+    }
+    /// 双槽语句前槽（遍历变量名 / 列表名，纯文本）
+    fn first_slot_w(&self) -> f32 {
+        (Self::text_w(&self.left_text) + 24.0).clamp(SLOT_W, 120.0)
+    }
+    fn first_slot_rect(&self, origin: egui::Pos2) -> egui::Rect {
+        egui::Rect::from_min_size(
+            origin + egui::vec2(self.slot_x(), (BLOCK_H - SLOT_H) / 2.0),
+            egui::vec2(self.first_slot_w(), SLOT_H))
+    }
+    fn two_slot_mid(&self) -> &'static str {
+        match self.kind.as_str() { "for_each" => "在", _ => "添加" }
     }
     fn suffix(&self) -> &'static str {
         match self.kind.as_str() {
@@ -146,17 +289,29 @@ impl Block {
         }
     }
     fn width(&self) -> f32 {
-        if self.kind == "compare" {
-            return 10.0 + self.cmp_left_w() + 40.0 + self.cmp_right_w() + 10.0;
+        if self.is_binary_expr() {
+            let suffix_w = if self.kind == "list_get" { 26.0 } else { 0.0 };
+            return 10.0 + self.binary_label_w() + self.cmp_left_w() + 40.0
+                + self.cmp_right_w() + 10.0 + suffix_w;
+        }
+        if self.is_unary_expr() {
+            return self.unary_slot_x() + self.not_slot_w() + 10.0;
         }
         match self.shape() {
-            Shape::Expr => (Self::text_w(&self.expr_text()) + 30.0).max(76.0),
+            Shape::Expr => (Self::text_w(&self.expr_text()) + 30.0).max(EXPR_MIN_W),
             Shape::Statement => self.header_w().max(140.0),
             Shape::CBlock => {
+                // 父框宽随最深层内容递归自适应：每层缩进一致，
+                // 右侧统一留 14 内边距，深层嵌套不溢出
                 let body_w = self.body.as_ref()
-                    .map(|b| INDENT + b.chain_width() + 10.0)
+                    .map(|b| INDENT + b.chain_width() + 14.0)
                     .unwrap_or(INDENT + 150.0);
-                self.header_w().max(body_w).max(180.0)
+                let body2_w = if self.has_else_branch() {
+                    self.body2.as_ref()
+                        .map(|b| INDENT + b.chain_width() + 14.0)
+                        .unwrap_or(INDENT + 150.0)
+                } else { 0.0 };
+                self.header_w().max(body_w).max(body2_w).max(180.0)
             }
         }
     }
@@ -164,16 +319,29 @@ impl Block {
         self.width().max(self.next.as_ref().map(|n| n.chain_width()).unwrap_or(0.0))
     }
     fn slot_rect(&self, origin: egui::Pos2) -> egui::Rect {
+        let x = if self.is_two_slot() { self.second_slot_x() } else { self.slot_x() };
         egui::Rect::from_min_size(
-            origin + egui::vec2(self.slot_x(), (BLOCK_H - SLOT_H) / 2.0),
+            origin + egui::vec2(x, (BLOCK_H - SLOT_H) / 2.0),
             egui::vec2(self.slot_w(), SLOT_H))
+    }
+    /// input 嵌入块的原点（双槽左/单槽/语句参数槽）
+    fn input_origin(&self, origin: egui::Pos2) -> egui::Pos2 {
+        if self.is_binary_expr() {
+            self.cmp_left_rect(origin).min
+        } else if self.is_unary_expr() {
+            self.not_slot_rect(origin).min
+        } else {
+            self.slot_rect(origin).min
+        }
     }
     fn height(&self) -> f32 {
         match self.shape() {
             Shape::Expr => EXPR_H,
             Shape::Statement => BLOCK_H,
-            Shape::CBlock => BLOCK_H
-                + self.body.as_ref().map(|b| b.chain_height()).unwrap_or(EMPTY_BODY_H)
+            Shape::CBlock => BLOCK_H + self.body_h()
+                + if self.has_else_branch() {
+                    ELSE_BAR + self.body2_h()
+                } else { 0.0 }
                 + BOTTOM_BAR,
         }
     }
@@ -188,7 +356,8 @@ impl Block {
                 let v = self.value.trim();
                 if v.is_empty() { return "None".into(); }
                 // if/while 条件不完整（如只有运算符、缺一侧）同样占位
-                if matches!(self.kind.as_str(), "if" | "while") && !cond_complete(v) {
+                if matches!(self.kind.as_str(), "if" | "if_else" | "elif" | "while")
+                    && !cond_text_valid(v) {
                     return "None".into();
                 }
                 v.to_string()
@@ -202,7 +371,30 @@ impl Block {
                 if v.is_empty() { "None".into() } else { v.to_string() }
             }
             "var_get" => self.var().to_string(),
-            "compare" => {
+            "logic_true" => "True".into(),
+            "logic_false" => "False".into(),
+            _ if self.is_unary_expr() => {
+                let inner = match &self.input {
+                    Some(e) => e.expr_code(),
+                    None if self.left_text.trim().is_empty() => "None".into(),
+                    None => self.left_text.trim().to_string(),
+                };
+                if inner == "None" { "None".into() }
+                else {
+                    match self.kind.as_str() {
+                        "logic_not" => format!("(not {inner})"),
+                        "list_len" => format!("len({inner})"),
+                        "math_abs" => format!("abs({inner})"),
+                        "math_floor" => format!("math.floor({inner})"),
+                        "module_call_expr" => format!("{}({inner})", self.var()),
+                        _ => inner,
+                    }
+                }
+            }
+            "list_create" => format!("[{}]", self.value.trim()),
+            "text" => format!("{:?}", self.value),
+            "input" => format!("input({:?})", self.value),
+            _ if self.is_binary_expr() => {
                 let l = match &self.input {
                     Some(e) => e.expr_code(),
                     None if self.left_text.trim().is_empty() => "None".into(),
@@ -214,7 +406,17 @@ impl Block {
                     None => self.right_text.trim().to_string(),
                 };
                 if l == "None" || r == "None" { "None".into() }
-                else { format!("{l} {} {r}", self.cmp_op()) }
+                else {
+                    match self.kind.as_str() {
+                        "compare" => format!("{l} {} {r}", self.cmp_op()),
+                        "logic_and" => format!("({l} and {r})"),
+                        "logic_or" => format!("({l} or {r})"),
+                        "list_get" => format!("{l}[{r} - 1]"),
+                        "range" => format!("range({l}, {r} + 1)"),
+                        "random" => format!("random.randint({l}, {r})"),
+                        _ => format!("({l} {} {r})", self.op_display()),
+                    }
+                }
             }
             "ultrasonic" => "ultrasonic.distance()".into(),
             "line_sensor" => "line_sensor.read()".into(),
@@ -238,12 +440,31 @@ impl Block {
                 out += &format!("{pad}if {}:\n", self.param());
                 out += &self.body_code(indent);
             }
+            "if_else" => {
+                out += &format!("{pad}if {}:\n", self.param());
+                out += &self.body_code(indent);
+                out += &self.else_code(indent);
+            }
+            "elif" => {
+                // 独立放置的否则如果：生成注释说明位置错误，试运行真报错
+                out += &format!("{pad}# 错误：否则如果必须放在如果否则的否则分支里\n");
+                out += &format!("{pad}if {}:\n", self.param());
+                out += &self.body_code(indent);
+                out += &self.else_code(indent);
+            }
+            "for_each" => {
+                let var = if self.left_text.trim().is_empty() {
+                    "item".to_string()
+                } else { self.left_text.trim().to_string() };
+                out += &format!("{pad}for {var} in {}:\n", self.param());
+                out += &self.body_code(indent);
+            }
             "while" => {
                 out += &format!("{pad}while {}:\n", self.param());
                 out += &self.body_code(indent);
             }
             "module_def" => {
-                out += &format!("{pad}def {}():\n", self.var());
+                out += &format!("{pad}def {}({}):\n", self.var(), self.value.trim());
                 out += &self.body_code(indent);
             }
             _ => {
@@ -259,7 +480,18 @@ impl Block {
                     "text_print" => format!("print({p})"),
                     "var_set" => format!("{} = {p}", self.var()),
                     "var_change" => format!("{} += {p}", self.var()),
-                    "module_call" => format!("{}()", self.var()),
+                    "module_call" => format!("{}({})", self.var(),
+                        match &self.input {
+                            Some(e) => e.expr_code(),
+                            None => self.value.trim().to_string(),
+                        }),
+                    "return" => format!("return {p}"),
+                    "comment" => format!("# {}", self.value.trim()),
+                    "list_append" => format!("{}.append({p})",
+                        if self.left_text.trim().is_empty() { "None" }
+                        else { self.left_text.trim() }),
+                    "break" => "break".into(),
+                    "continue" => "continue".into(),
                     _ => format!("# {}", self.label),
                 };
                 out += &format!("{pad}{line}\n");
@@ -276,130 +508,536 @@ impl Block {
             None => format!("{}pass\n", "  ".repeat(indent + 1)),
         }
     }
-    /// 求表达式/参数的数值；变量未赋值返回 None（空值）
-    fn eval_param(&self, vars: &HashMap<String, f64>) -> Option<f64> {
+    /// 否则分支代码：body2 头部是否则如果时生成 elif 链，否则 else
+    fn else_code(&self, indent: usize) -> String {
+        let pad = "  ".repeat(indent);
+        match &self.body2 {
+            Some(b) if b.kind == "elif" => {
+                let mut out = format!("{pad}elif {}:\n", b.param());
+                out += &b.body_code(indent);
+                out += &b.else_code(indent);
+                if let Some(next) = &b.next {
+                    out += &next.code(indent);
+                }
+                out
+            }
+            Some(b) => format!("{pad}else:\n") + &b.code(indent + 1),
+            None => format!("{pad}else:\n{}pass\n", "  ".repeat(indent + 1)),
+        }
+    }
+    /// 参数求值：嵌入表达式优先，否则解析 value 文本（数字/变量/字符串/布尔）
+    fn eval_param(&self, vars: &mut HashMap<String, Value>, out: &mut Vec<String>,
+                  modules: &HashMap<String, Block>, depth: usize)
+        -> Result<Value, String> {
         match &self.input {
-            Some(e) => e.eval_expr(vars),
-            None => parse_val(&self.value, vars),
+            Some(e) => e.eval_expr(vars, out, modules, depth),
+            None => parse_value_text(&self.value, vars),
         }
     }
-    fn eval_expr(&self, vars: &HashMap<String, f64>) -> Option<f64> {
-        match self.kind.as_str() {
-            "math_number" => self.value.parse().ok(),
-            "var_get" => vars.get(self.var()).copied(),
-            "compare" => self.eval_compare(vars)
-                .map(|b| if b { 1.0 } else { 0.0 }),
-            // 传感器模拟值（试运行标注）
-            "ultrasonic" => Some(30.0),
-            "line_sensor" => Some(0.0),
-            "light_sensor" => Some(500.0),
-            "button_sensor" => Some(0.0),
-            _ => parse_val(&self.value, vars),
-        }
+    fn eval_param_num(&self, vars: &mut HashMap<String, Value>,
+                      out: &mut Vec<String>, modules: &HashMap<String, Block>,
+                      depth: usize) -> Result<f64, String> {
+        self.eval_param(vars, out, modules, depth)?
+            .as_num().ok_or_else(|| "空值：参数不是数值".to_string())
     }
-    /// 比较块求值：左右任一空值返回 None，真报错不当假
-    fn eval_compare(&self, vars: &HashMap<String, f64>) -> Option<bool> {
-        let lv = match &self.input {
-            Some(e) => e.eval_expr(vars)?,
-            None => parse_val(&self.left_text, vars)?,
+    /// 双槽左/右操作数求值
+    fn eval_side(&self, left: bool, vars: &mut HashMap<String, Value>,
+                 out: &mut Vec<String>, modules: &HashMap<String, Block>,
+                 depth: usize) -> Result<Value, String> {
+        let (input, text) = if left {
+            (&self.input, &self.left_text)
+        } else {
+            (&self.input2, &self.right_text)
         };
-        let rv = match &self.input2 {
-            Some(e) => e.eval_expr(vars)?,
-            None => parse_val(&self.right_text, vars)?,
-        };
-        Some(match self.cmp_op() {
-            "==" => lv == rv, "!=" => lv != rv,
-            "<=" => lv <= rv, ">=" => lv >= rv,
-            ">" => lv > rv, _ => lv < rv,
-        })
-    }
-    /// 条件求值：空/不完整/空值返回 None，试运行据此真报错，不当假处理
-    fn cond_opt(&self, vars: &HashMap<String, f64>) -> Option<bool> {
-        match &self.input {
-            Some(e) if e.kind == "compare" => e.eval_compare(vars),
-            Some(e) => e.eval_expr(vars).map(|v| v != 0.0),
-            None => eval_cond_opt(&self.value, vars),
+        match input {
+            Some(e) => e.eval_expr(vars, out, modules, depth),
+            None => parse_value_text(text, vars),
         }
     }
-    /// 试运行真执行：变量/循环/条件真跑，硬件调用模拟并标注
-    fn run(&self, vars: &mut HashMap<String, f64>, out: &mut Vec<String>,
-           modules: &HashMap<String, Block>, depth: usize) {
+    fn eval_expr(&self, vars: &mut HashMap<String, Value>, out: &mut Vec<String>,
+                 modules: &HashMap<String, Block>, depth: usize)
+        -> Result<Value, String> {
         match self.kind.as_str() {
-            "repeat" => match self.eval_param(vars) {
-                Some(v) => {
-                    for _ in 0..(v as i64).max(0) {
-                        if let Some(b) = &self.body { b.run(vars, out, modules, depth); }
+            "math_number" => self.value.trim().parse::<f64>()
+                .map(Value::Num)
+                .map_err(|_| "空值：数字未填写".to_string()),
+            "var_get" => vars.get(self.var()).cloned()
+                .ok_or_else(|| format!("空值：变量 {} 未赋值", self.var())),
+            "logic_true" => Ok(Value::Bool(true)),
+            "logic_false" => Ok(Value::Bool(false)),
+            "compare" => self.eval_compare(vars, out, modules, depth).map(Value::Bool),
+            "logic_and" | "logic_or" => {
+                // 短路求值：与的左假/或的左真时不求右（右空也不报错）
+                let l = self.eval_bool_side(true, vars, out, modules, depth)?;
+                if self.kind == "logic_and" && !l { return Ok(Value::Bool(false)); }
+                if self.kind == "logic_or" && l { return Ok(Value::Bool(true)); }
+                self.eval_bool_side(false, vars, out, modules, depth).map(Value::Bool)
+            }
+            "logic_not" => Ok(Value::Bool(
+                !self.eval_bool_operand(vars, out, modules, depth)?)),
+            "math_add" | "math_sub" | "math_mul" | "math_div" | "math_mod" => {
+                let l = self.eval_side(true, vars, out, modules, depth)?;
+                let r = self.eval_side(false, vars, out, modules, depth)?;
+                if self.kind == "math_add" {
+                    if let (Value::Str(a), Value::Str(b)) = (&l, &r) {
+                        return Ok(Value::Str(format!("{a}{b}")));
                     }
                 }
-                None => out.push("错误：空值：重复次数未填写".into()),
-            },
-            "if" => match self.cond_opt(vars) {
-                Some(true) => {
-                    if let Some(b) = &self.body { b.run(vars, out, modules, depth); }
+                let (a, b) = (l.as_num(), r.as_num());
+                let (a, b) = match (a, b) {
+                    (Some(a), Some(b)) => (a, b),
+                    _ => return Err("空值：四则运算操作数不是数值".into()),
+                };
+                match self.kind.as_str() {
+                    "math_add" => Ok(Value::Num(a + b)),
+                    "math_sub" => Ok(Value::Num(a - b)),
+                    "math_mul" => Ok(Value::Num(a * b)),
+                    "math_div" if b == 0.0 => Err("除零错误：除数不能为 0".into()),
+                    "math_div" => Ok(Value::Num(a / b)),
+                    "math_mod" if b == 0.0 => Err("除零错误：取余的除数不能为 0".into()),
+                    _ => Ok(Value::Num(a % b)),
                 }
-                Some(false) => {}
-                None => out.push("错误：空值：如果条件未填写完整".into()),
+            }
+            "math_abs" | "math_floor" => {
+                let v = self.eval_operand(vars, out, modules, depth)?;
+                let n = v.as_num()
+                    .ok_or_else(|| "空值：操作数不是数值".to_string())?;
+                Ok(Value::Num(if self.kind == "math_abs" { n.abs() } else { n.floor() }))
+            }
+            "random" => {
+                let l = self.eval_side(true, vars, out, modules, depth)?
+                    .as_num().ok_or_else(|| "空值：随机下限不是数值".to_string())? as i64;
+                let r = self.eval_side(false, vars, out, modules, depth)?
+                    .as_num().ok_or_else(|| "空值：随机上限不是数值".to_string())? as i64;
+                if r < l { return Err("随机数范围错误：上限小于下限".into()); }
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64).unwrap_or(0);
+                let span = (r - l + 1) as u64;
+                Ok(Value::Num((l + (seed % span) as i64) as f64))
+            }
+            "range" => {
+                let l = self.eval_side(true, vars, out, modules, depth)?
+                    .as_num().ok_or_else(|| "空值：范围起点不是数值".to_string())? as i64;
+                let r = self.eval_side(false, vars, out, modules, depth)?
+                    .as_num().ok_or_else(|| "空值：范围终点不是数值".to_string())? as i64;
+                if (r - l).abs() > 10000 {
+                    return Err("范围过大：最多 10000 个数".into());
+                }
+                let items: Vec<Value> = if l <= r {
+                    (l..=r).map(|n| Value::Num(n as f64)).collect()
+                } else {
+                    (r..=l).rev().map(|n| Value::Num(n as f64)).collect()
+                };
+                Ok(Value::List(items))
+            }
+            "list_create" => {
+                let mut items = Vec::new();
+                for part in split_args(&self.value) {
+                    items.push(parse_value_text(&part, vars)?);
+                }
+                Ok(Value::List(items))
+            }
+            "list_get" => {
+                let list = self.eval_side(true, vars, out, modules, depth)?;
+                let idx = self.eval_side(false, vars, out, modules, depth)?
+                    .as_num().ok_or_else(|| "空值：下标不是数值".to_string())? as i64;
+                match list {
+                    Value::List(items) => {
+                        if idx < 1 || idx as usize > items.len() {
+                            Err(format!("下标越界：第 {idx} 项不存在（共 {} 项）",
+                                        items.len()))
+                        } else {
+                            Ok(items[idx as usize - 1].clone())
+                        }
+                    }
+                    _ => Err("空值：取项对象不是列表".into()),
+                }
+            }
+            "list_len" => {
+                match self.eval_operand(vars, out, modules, depth)? {
+                    Value::List(items) => Ok(Value::Num(items.len() as f64)),
+                    Value::Str(t) => Ok(Value::Num(t.chars().count() as f64)),
+                    _ => Err("空值：长度对象不是列表或文本".into()),
+                }
+            }
+            "text" => Ok(Value::Str(self.value.clone())),
+            "input" => Err("试运行无交互输入：输入块只能在真机/终端运行时填写".into()),
+            "module_call_expr" => {
+                let args = self.eval_call_args(vars, out, modules, depth)?;
+                call_module(self.var(), args, vars, out, modules, depth)
+            }
+            // 传感器模拟值（感知分类暂无积木，旧块保留）
+            "ultrasonic" => Ok(Value::Num(30.0)),
+            "line_sensor" => Ok(Value::Num(0.0)),
+            "light_sensor" => Ok(Value::Num(500.0)),
+            "button_sensor" => Ok(Value::Bool(false)),
+            _ => parse_value_text(&self.value, vars),
+        }
+    }
+    /// 单槽操作数求值（left_text/input）
+    fn eval_operand(&self, vars: &mut HashMap<String, Value>,
+                    out: &mut Vec<String>, modules: &HashMap<String, Block>,
+                    depth: usize) -> Result<Value, String> {
+        match &self.input {
+            Some(e) => e.eval_expr(vars, out, modules, depth),
+            None => parse_value_text(&self.left_text, vars),
+        }
+    }
+    /// 布尔操作数：只接受比较/逻辑/真假/布尔变量，纯数字报错
+    fn eval_bool_operand(&self, vars: &mut HashMap<String, Value>,
+                         out: &mut Vec<String>, modules: &HashMap<String, Block>,
+                         depth: usize) -> Result<bool, String> {
+        match &self.input {
+            Some(e) => e.eval_as_bool(vars, out, modules, depth),
+            None => eval_cond_text(&self.left_text, vars),
+        }
+    }
+    fn eval_bool_side(&self, left: bool, vars: &mut HashMap<String, Value>,
+                      out: &mut Vec<String>, modules: &HashMap<String, Block>,
+                      depth: usize) -> Result<bool, String> {
+        let (input, text) = if left {
+            (&self.input, &self.left_text)
+        } else {
+            (&self.input2, &self.right_text)
+        };
+        match input {
+            Some(e) => e.eval_as_bool(vars, out, modules, depth),
+            None => eval_cond_text(text, vars),
+        }
+    }
+    /// 把表达式当条件求值：数值类表达式报错，须用比较/逻辑
+    fn eval_as_bool(&self, vars: &mut HashMap<String, Value>,
+                    out: &mut Vec<String>, modules: &HashMap<String, Block>,
+                    depth: usize) -> Result<bool, String> {
+        match self.eval_expr(vars, out, modules, depth)? {
+            Value::Bool(b) => Ok(b),
+            Value::Num(_) => Err(
+                "条件不能是纯数字/数值，须用比较或逻辑表达式".into()),
+            _ => Err("条件不是布尔值，须用比较或逻辑表达式".into()),
+        }
+    }
+    /// 比较求值：左右任一空值报错；文本只支持 ==/!= 与字典序
+    fn eval_compare(&self, vars: &mut HashMap<String, Value>,
+                    out: &mut Vec<String>, modules: &HashMap<String, Block>,
+                    depth: usize) -> Result<bool, String> {
+        let lv = self.eval_side(true, vars, out, modules, depth)?;
+        let rv = self.eval_side(false, vars, out, modules, depth)?;
+        if let (Value::Str(a), Value::Str(b)) = (&lv, &rv) {
+            return Ok(match self.cmp_op() {
+                "==" => a == b, "!=" => a != b,
+                "<=" => a <= b, ">=" => a >= b,
+                ">" => a > b, _ => a < b,
+            });
+        }
+        let (a, b) = match (lv.as_num(), rv.as_num()) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return Err("空值：比较操作数不是数值".into()),
+        };
+        Ok(match self.cmp_op() {
+            "==" => a == b, "!=" => a != b,
+            "<=" => a <= b, ">=" => a >= b,
+            ">" => a > b, _ => a < b,
+        })
+    }
+    /// 条件求值：空/纯数字/不完整都报错说明，不当假处理
+    fn cond_result(&self, vars: &mut HashMap<String, Value>,
+                   out: &mut Vec<String>, modules: &HashMap<String, Block>,
+                   depth: usize) -> Result<bool, String> {
+        match &self.input {
+            Some(e) => e.eval_as_bool(vars, out, modules, depth),
+            None => eval_cond_text(&self.value, vars),
+        }
+    }
+    /// 调用参数求值：嵌入表达式为单个参数，否则 value 按逗号拆
+    fn eval_call_args(&self, vars: &mut HashMap<String, Value>,
+                      out: &mut Vec<String>, modules: &HashMap<String, Block>,
+                      depth: usize) -> Result<Vec<Value>, String> {
+        // module_call 语句槽在 value/input；module_call_expr 槽在 left_text/input
+        if let Some(e) = &self.input {
+            return Ok(vec![e.eval_expr(vars, out, modules, depth)?]);
+        }
+        let text = if self.kind == "module_call_expr" {
+            &self.left_text
+        } else {
+            &self.value
+        };
+        let mut args = Vec::new();
+        for part in split_args(text) {
+            args.push(parse_value_text(&part, vars)?);
+        }
+        Ok(args)
+    }
+    /// 试运行真执行。loop_depth/fn_depth 用于 break/continue/return 合法性校验，
+    /// 信号穿透嵌套传到最近循环/模块调用处。
+    fn run(&self, vars: &mut HashMap<String, Value>, out: &mut Vec<String>,
+           modules: &HashMap<String, Block>, depth: usize,
+           loop_depth: usize, fn_depth: usize) -> Flow {
+        let flow = match self.kind.as_str() {
+            "repeat" => match self.eval_param_num(vars, out, modules, depth) {
+                Ok(v) => {
+                    let mut flow = Flow::Normal;
+                    for _ in 0..(v as i64).max(0) {
+                        if let Some(b) = &self.body {
+                            match b.run(vars, out, modules, depth,
+                                        loop_depth + 1, fn_depth) {
+                                Flow::Break => break,
+                                Flow::Continue | Flow::Normal => {}
+                                ret @ Flow::Return(_) => { flow = ret; break; }
+                            }
+                        }
+                    }
+                    flow
+                }
+                Err(e) => {
+                    out.push(format!("错误：{e}（重复次数）"));
+                    Flow::Normal
+                }
             },
             "while" => {
                 let mut guard = 0;
+                let mut flow = Flow::Normal;
                 loop {
-                    match self.cond_opt(vars) {
-                        Some(true) if guard < 1000 => {
-                            if let Some(b) = &self.body { b.run(vars, out, modules, depth); }
+                    match self.cond_result(vars, out, modules, depth) {
+                        Ok(true) if guard < 1000 => {
                             guard += 1;
+                            if let Some(b) = &self.body {
+                                match b.run(vars, out, modules, depth,
+                                            loop_depth + 1, fn_depth) {
+                                    Flow::Break => break,
+                                    Flow::Continue | Flow::Normal => {}
+                                    ret @ Flow::Return(_) => { flow = ret; break; }
+                                }
+                            }
                         }
-                        Some(true) => {
+                        Ok(true) => {
                             out.push("错误：while 循环超过 1000 次，已停止（可能死循环）".into());
                             break;
                         }
-                        Some(false) => break,
-                        None => {
-                            out.push("错误：空值：当循环条件未填写完整".into());
+                        Ok(false) => break,
+                        Err(e) => {
+                            out.push(format!("错误：{e}（当循环条件）"));
                             break;
                         }
                     }
                 }
+                flow
             }
-            "module_def" => {} // 定义本身不执行，调用时才跑 body
-            "module_call" => {
-                if depth >= 50 {
-                    out.push(format!("错误：模块 {} 递归调用过深，已停止", self.var()));
-                } else if let Some(def) = modules.get(self.var()) {
-                    if let Some(body) = &def.body {
-                        body.run(vars, out, modules, depth + 1);
-                    }
+            "for_each" => {
+                let var = self.left_text.trim().to_string();
+                if var.is_empty() {
+                    out.push("错误：空值：遍历变量名未填写".into());
+                    Flow::Normal
                 } else {
-                    out.push(format!("错误：模块 {} 未定义", self.var()));
+                    match self.eval_param(vars, out, modules, depth) {
+                        Ok(Value::List(items)) => {
+                            let mut flow = Flow::Normal;
+                            for item in items {
+                                vars.insert(var.clone(), item);
+                                if let Some(b) = &self.body {
+                                    match b.run(vars, out, modules, depth,
+                                                loop_depth + 1, fn_depth) {
+                                        Flow::Break => break,
+                                        Flow::Continue | Flow::Normal => {}
+                                        ret @ Flow::Return(_) => {
+                                            flow = ret; break;
+                                        }
+                                    }
+                                }
+                            }
+                            flow
+                        }
+                        Ok(Value::Str(t)) => {
+                            let mut flow = Flow::Normal;
+                            for ch in t.chars() {
+                                vars.insert(var.clone(),
+                                            Value::Str(ch.to_string()));
+                                if let Some(b) = &self.body {
+                                    match b.run(vars, out, modules, depth,
+                                                loop_depth + 1, fn_depth) {
+                                        Flow::Break => break,
+                                        Flow::Continue | Flow::Normal => {}
+                                        ret @ Flow::Return(_) => {
+                                            flow = ret; break;
+                                        }
+                                    }
+                                }
+                            }
+                            flow
+                        }
+                        Ok(_) => {
+                            out.push("错误：遍历对象不是列表/范围/文本".into());
+                            Flow::Normal
+                        }
+                        Err(e) => {
+                            out.push(format!("错误：{e}（遍历对象）"));
+                            Flow::Normal
+                        }
+                    }
                 }
+            }
+            "if" => match self.cond_result(vars, out, modules, depth) {
+                Ok(true) => self.body.as_ref()
+                    .map(|b| b.run(vars, out, modules, depth, loop_depth, fn_depth))
+                    .unwrap_or(Flow::Normal),
+                Ok(false) => Flow::Normal,
+                Err(e) => {
+                    out.push(format!("错误：{e}（如果条件）"));
+                    Flow::Normal
+                }
+            },
+            "if_else" => match self.cond_result(vars, out, modules, depth) {
+                Ok(true) => self.body.as_ref()
+                    .map(|b| b.run(vars, out, modules, depth, loop_depth, fn_depth))
+                    .unwrap_or(Flow::Normal),
+                Ok(false) => self.run_else(vars, out, modules, depth,
+                                            loop_depth, fn_depth),
+                Err(e) => {
+                    out.push(format!("错误：{e}（如果条件）"));
+                    Flow::Normal
+                }
+            },
+            "elif" => {
+                out.push("错误：否则如果必须放在如果否则的否则分支里".into());
+                Flow::Normal
+            }
+            "break" => {
+                if loop_depth == 0 {
+                    out.push("错误：跳出循环只能用在循环里面".into());
+                    Flow::Normal
+                } else { Flow::Break }
+            }
+            "continue" => {
+                if loop_depth == 0 {
+                    out.push("错误：继续只能用在循环里面".into());
+                    Flow::Normal
+                } else { Flow::Continue }
+            }
+            "return" => {
+                if fn_depth == 0 {
+                    out.push("错误：返回只能用在模块定义里面".into());
+                    Flow::Normal
+                } else {
+                    match self.eval_param(vars, out, modules, depth) {
+                        Ok(v) => Flow::Return(v),
+                        Err(e) => {
+                            out.push(format!("错误：{e}（返回值）"));
+                            Flow::Normal
+                        }
+                    }
+                }
+            }
+            "module_def" => Flow::Normal, // 定义不执行，调用时才跑 body
+            "module_call" => {
+                match self.eval_call_args(vars, out, modules, depth) {
+                    Ok(args) => {
+                        match call_module(self.var(), args, vars, out, modules, depth) {
+                            Ok(_) => Flow::Normal,
+                            Err(e) => {
+                                out.push(format!("错误：{e}"));
+                                Flow::Normal
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        out.push(format!("错误：{e}（调用参数）"));
+                        Flow::Normal
+                    }
+                }
+            }
+            "list_append" => {
+                let name = self.left_text.trim().to_string();
+                if name.is_empty() {
+                    out.push("错误：空值：列表名未填写".into());
+                } else {
+                    match self.eval_param(vars, out, modules, depth) {
+                        Ok(item) => match vars.get_mut(&name) {
+                            Some(Value::List(items)) => items.push(item),
+                            Some(_) => out.push(format!(
+                                "错误：{name} 不是列表，不能添加")),
+                            None => out.push(format!(
+                                "错误：空值：列表 {name} 未创建")),
+                        },
+                        Err(e) => out.push(format!("错误：{e}（添加元素）")),
+                    }
+                }
+                Flow::Normal
             }
             "motor_forward" | "motor_backward" | "motor_turn_left"
             | "motor_turn_right" | "servo_angle" | "time_wait" => {
-                if self.eval_param(vars).is_none() {
-                    out.push(format!("错误：空值：{}参数未填写", self.label));
+                if let Err(e) = self.eval_param_num(vars, out, modules, depth) {
+                    out.push(format!("错误：{e}（{}参数）", self.label));
                 }
+                Flow::Normal
             }
-            "motor_stop" => {}
-            "text_print" => match self.eval_param(vars) {
-                Some(v) => out.push(fmt_num(Some(v))),
-                None => out.push("错误：空值：输出内容未填写或变量未赋值".into()),
-            },
+            "motor_stop" | "comment" => Flow::Normal,
+            "text_print" => {
+                match self.eval_param(vars, out, modules, depth) {
+                    Ok(v) => out.push(v.display()),
+                    Err(e) => out.push(format!("错误：{e}（输出内容）")),
+                }
+                Flow::Normal
+            }
             "var_set" => {
-                if let Some(v) = self.eval_param(vars) { vars.insert(self.var().to_string(), v); }
-                else { out.push("错误：空值：赋值未填写或来源未赋值".into()); }
+                match self.eval_param(vars, out, modules, depth) {
+                    Ok(v) => { vars.insert(self.var().to_string(), v); }
+                    Err(e) => out.push(format!("错误：{e}（赋值）")),
+                }
+                Flow::Normal
             }
             "var_change" => {
-                match (vars.get(self.var()).copied(), self.eval_param(vars)) {
-                    (Some(cur), Some(delta)) => {
-                        vars.insert(self.var().to_string(), cur + delta);
+                let cur = vars.get(self.var()).and_then(|v| v.as_num());
+                match (cur, self.eval_param_num(vars, out, modules, depth)) {
+                    (Some(cur), Ok(delta)) => {
+                        vars.insert(self.var().to_string(),
+                                    Value::Num(cur + delta));
                     }
-                    _ => out.push(format!(
-                        "错误：空值：变量 {} 未赋值或增加量未填写", self.var())),
+                    (None, _) => out.push(format!(
+                        "错误：空值：变量 {} 未赋值或不是数值", self.var())),
+                    (_, Err(e)) => out.push(format!("错误：{e}（增加量）")),
+                }
+                Flow::Normal
+            }
+            _ => Flow::Normal,
+        };
+        // break/continue/return 信号穿透：不再执行下方拼接的语句
+        if flow != Flow::Normal {
+            return flow;
+        }
+        match &self.next {
+            Some(next) => next.run(vars, out, modules, depth, loop_depth, fn_depth),
+            None => Flow::Normal,
+        }
+    }
+    /// 否则分支执行：头部是否则如果时按 elif 链判定
+    fn run_else(&self, vars: &mut HashMap<String, Value>, out: &mut Vec<String>,
+                modules: &HashMap<String, Block>, depth: usize,
+                loop_depth: usize, fn_depth: usize) -> Flow {
+        match &self.body2 {
+            Some(b) if b.kind == "elif" => {
+                let flow = match b.cond_result(vars, out, modules, depth) {
+                    Ok(true) => b.body.as_ref()
+                        .map(|body| body.run(vars, out, modules, depth,
+                                             loop_depth, fn_depth))
+                        .unwrap_or(Flow::Normal),
+                    Ok(false) => b.run_else(vars, out, modules, depth,
+                                            loop_depth, fn_depth),
+                    Err(e) => {
+                        out.push(format!("错误：{e}（否则如果条件）"));
+                        Flow::Normal
+                    }
+                };
+                if flow != Flow::Normal {
+                    return flow;
+                }
+                match &b.next {
+                    Some(next) => next.run(vars, out, modules, depth,
+                                           loop_depth, fn_depth),
+                    None => Flow::Normal,
                 }
             }
-            _ => {}
-        }
-        if let Some(next) = &self.next {
-            next.run(vars, out, modules, depth);
+            Some(b) => b.run(vars, out, modules, depth, loop_depth, fn_depth),
+            None => Flow::Normal,
         }
     }
     fn get_path(&self, path: &[u8]) -> Option<&Block> {
@@ -409,6 +1047,7 @@ impl Block {
             1 => self.body.as_ref().and_then(|b| b.get_path(&path[1..])),
             2 => self.input.as_ref().and_then(|e| e.get_path(&path[1..])),
             3 => self.input2.as_ref().and_then(|e| e.get_path(&path[1..])),
+            4 => self.body2.as_ref().and_then(|b| b.get_path(&path[1..])),
             _ => None,
         }
     }
@@ -419,6 +1058,7 @@ impl Block {
             1 => self.body.as_mut().and_then(|b| b.get_mut_path(&path[1..])),
             2 => self.input.as_mut().and_then(|e| e.get_mut_path(&path[1..])),
             3 => self.input2.as_mut().and_then(|e| e.get_mut_path(&path[1..])),
+            4 => self.body2.as_mut().and_then(|b| b.get_mut_path(&path[1..])),
             _ => None,
         }
     }
@@ -431,36 +1071,159 @@ fn fmt_num(v: Option<f64>) -> String {
         None => "空值".into(),
     }
 }
-fn parse_val(s: &str, vars: &HashMap<String, f64>) -> Option<f64> {
+fn parse_val(s: &str, vars: &HashMap<String, Value>) -> Option<f64> {
     if let Ok(v) = s.trim().parse::<f64>() { return Some(v); }
-    vars.get(s.trim()).copied()
+    vars.get(s.trim()).and_then(|v| v.as_num())
 }
-/// 条件表达式是否完整：非空，且带运算符时左右两侧都非空
-fn cond_complete(expr: &str) -> bool {
+/// 解析参数文本为值：数字/布尔/带引号字符串/变量；空或未赋值报错
+fn parse_value_text(s: &str, vars: &HashMap<String, Value>) -> Result<Value, String> {
+    let t = s.trim();
+    if t.is_empty() { return Err("空值：未填写".into()); }
+    if let Ok(v) = t.parse::<f64>() { return Ok(Value::Num(v)); }
+    match t {
+        "True" | "真" => return Ok(Value::Bool(true)),
+        "False" | "假" => return Ok(Value::Bool(false)),
+        _ => {}
+    }
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"'))
+        || (t.starts_with('\'') && t.ends_with('\''))) {
+        return Ok(Value::Str(t[1..t.len() - 1].to_string()));
+    }
+    vars.get(t).cloned()
+        .ok_or_else(|| format!("空值：变量 {t} 未赋值"))
+}
+/// 按顶层逗号拆参数（括号/引号内不拆），空文本返回空 vec
+fn split_args(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(c);
+                if c == q { quote = None; }
+            }
+            None => match c {
+                '"' | '\'' => { quote = Some(c); cur.push(c); }
+                '(' | '[' => { depth += 1; cur.push(c); }
+                ')' | ']' => { depth -= 1; cur.push(c); }
+                ',' if depth == 0 => {
+                    parts.push(cur.trim().to_string());
+                    cur = String::new();
+                }
+                _ => cur.push(c),
+            },
+        }
+    }
+    if !cur.trim().is_empty() || !parts.is_empty() {
+        parts.push(cur.trim().to_string());
+    }
+    parts.into_iter().filter(|p| !p.is_empty()).collect()
+}
+/// 条件文本是否合法完整：布尔/比较/逻辑组合；纯数字与裸变量不合法
+fn cond_text_valid(expr: &str) -> bool {
     let expr = expr.trim();
     if expr.is_empty() { return false; }
+    if matches!(expr, "True" | "False" | "真" | "假") { return true; }
+    if expr.parse::<f64>().is_ok() { return false; }
+    for kw in [" and ", " or "] {
+        if let Some((l, r)) = expr.split_once(kw) {
+            return cond_text_valid(l) && cond_text_valid(r);
+        }
+    }
+    if let Some(rest) = expr.strip_prefix("not ") {
+        return cond_text_valid(rest);
+    }
     for op in ["==", "!=", "<=", ">=", "<", ">"] {
         if let Some((l, r)) = expr.split_once(op) {
             return !l.trim().is_empty() && !r.trim().is_empty();
         }
     }
-    true
+    false
 }
-/// 条件求值：空/不完整/任一侧空值返回 None，不拿 0 冒充
-fn eval_cond_opt(expr: &str, vars: &HashMap<String, f64>) -> Option<bool> {
-    if !cond_complete(expr) { return None; }
+/// 条件文本求值：空/纯数字/不完整报错说明；支持 and/or/not/比较/真假
+fn eval_cond_text(expr: &str, vars: &HashMap<String, Value>) -> Result<bool, String> {
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return Err("空值：条件未填写".into());
+    }
+    if matches!(expr, "True" | "真") { return Ok(true); }
+    if matches!(expr, "False" | "假") { return Ok(false); }
+    if expr.parse::<f64>().is_ok() {
+        return Err("条件不能是纯数字，须用比较或逻辑表达式".into());
+    }
+    // or 优先级低于 and，先拆 or（短路）
+    if let Some((l, r)) = expr.split_once(" or ") {
+        if eval_cond_text(l, vars)? { return Ok(true); }
+        return eval_cond_text(r, vars);
+    }
+    if let Some((l, r)) = expr.split_once(" and ") {
+        if !eval_cond_text(l, vars)? { return Ok(false); }
+        return eval_cond_text(r, vars);
+    }
+    if let Some(rest) = expr.strip_prefix("not ") {
+        return Ok(!eval_cond_text(rest, vars)?);
+    }
     for op in ["==", "!=", "<=", ">=", "<", ">"] {
         if let Some((l, r)) = expr.split_once(op) {
-            let lv = parse_val(l, vars)?;
-            let rv = parse_val(r, vars)?;
-            return Some(match op {
+            if l.trim().is_empty() || r.trim().is_empty() {
+                return Err("条件不完整：比较左右两侧都要填写".into());
+            }
+            let lv = parse_val(l, vars)
+                .ok_or_else(|| format!("空值：{} 未赋值", l.trim()))?;
+            let rv = parse_val(r, vars)
+                .ok_or_else(|| format!("空值：{} 未赋值", r.trim()))?;
+            return Ok(match op {
                 "==" => lv == rv, "!=" => lv != rv,
                 "<=" => lv <= rv, ">=" => lv >= rv,
                 "<" => lv < rv, _ => lv > rv,
             });
         }
     }
-    parse_val(expr, vars).map(|v| v != 0.0)
+    // 裸变量：布尔变量可用，数值变量报错
+    match vars.get(expr) {
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(Value::Num(_)) => Err(
+            "条件不能是纯数值变量，须用比较或逻辑表达式".into()),
+        Some(_) => Err("条件不是布尔值，须用比较或逻辑表达式".into()),
+        None => Err(format!("条件不完整或变量 {expr} 未赋值")),
+    }
+}
+
+/// 调用模块：绑定参数（保存/恢复同名变量），执行 body，返回 return 值。
+/// 模块内 break/continue 不穿透到调用处循环（loop_depth 重置为 0）。
+fn call_module(name: &str, args: Vec<Value>, vars: &mut HashMap<String, Value>,
+               out: &mut Vec<String>, modules: &HashMap<String, Block>,
+               depth: usize) -> Result<Value, String> {
+    if depth >= 50 {
+        return Err(format!("模块 {name} 递归调用过深，已停止"));
+    }
+    let def = modules.get(name)
+        .ok_or_else(|| format!("模块 {name} 未定义"))?.clone();
+    let params: Vec<String> = split_args(&def.value);
+    if params.len() != args.len() {
+        return Err(format!("模块 {name} 需要 {} 个参数，实际传入 {} 个",
+                           params.len(), args.len()));
+    }
+    let mut saved: Vec<(String, Option<Value>)> = Vec::new();
+    for (param, arg) in params.iter().zip(args) {
+        saved.push((param.clone(), vars.get(param).cloned()));
+        vars.insert(param.clone(), arg);
+    }
+    let flow = def.body.as_ref()
+        .map(|b| b.run(vars, out, modules, depth + 1, 0, 1))
+        .unwrap_or(Flow::Normal);
+    for (param, old) in saved {
+        match old {
+            Some(v) => { vars.insert(param, v); }
+            None => { vars.remove(&param); }
+        }
+    }
+    match flow {
+        Flow::Return(v) => Ok(v),
+        _ => Ok(Value::Num(0.0)),
+    }
 }
 
 /// 拆比较表达式为 (左, 运算符, 右)，无运算符时默认 <
@@ -481,12 +1244,13 @@ fn with_compare_op(expr: &str, op: &str) -> String {
         (false, false) => format!("{l} {op} {r}"),
     }
 }
-/// 收集画布上所有模块定义（递归 next/body）
+/// 收集画布上所有模块定义（递归 next/body/body2）
 fn collect_modules(block: &Block, map: &mut HashMap<String, Block>) {
     if block.kind == "module_def" {
         map.insert(block.var().to_string(), block.clone());
     }
     if let Some(body) = &block.body { collect_modules(body, map); }
+    if let Some(body2) = &block.body2 { collect_modules(body2, map); }
     if let Some(next) = &block.next { collect_modules(next, map); }
 }
 
@@ -495,30 +1259,75 @@ struct Category { name: &'static str, colour: [u8; 3], sections: Vec<Section> }
 
 fn categories() -> Vec<Category> {
     let m = [10,132,255]; let s = [100,210,255]; let l = [255,159,10];
-    let r = [94,92,230]; let g = [48,209,88];
+    let r = [94,92,230]; let g = [48,209,88]; let d = [175,82,222];
     vec![
         Category { name: "硬件", colour: m, sections: vec![] },
         Category { name: "感知", colour: s, sections: vec![] },
         Category { name: "逻辑", colour: l, sections: vec![
             Section { title: "条件判断", blocks: vec![
                 Block::new("if", "如果", l, ""),
+                Block::new("if_else", "如果否则", l, ""),
+                Block::new("elif", "否则如果", l, ""),
+            ]},
+            Section { title: "逻辑运算", blocks: vec![
+                Block::new("logic_and", "与", l, ""),
+                Block::new("logic_or", "或", l, ""),
+                Block::new("logic_not", "非", l, ""),
+                Block::new("logic_true", "真", l, ""),
+                Block::new("logic_false", "假", l, ""),
             ]},
             Section { title: "输出与等待", blocks: vec![
                 Block::new("text_print", "输出", l, ""),
                 Block::new("time_wait", "等待", l, ""),
             ]},
-            // 「变量」节由变量列表动态生成（见子功能面板）
+            Section { title: "函数", blocks: vec![
+                Block::new("return", "返回", l, ""),
+            ]},
+            Section { title: "注释", blocks: vec![
+                Block::new("comment", "注释", l, ""),
+            ]},
+            // 「变量」「模块」节由列表动态生成（见子功能面板）
         ]},
         Category { name: "循环", colour: r, sections: vec![
             Section { title: "循环", blocks: vec![
                 Block::new("repeat", "重复", r, ""),
                 Block::new("while", "当", r, ""),
+                Block::new("for_each", "遍历", r, ""),
+                Block::new("range", "范围", r, ""),
+            ]},
+            Section { title: "循环控制", blocks: vec![
+                Block::new("break", "跳出循环", r, ""),
+                Block::new("continue", "继续", r, ""),
             ]},
         ]},
         Category { name: "数学", colour: g, sections: vec![
             Section { title: "数值与比较", blocks: vec![
                 Block::new("math_number", "数字", g, "50"),
                 Block::new("compare", "比较", g, "<"),
+            ]},
+            Section { title: "四则运算", blocks: vec![
+                Block::new("math_add", "加", g, ""),
+                Block::new("math_sub", "减", g, ""),
+                Block::new("math_mul", "乘", g, ""),
+                Block::new("math_div", "除", g, ""),
+                Block::new("math_mod", "取余", g, ""),
+            ]},
+            Section { title: "数学函数", blocks: vec![
+                Block::new("random", "随机", g, ""),
+                Block::new("math_abs", "绝对值", g, ""),
+                Block::new("math_floor", "取整", g, ""),
+            ]},
+        ]},
+        Category { name: "数据", colour: d, sections: vec![
+            Section { title: "列表", blocks: vec![
+                Block::new("list_create", "列表", d, ""),
+                Block::new("list_append", "向", d, ""),
+                Block::new("list_get", "取项", d, ""),
+                Block::new("list_len", "长度", d, ""),
+            ]},
+            Section { title: "文本与输入", blocks: vec![
+                Block::new("text", "文本", d, ""),
+                Block::new("input", "输入", d, ""),
             ]},
         ]},
     ]
@@ -534,26 +1343,28 @@ fn variable_blocks(name: &str) -> Vec<Block> {
     ]
 }
 
-/// 某模块的两个积木：定义（C形打包）/ 调用（语句）
+/// 某模块的积木：定义（C形打包，参数槽填参数名）/ 调用语句（槽填实参）
+/// / 调用表达式（可嵌入参数槽取返回值）
 fn module_blocks(name: &str) -> Vec<Block> {
     let c = [0, 168, 150];
     vec![
         Block::var_block("module_def", format!("定义 {name}"), c, "", name),
         Block::var_block("module_call", format!("调用 {name}"), c, "", name),
+        Block::var_block("module_call_expr", format!("调用 {name}"), c, "", name),
     ]
 }
 
 // ---------- 吸附目标收集 ----------
 #[derive(Clone, Copy, PartialEq)]
-enum SnapKind { Next, Body, Input, Input2 }
+enum SnapKind { Next, Body, Body2, Input, Input2 }
 #[derive(Clone)]
 struct SnapTarget { head: usize, path: Vec<u8>, kind: SnapKind, rect: egui::Rect }
 
 /// 收集一个链上所有可吸附位置（画布坐标，未缩放）
 fn collect_targets(block: &Block, origin: egui::Pos2, head: usize,
                    path: &mut Vec<u8>, out: &mut Vec<SnapTarget>) {
-    // 比较块左右值槽
-    if block.kind == "compare" {
+    // 双槽表达式左右值槽（比较/逻辑/四则/取项/范围/随机）
+    if block.is_binary_expr() {
         let mut lp = path.clone(); lp.push(2);
         out.push(SnapTarget { head, path: lp, kind: SnapKind::Input,
             rect: block.cmp_left_rect(origin) });
@@ -561,8 +1372,15 @@ fn collect_targets(block: &Block, origin: egui::Pos2, head: usize,
         out.push(SnapTarget { head, path: rp, kind: SnapKind::Input2,
             rect: block.cmp_right_rect(origin) });
     }
-    // 参数槽（语句/C形头部右侧）
-    if block.shape() != Shape::Expr && block.has_param() {
+    // 单槽表达式槽（非/长度/绝对值/取整/调用表达式）
+    if block.is_unary_expr() {
+        let mut lp = path.clone(); lp.push(2);
+        out.push(SnapTarget { head, path: lp, kind: SnapKind::Input,
+            rect: block.not_slot_rect(origin) });
+    }
+    // 参数槽（语句/C形头部右侧；模块定义参数名槽不吸附表达式）
+    if block.shape() != Shape::Expr && block.has_param()
+        && block.kind != "module_def" {
         let slot = block.slot_rect(origin);
         out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Input, rect: slot });
     }
@@ -577,11 +1395,23 @@ fn collect_targets(block: &Block, origin: egui::Pos2, head: usize,
             collect_targets(body, origin + egui::vec2(INDENT, BLOCK_H), head, path, out);
             path.pop();
         }
+        // if-else/elif 第二腔（否则分支）
+        if block.has_else_branch() {
+            let inner2 = egui::Rect::from_min_size(
+                origin + block.body2_offset(),
+                egui::vec2(block.width() - INDENT, block.body2_h()));
+            out.push(SnapTarget { head, path: path.clone(),
+                kind: SnapKind::Body2, rect: inner2 });
+            if let Some(body2) = &block.body2 {
+                path.push(4);
+                collect_targets(body2, origin + block.body2_offset(),
+                                head, path, out);
+                path.pop();
+            }
+        }
     }
     if let Some(e) = &block.input {
-        let eorigin = if block.kind == "compare" {
-            block.cmp_left_rect(origin).min
-        } else { block.slot_rect(origin).min };
+        let eorigin = block.input_origin(origin);
         path.push(2);
         collect_targets(e, eorigin, head, path, out);
         path.pop();
@@ -622,13 +1452,17 @@ fn append_next(block: &mut Block, new: Block) {
 /// origin/point 均为画布坐标（未缩放）。
 fn hit_path(block: &Block, origin: egui::Pos2, point: egui::Pos2,
             path: &mut Vec<u8>) -> Option<Vec<u8>> {
-    if block.kind == "compare" {
+    if block.is_binary_expr() {
         if block.input.is_some() && block.cmp_left_rect(origin).contains(point) {
             let mut p = path.clone(); p.push(2); return Some(p);
         }
         if block.input2.is_some() && block.cmp_right_rect(origin).contains(point) {
             let mut p = path.clone(); p.push(3); return Some(p);
         }
+    }
+    if block.is_unary_expr() && block.input.is_some()
+        && block.not_slot_rect(origin).contains(point) {
+        let mut p = path.clone(); p.push(2); return Some(p);
     }
     if block.shape() != Shape::Expr && block.has_param() && block.input.is_some()
         && block.slot_rect(origin).contains(point) {
@@ -640,6 +1474,12 @@ fn hit_path(block: &Block, origin: egui::Pos2, point: egui::Pos2,
         if let Some(body) = &block.body {
             path.push(1);
             let hit = hit_path(body, origin + egui::vec2(INDENT, BLOCK_H), point, path);
+            path.pop();
+            if hit.is_some() { return hit; }
+        }
+        if let Some(body2) = &block.body2 {
+            path.push(4);
+            let hit = hit_path(body2, origin + block.body2_offset(), point, path);
             path.pop();
             if hit.is_some() { return hit; }
         }
@@ -664,9 +1504,7 @@ fn find_slot(block: &Block, origin: egui::Pos2, point: egui::Pos2,
              path: &mut Vec<u8>) -> Option<(Vec<u8>, EditField)> {
     // 先查子级（深层优先）
     if let Some(e) = &block.input {
-        let eo = if block.kind == "compare" {
-            block.cmp_left_rect(origin).min
-        } else { block.slot_rect(origin).min };
+        let eo = block.input_origin(origin);
         path.push(2);
         let hit = find_slot(e, eo, point, path);
         path.pop();
@@ -685,6 +1523,12 @@ fn find_slot(block: &Block, origin: egui::Pos2, point: egui::Pos2,
             path.pop();
             if hit.is_some() { return hit; }
         }
+        if let Some(body2) = &block.body2 {
+            path.push(4);
+            let hit = find_slot(body2, origin + block.body2_offset(), point, path);
+            path.pop();
+            if hit.is_some() { return hit; }
+        }
     }
     if let Some(next) = &block.next {
         path.push(0);
@@ -693,14 +1537,22 @@ fn find_slot(block: &Block, origin: egui::Pos2, point: egui::Pos2,
         if hit.is_some() { return hit; }
     }
     // 本体槽
-    if block.kind == "compare" {
+    if block.is_binary_expr() {
         if block.input.is_none() && block.cmp_left_rect(origin).contains(point) {
             return Some((path.clone(), EditField::Left));
         }
         if block.input2.is_none() && block.cmp_right_rect(origin).contains(point) {
             return Some((path.clone(), EditField::Right));
         }
-    } else if block.kind == "math_number" {
+    } else if block.is_unary_expr() {
+        if block.input.is_none() && block.not_slot_rect(origin).contains(point) {
+            return Some((path.clone(), EditField::Left));
+        }
+    } else if block.is_two_slot()
+        && block.first_slot_rect(origin).contains(point) {
+        return Some((path.clone(), EditField::Left));
+    } else if matches!(block.kind.as_str(),
+                       "math_number" | "list_create" | "text" | "input") {
         if egui::Rect::from_min_size(origin,
             egui::vec2(block.width(), EXPR_H)).contains(point) {
             return Some((path.clone(), EditField::Value));
@@ -726,14 +1578,17 @@ fn path_origin(block: &Block, path: &[u8]) -> egui::Pos2 {
                 + path_origin(body, &path[1..]).to_vec2(),
             None => egui::Pos2::ZERO,
         },
+        4 => match &block.body2 {
+            Some(body2) => egui::Pos2::ZERO + block.body2_offset()
+                + path_origin(body2, &path[1..]).to_vec2(),
+            None => egui::Pos2::ZERO,
+        },
         3 => block.cmp_right_rect(egui::Pos2::ZERO).min
             + match &block.input2 {
                 Some(e) => path_origin(e, &path[1..]).to_vec2(),
                 None => egui::Vec2::ZERO,
             },
-        _ => (if block.kind == "compare" {
-                block.cmp_left_rect(egui::Pos2::ZERO).min
-            } else { block.slot_rect(egui::Pos2::ZERO).min })
+        _ => block.input_origin(egui::Pos2::ZERO)
             + match &block.input {
                 Some(e) => path_origin(e, &path[1..]).to_vec2(),
                 None => egui::Vec2::ZERO,
@@ -745,6 +1600,15 @@ fn path_origin(block: &Block, path: &[u8]) -> egui::Pos2 {
 // 组合式轮廓（圆角矩形+梯形凸口+凹口阴影），避免凹多边形填充问题
 fn darken(c: [u8;3], f: f32) -> egui::Color32 {
     egui::Color32::from_rgb((c[0] as f32*f) as u8, (c[1] as f32*f) as u8, (c[2] as f32*f) as u8)
+}
+/// 嵌套层级色阶：同色系逐层加深（每层 -8% 明度，下限 62%），
+/// 同分类嵌套（如如果套如果）也能一眼分清层级
+fn depth_factor(depth: usize) -> f32 {
+    (1.0 - depth as f32 * 0.08).max(0.62)
+}
+fn shaded(c: [u8;3], depth: usize) -> [u8;3] {
+    let f = depth_factor(depth);
+    [(c[0] as f32*f) as u8, (c[1] as f32*f) as u8, (c[2] as f32*f) as u8]
 }
 fn tab_points(origin: egui::Pos2, y: f32, zoom: f32) -> Vec<egui::Pos2> {
     vec![
@@ -763,10 +1627,12 @@ fn hex(c: [u8;3], f: f32) -> String {
 }
 
 /// 生成积木轮廓 SVG：贝塞尔凹口/凸口，Scratch 风格
-fn block_svg(block: &Block) -> (String, f32, f32) {
+fn block_svg(block: &Block, depth: usize) -> (String, f32, f32) {
     let w = block.width();
-    let fill = hex(block.colour, 1.0);
-    let stroke = hex(block.colour, 0.68);
+    let fill = hex(block.colour, depth_factor(depth));
+    // 边框随层级加深加粗，内层轮廓更醒目
+    let stroke = hex(block.colour, (0.68 - depth as f32 * 0.06).max(0.40));
+    let stroke_w = 1.4 + depth as f32 * 0.35;
     let path = match block.shape() {
         Shape::Expr => {
             let h = EXPR_H;
@@ -781,15 +1647,29 @@ fn block_svg(block: &Block) -> (String, f32, f32) {
                 wr = w - 9.0, w1 = w - 1.0, hb = h - 9.0, h1 = h - 1.0, hp = h + 5.0)
         }
         Shape::CBlock => {
-            let inner = block.body.as_ref().map(|b| b.chain_height()).unwrap_or(EMPTY_BODY_H);
-            let total = BLOCK_H + inner + BOTTOM_BAR;
+            let inner = block.body_h();
+            let total = block.height();
             let y1 = BLOCK_H; let y2 = BLOCK_H + inner;
-            format!("M 9 1 H 20 L 25 7 H 45 L 50 1 H {wr} Q {w1} 1 {w1} 9 V {y1a} \
-                     Q {w1} {y1} {wr} {y1} H {ind} V {y2} H {wr} Q {w1} {y2} {w1} {y2b} \
-                     V {tb} Q {w1} {t1} {wr} {t1} H 50 L 45 {tp} H 25 L 20 {t1} H 9 \
-                     Q 1 {t1} 1 {tb} V 9 Q 1 1 9 1 Z",
-                wr = w - 9.0, w1 = w - 1.0, y1a = y1 - 9.0, ind = INDENT + 4.0,
-                y2b = y2 + 9.0, tb = total - 9.0, t1 = total - 1.0, tp = total + 5.0)
+            if block.has_else_branch() {
+                // 双腔：头部 / 第一腔 / 否则横栏 / 第二腔 / 底栏
+                let y3 = y2 + ELSE_BAR;
+                let y4 = y3 + block.body2_h();
+                format!("M 9 1 H 20 L 25 7 H 45 L 50 1 H {wr} Q {w1} 1 {w1} 9 V {y1a} \
+                         Q {w1} {y1} {wr} {y1} H {ind} V {y2} H {wr} Q {w1} {y2} {w1} {y2b} \
+                         V {y3a} Q {w1} {y3} {wr} {y3} H {ind} V {y4} H {wr} \
+                         Q {w1} {y4} {w1} {y4b} V {tb} Q {w1} {t1} {wr} {t1} H 50 \
+                         L 45 {tp} H 25 L 20 {t1} H 9 Q 1 {t1} 1 {tb} V 9 Q 1 1 9 1 Z",
+                    wr = w - 9.0, w1 = w - 1.0, y1a = y1 - 9.0, ind = INDENT + 4.0,
+                    y2b = y2 + 9.0, y3a = y3 - 9.0, y4b = y4 + 9.0,
+                    tb = total - 9.0, t1 = total - 1.0, tp = total + 5.0)
+            } else {
+                format!("M 9 1 H 20 L 25 7 H 45 L 50 1 H {wr} Q {w1} 1 {w1} 9 V {y1a} \
+                         Q {w1} {y1} {wr} {y1} H {ind} V {y2} H {wr} Q {w1} {y2} {w1} {y2b} \
+                         V {tb} Q {w1} {t1} {wr} {t1} H 50 L 45 {tp} H 25 L 20 {t1} H 9 \
+                         Q 1 {t1} 1 {tb} V 9 Q 1 1 9 1 Z",
+                    wr = w - 9.0, w1 = w - 1.0, y1a = y1 - 9.0, ind = INDENT + 4.0,
+                    y2b = y2 + 9.0, tb = total - 9.0, t1 = total - 1.0, tp = total + 5.0)
+            }
         }
     };
     let h = match block.shape() {
@@ -799,20 +1679,21 @@ fn block_svg(block: &Block) -> (String, f32, f32) {
     };
     (format!("<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}' \
                viewBox='0 0 {w} {h}'><path d='{path}' fill='{fill}' \
-               stroke='{stroke}' stroke-width='1.4' stroke-linejoin='round'/></svg>"),
+               stroke='{stroke}' stroke-width='{stroke_w}' stroke-linejoin='round'/></svg>"),
      w, h)
 }
 
-fn block_texture(ctx: &egui::Context, cache: &mut TexCache, block: &Block, zoom: f32)
+fn block_texture(ctx: &egui::Context, cache: &mut TexCache, block: &Block,
+                 zoom: f32, depth: usize)
     -> Option<(egui::TextureHandle, egui::Vec2)> {
     // 缩放量化到 0.25 档，动画/缩放过程命中缓存，不逐帧重渲染 SVG
     let scale = ((zoom * 2.0).clamp(0.5, 4.0) * 4.0).round() / 4.0;
-    let key = format!("{:?}-{}x{}-{:?}-{:.2}", block.shape(),
-        block.width() as i32, block.height() as i32, block.colour, scale);
+    let key = format!("{}-{:?}-{}x{}-{:?}-d{}-{:.2}", block.kind, block.shape(),
+        block.width() as i32, block.height() as i32, block.colour, depth, scale);
     if let Some(t) = cache.get(&key) {
         return Some((t.clone(), t.size_vec2() / scale));
     }
-    let (svg, w, h) = block_svg(block);
+    let (svg, w, h) = block_svg(block, depth);
     let opt = resvg::usvg::Options::default();
     let tree = resvg::usvg::Tree::from_str(&svg, &opt).ok()?;
     let pw = (w * scale).ceil() as u32;
@@ -838,21 +1719,36 @@ fn block_texture(ctx: &egui::Context, cache: &mut TexCache, block: &Block, zoom:
 
 fn draw_block(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::Painter,
               block: &Block, origin: egui::Pos2, zoom: f32) {
+    draw_block_depth(ctx, cache, painter, block, origin, zoom, 0);
+}
+
+/// depth = C形嵌套层级（链头 0，body 内 +1，next 同级不变）。
+/// 绘制顺序：先 next（凸口压凹口）→ 本体 → 内腔底色/引导线 → body，
+/// 内层永远画在父框之上，不遮挡不溢出。
+fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::Painter,
+              block: &Block, origin: egui::Pos2, zoom: f32, depth: usize) {
     if let Some(next) = &block.next {
-        draw_block(ctx, cache, painter, next,
-            origin + egui::vec2(0.0, block.height()*zoom), zoom);
+        draw_block_depth(ctx, cache, painter, next,
+            origin + egui::vec2(0.0, block.height()*zoom), zoom, depth);
     }
-    if let Some((tex, size)) = block_texture(ctx, cache, block, zoom) {
+    if let Some((tex, size)) = block_texture(ctx, cache, block, zoom, depth) {
         let rect = egui::Rect::from_min_size(origin, size * zoom);
         let uv = egui::Rect::from_min_max(egui::pos2(0.0,0.0), egui::pos2(1.0,1.0));
+        // 阴影随层级加深，内层浮起感更强
+        let shadow_a = (40 + depth * 16).min(110) as u8;
         painter.image(tex.id(), rect.translate(egui::vec2(2.0, 3.0)*zoom), uv,
-            egui::Color32::from_rgba_unmultiplied(0,0,0,40));
+            egui::Color32::from_rgba_unmultiplied(0,0,0,shadow_a));
         painter.image(tex.id(), rect, uv, egui::Color32::WHITE);
     }
     match block.shape() {
         Shape::Expr => {
-            if block.kind == "compare" {
-                // 三段：左值框 | 运算符 | 右值框
+            if block.is_binary_expr() {
+                // 三段：左值框 | 运算符 | 右值框（范围/随机带左侧标签）
+                if block.binary_label_w() > 0.0 {
+                    painter.text(origin + egui::vec2(12.0*zoom, EXPR_H*zoom/2.0),
+                        egui::Align2::LEFT_CENTER, &block.label,
+                        egui::FontId::proportional(14.0*zoom), egui::Color32::WHITE);
+                }
                 for (rect0, text, input) in [
                     (block.cmp_left_rect(egui::Pos2::ZERO), &block.left_text, &block.input),
                     (block.cmp_right_rect(egui::Pos2::ZERO), &block.right_text, &block.input2),
@@ -861,11 +1757,11 @@ fn draw_block(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::Painter
                         origin + rect0.min.to_vec2()*zoom, rect0.size()*zoom);
                     match input {
                         Some(e) => {
-                            let ec = egui::Color32::from_rgb(
-                                e.colour[0], e.colour[1], e.colour[2]);
+                            let esc = shaded(e.colour, depth + 1);
+                            let ec = egui::Color32::from_rgb(esc[0], esc[1], esc[2]);
                             painter.rect_filled(slot, SLOT_H*zoom/2.0, ec);
                             painter.rect_stroke(slot, SLOT_H*zoom/2.0,
-                                egui::Stroke::new(1.2, darken(e.colour, 0.72)));
+                                egui::Stroke::new(1.2 + depth as f32 * 0.2, darken(e.colour, 0.66 - depth as f32 * 0.05)));
                             painter.text(slot.center(), egui::Align2::CENTER_CENTER,
                                 e.expr_text(),
                                 egui::FontId::proportional(13.0*zoom),
@@ -881,9 +1777,49 @@ fn draw_block(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::Painter
                     }
                 }
                 let op_center = origin + egui::vec2(
-                    (10.0 + block.cmp_left_w() + 20.0)*zoom, EXPR_H*zoom/2.0);
-                painter.text(op_center, egui::Align2::CENTER_CENTER, block.cmp_op(),
+                    (10.0 + block.binary_label_w() + block.cmp_left_w()
+                        + 20.0)*zoom, EXPR_H*zoom/2.0);
+                painter.text(op_center, egui::Align2::CENTER_CENTER,
+                    block.op_display(),
                     egui::FontId::proportional(15.0*zoom), egui::Color32::WHITE);
+                if block.kind == "list_get" {
+                    painter.text(origin + egui::vec2(
+                        (block.width() - 18.0)*zoom, EXPR_H*zoom/2.0),
+                        egui::Align2::CENTER_CENTER, "项",
+                        egui::FontId::proportional(14.0*zoom),
+                        egui::Color32::WHITE);
+                }
+            } else if block.is_unary_expr() {
+                painter.text(origin + egui::vec2(14.0*zoom, EXPR_H*zoom/2.0),
+                    egui::Align2::LEFT_CENTER, block.unary_label(),
+                    egui::FontId::proportional(14.0*zoom), egui::Color32::WHITE);
+                let slot0 = block.not_slot_rect(egui::Pos2::ZERO);
+                let slot = egui::Rect::from_min_size(
+                    origin + slot0.min.to_vec2()*zoom, slot0.size()*zoom);
+                match &block.input {
+                    Some(e) => {
+                        let esc = shaded(e.colour, depth + 1);
+                        let ec = egui::Color32::from_rgb(esc[0], esc[1], esc[2]);
+                        painter.rect_filled(slot, SLOT_H*zoom/2.0, ec);
+                        painter.rect_stroke(slot, SLOT_H*zoom/2.0,
+                            egui::Stroke::new(1.2, darken(e.colour, 0.66)));
+                        painter.text(slot.center(), egui::Align2::CENTER_CENTER,
+                            e.expr_text(),
+                            egui::FontId::proportional(13.0*zoom),
+                            egui::Color32::WHITE);
+                    }
+                    None => {
+                        painter.rect_filled(slot, SLOT_H*zoom/2.0,
+                            egui::Color32::from_rgba_unmultiplied(0,0,0,55));
+                        painter.rect_stroke(slot, SLOT_H*zoom/2.0,
+                            egui::Stroke::new(1.0,
+                                egui::Color32::from_rgba_unmultiplied(255,255,255,90)));
+                        painter.text(slot.center(), egui::Align2::CENTER_CENTER,
+                            &block.left_text,
+                            egui::FontId::proportional(14.0*zoom),
+                            egui::Color32::WHITE);
+                    }
+                }
             } else {
                 let rect = egui::Rect::from_min_size(origin,
                     egui::vec2(block.width()*zoom, EXPR_H*zoom));
@@ -896,16 +1832,35 @@ fn draw_block(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::Painter
             painter.text(origin + egui::vec2(14.0*zoom, BLOCK_H*zoom/2.0),
                 egui::Align2::LEFT_CENTER, block.prefix_label(),
                 egui::FontId::proportional(15.0*zoom), egui::Color32::WHITE);
+            if block.is_two_slot() {
+                // 双槽语句：前缀【前槽】中缀【后槽】，如 遍历【i】在【范围】
+                let first0 = block.first_slot_rect(egui::Pos2::ZERO);
+                let first = egui::Rect::from_min_size(
+                    origin + first0.min.to_vec2()*zoom, first0.size()*zoom);
+                painter.rect_filled(first, SLOT_H*zoom/2.0,
+                    egui::Color32::from_rgba_unmultiplied(0,0,0,55));
+                painter.rect_stroke(first, SLOT_H*zoom/2.0,
+                    egui::Stroke::new(1.0,
+                        egui::Color32::from_rgba_unmultiplied(255,255,255,90)));
+                painter.text(first.center(), egui::Align2::CENTER_CENTER,
+                    &block.left_text,
+                    egui::FontId::proportional(14.0*zoom), egui::Color32::WHITE);
+                let mid_x = block.slot_x() + block.first_slot_w() + 10.0;
+                painter.text(origin + egui::vec2(mid_x*zoom, BLOCK_H*zoom/2.0),
+                    egui::Align2::LEFT_CENTER, block.two_slot_mid(),
+                    egui::FontId::proportional(15.0*zoom), egui::Color32::WHITE);
+            }
             if block.has_param() {
                 let slot0 = block.slot_rect(egui::Pos2::ZERO);
                 let slot = egui::Rect::from_min_size(
                     origin + slot0.min.to_vec2()*zoom, slot0.size()*zoom);
                 match &block.input {
                     Some(e) => {
-                        let ec = egui::Color32::from_rgb(e.colour[0], e.colour[1], e.colour[2]);
+                        let esc = shaded(e.colour, depth + 1);
+                        let ec = egui::Color32::from_rgb(esc[0], esc[1], esc[2]);
                         painter.rect_filled(slot, SLOT_H*zoom/2.0, ec);
                         painter.rect_stroke(slot, SLOT_H*zoom/2.0,
-                            egui::Stroke::new(1.2, darken(e.colour, 0.72)));
+                            egui::Stroke::new(1.2 + depth as f32 * 0.2, darken(e.colour, 0.66 - depth as f32 * 0.05)));
                         let text = e.expr_text();
                         painter.text(slot.center(), egui::Align2::CENTER_CENTER, text,
                             egui::FontId::proportional(13.0*zoom), egui::Color32::WHITE);
@@ -928,10 +1883,53 @@ fn draw_block(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::Painter
                     egui::FontId::proportional(15.0*zoom), egui::Color32::WHITE);
             }
             if block.shape() == Shape::CBlock {
-                match &block.body {
-                    Some(body) => draw_block(ctx, cache, painter, body,
-                        origin + egui::vec2(INDENT*zoom, BLOCK_H*zoom), zoom),
-                    None => {}
+                // 内腔底色：逐层加深的半透明罩，层级一眼可辨
+                let inner_h = block.body.as_ref()
+                    .map(|b| b.chain_height()).unwrap_or(EMPTY_BODY_H);
+                let cavity = egui::Rect::from_min_size(
+                    origin + egui::vec2((INDENT + 2.0)*zoom, BLOCK_H*zoom),
+                    egui::vec2((block.width() - INDENT - 8.0)*zoom, inner_h*zoom));
+                let cavity_a = (26 + depth * 20).min(96) as u8;
+                painter.rect_filled(cavity, 6.0*zoom,
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, cavity_a));
+                // 左侧层级引导线：从头部下沿贯穿到底栏，颜色/粗细随层级
+                let gx = origin.x + (INDENT - 7.0)*zoom;
+                painter.line_segment(
+                    [egui::pos2(gx, origin.y + BLOCK_H*zoom),
+                     egui::pos2(gx, origin.y + (BLOCK_H + inner_h)*zoom)],
+                    egui::Stroke::new((2.0 + depth as f32 * 0.6)*zoom,
+                        darken(block.colour, (0.55 - depth as f32 * 0.06).max(0.32))));
+                if let Some(body) = &block.body {
+                    draw_block_depth(ctx, cache, painter, body,
+                        origin + egui::vec2(INDENT*zoom, BLOCK_H*zoom), zoom, depth + 1);
+                }
+                if block.has_else_branch() {
+                    // 否则横栏标签 + 第二腔底色/引导线/内容
+                    let else_y = BLOCK_H + inner_h;
+                    painter.text(
+                        origin + egui::vec2(14.0*zoom,
+                            (else_y + ELSE_BAR / 2.0)*zoom),
+                        egui::Align2::LEFT_CENTER, "否则",
+                        egui::FontId::proportional(15.0*zoom),
+                        egui::Color32::WHITE);
+                    let cavity2 = egui::Rect::from_min_size(
+                        origin + egui::vec2((INDENT + 2.0)*zoom,
+                            (else_y + ELSE_BAR)*zoom),
+                        egui::vec2((block.width() - INDENT - 8.0)*zoom,
+                                   block.body2_h()*zoom));
+                    painter.rect_filled(cavity2, 6.0*zoom,
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, cavity_a));
+                    painter.line_segment(
+                        [egui::pos2(gx, origin.y + (else_y + ELSE_BAR)*zoom),
+                         egui::pos2(gx, origin.y
+                             + (else_y + ELSE_BAR + block.body2_h())*zoom)],
+                        egui::Stroke::new((2.0 + depth as f32 * 0.6)*zoom,
+                            darken(block.colour,
+                                   (0.55 - depth as f32 * 0.06).max(0.32))));
+                    if let Some(body2) = &block.body2 {
+                        draw_block_depth(ctx, cache, painter, body2,
+                            origin + block.body2_offset()*zoom, zoom, depth + 1);
+                    }
                 }
             }
         }
@@ -1028,6 +2026,44 @@ fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut TexCache,
 }
 
 // ---------- 应用 ----------
+/// 存档文件格式（JSON）
+#[derive(Clone, Serialize, Deserialize)]
+struct Project {
+    version: String,
+    canvas: Vec<Block>,
+    variables: Vec<String>,
+    modules: Vec<String>,
+}
+
+/// 代码生成目标语言
+#[derive(Clone, Copy, PartialEq)]
+enum TargetLang { Python, MicroPython }
+impl TargetLang {
+    fn name(&self) -> &'static str {
+        match self { TargetLang::Python => "Python", TargetLang::MicroPython => "MicroPython" }
+    }
+}
+
+fn autosave_path() -> std::path::PathBuf {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home).join(".robotblocks").join("autosave.json")
+}
+
+/// 递归重命名变量/模块引用
+fn rename_in_block(b: &mut Block, old: &str, new: &str, is_module: bool) {
+    if b.var_name == old {
+        let is_mod_block = b.kind.starts_with("module_");
+        if is_mod_block == is_module {
+            b.var_name = new.to_string();
+            b.label = b.label.replace(old, new);
+        }
+    }
+    for child in [&mut b.next, &mut b.body, &mut b.body2, &mut b.input, &mut b.input2] {
+        if let Some(c) = child { rename_in_block(c, old, new, is_module); }
+    }
+}
+
 struct App {
     cats: Vec<Category>,
     selected_cat: Option<usize>,
@@ -1065,6 +2101,20 @@ struct App {
     canvas_rect: Option<egui::Rect>,
     drag_chain: Option<usize>, // 正在拖拽的链（松手判定删除/吸附，不依赖 drag_stopped）
     inline_edit: Option<InlineEdit>, // 点击参数槽的内联编辑
+    project_path: Option<std::path::PathBuf>,
+    dirty: bool,
+    last_hash: u64,
+    last_autosave: f64,
+    pending_new: bool,
+    target_lang: TargetLang,
+    rename_input: String,
+    serial_ports: Vec<String>,
+    serial_selected: String,
+    serial_baud: u32,
+    serial_conn: Option<Box<dyn serialport::SerialPort>>,
+    serial_log: Vec<String>,
+    serial_send: String,
+    serial_msg: String,
 }
 
 /// 内联编辑字段：普通参数 / 比较左值 / 比较右值
@@ -1080,8 +2130,21 @@ struct InlineEdit {
 
 impl Default for App {
     fn default() -> Self {
-        Self { cats: categories(), selected_cat: None, canvas: vec![],
-               output: vec!["RobotBlocks v0.26 就绪".into()], dark: false,
+        // 启动恢复自动保存
+        let restored = std::fs::read_to_string(autosave_path()).ok()
+            .and_then(|t| serde_json::from_str::<Project>(&t).ok());
+        let (canvas0, variables0, modules0, restored_msg) = match restored {
+            Some(pr) if !pr.canvas.is_empty() => {
+                let n = pr.canvas.len();
+                (pr.canvas, pr.variables, pr.modules,
+                 format!("已恢复自动保存（{n} 条积木链）"))
+            }
+            _ => (vec![], vec!["A".into()], vec![], String::new()),
+        };
+        let mut output0 = vec!["RobotBlocks v0.30 就绪".to_string()];
+        if !restored_msg.is_empty() { output0.push(restored_msg); }
+        Self { cats: categories(), selected_cat: None, canvas: canvas0,
+               output: output0, dark: false,
                undo_stack: vec![], term_input: String::new(), tex_cache: HashMap::new(),
                selected: None, zoom: 1.0, pan: egui::Vec2::ZERO,
                cat_springs: vec![Spring::new(1.0); 5],
@@ -1089,12 +2152,18 @@ impl Default for App {
                flyout_open_time: 0.0, snap_scale: Spring::new(1.0),
                snap_chain: None, snap_flash: 0.0,
                press_springs: HashMap::new(), trash_spring: Spring::new(1.0),
-               variables: vec!["A".into()], new_var_input: String::new(),
+               variables: variables0, new_var_input: String::new(),
                var_msg: String::new(), theme_manual: false, copy_msg: String::new(),
-               modules: vec![], new_module_input: String::new(),
+               modules: modules0, new_module_input: String::new(),
                module_msg: String::new(), flyout_drag: None, canvas_rect: None,
                detach_drag: None, detach_grab: egui::Vec2::ZERO, context_menu: None,
-               drag_chain: None, inline_edit: None }
+               drag_chain: None, inline_edit: None,
+               project_path: None, dirty: false, last_hash: 0, last_autosave: 0.0,
+               pending_new: false, target_lang: TargetLang::Python,
+               rename_input: String::new(),
+               serial_ports: vec![], serial_selected: String::new(),
+               serial_baud: 115200, serial_conn: None, serial_log: vec![],
+               serial_send: String::new(), serial_msg: String::new() }
     }
 }
 
@@ -1103,8 +2172,71 @@ impl App {
         self.undo_stack.push(self.canvas.clone());
         if self.undo_stack.len() > 100 { self.undo_stack.remove(0); }
     }
+    fn project(&self) -> Project {
+        Project { version: "0.30".into(), canvas: self.canvas.clone(),
+                  variables: self.variables.clone(), modules: self.modules.clone() }
+    }
+    fn apply_project(&mut self, pr: Project) {
+        self.canvas = pr.canvas;
+        self.variables = if pr.variables.is_empty() { vec!["A".into()] } else { pr.variables };
+        self.modules = pr.modules;
+        self.selected = None;
+        self.undo_stack.clear();
+        self.last_hash = self.state_hash();
+        self.dirty = false;
+    }
+    fn state_hash(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let text = serde_json::to_string(&self.project()).unwrap_or_default();
+        let mut h = DefaultHasher::new();
+        text.hash(&mut h);
+        h.finish()
+    }
+    fn save_to(&mut self, path: std::path::PathBuf) {
+        match serde_json::to_string_pretty(&self.project()) {
+            Ok(text) => match std::fs::write(&path, text) {
+                Ok(()) => {
+                    self.output.push(format!("已保存：{}", path.display()));
+                    self.project_path = Some(path);
+                    self.last_hash = self.state_hash();
+                    self.dirty = false;
+                }
+                Err(e) => self.output.push(format!("错误：保存失败 {e}")),
+            },
+            Err(e) => self.output.push(format!("错误：序列化失败 {e}")),
+        }
+    }
+    fn write_autosave(&mut self) {
+        let path = autosave_path();
+        if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+        if let Ok(text) = serde_json::to_string(&self.project()) {
+            let _ = std::fs::write(&path, text);
+        }
+    }
+    fn refresh_serial_ports(&mut self) {
+        match serialport::available_ports() {
+            Ok(ports) => {
+                self.serial_ports = ports.iter().map(|p| p.port_name.clone()).collect();
+                if self.serial_selected.is_empty() {
+                    if let Some(first) = self.serial_ports.first() {
+                        self.serial_selected = first.clone();
+                    }
+                }
+                self.serial_msg = if self.serial_ports.is_empty() {
+                    "未检测到串口设备".into()
+                } else { format!("检测到 {} 个串口", self.serial_ports.len()) };
+            }
+            Err(e) => self.serial_msg = format!("串口枚举失败：{e}"),
+        }
+    }
     fn generated_code(&self) -> String {
-        let mut code = String::from("from robot import car, servo\nimport time\n\n");
+        let mut code = match self.target_lang {
+            TargetLang::Python => String::from(
+                "# 目标：Python\nfrom robot import car, servo\nimport time\nimport math\nimport random\n\n"),
+            TargetLang::MicroPython => String::from(
+                "# 目标：MicroPython（语法子集；random 用 urandom，input/列表方法需板端支持）\nimport time\nimport math\nimport urandom as random\n# from robot import car, servo  # 按板端驱动启用\n\n"),
+        };
         // 模块定义先生成，保证调用在定义之后
         for b in &self.canvas {
             if b.kind == "module_def" { code += &b.code(0); code += "\n"; }
@@ -1124,7 +2256,7 @@ impl App {
         for b in &blocks {
             // module_def 本身不执行 body，但其下方拼接的 next 要正常跑
             if b.shape() != Shape::Expr {
-                b.run(&mut vars, &mut self.output, &modules, 0);
+                b.run(&mut vars, &mut self.output, &modules, 0, 0, 0);
             }
         }
         if self.output.is_empty() || !self.output.iter().any(|l| l.contains("错误")) {
@@ -1152,6 +2284,32 @@ impl eframe::App for App {
             || self.cat_springs.iter().any(|sp| sp.active())
             || self.press_springs.values().any(|sp| sp.active());
         if animating { ctx.request_repaint(); }
+        // 未保存修改检测 + 自动保存（每 5 秒）
+        let hash = self.state_hash();
+        if self.last_hash == 0 { self.last_hash = hash; }
+        self.dirty = hash != self.last_hash;
+        if self.dirty && now - self.last_autosave > 5.0 {
+            self.last_autosave = now;
+            self.write_autosave();
+        }
+        // 串口接收（非阻塞）
+        if let Some(conn) = &mut self.serial_conn {
+            let mut buf = [0u8; 1024];
+            match conn.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    for line in text.lines() {
+                        if !line.is_empty() { self.serial_log.push(line.to_string()); }
+                    }
+                    if self.serial_log.len() > 500 {
+                        let excess = self.serial_log.len() - 500;
+                        self.serial_log.drain(..excess);
+                    }
+                }
+                _ => {}
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
             if let Some(prev) = self.undo_stack.pop() { self.canvas = prev; }
         }
@@ -1161,21 +2319,71 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("RobotBlocks");
-                ui.label("v0.26");
+                ui.label("v0.30");
+                if self.dirty {
+                    ui.label(egui::RichText::new("● 未保存")
+                        .color(egui::Color32::from_rgb(255, 159, 10)));
+                }
                 ui.separator();
                 ui.menu_button("文件", |ui| {
-                    if ui.button("新建（未实现）").clicked() {
-                        self.output.push("文件-新建：未实现（占位）".into());
+                    if ui.button("新建").clicked() {
+                        if self.dirty && !self.pending_new {
+                            self.pending_new = true;
+                            self.output.push("有未保存修改，再点一次新建将清空（自动保存仍保留）".into());
+                        } else {
+                            self.snapshot();
+                            self.canvas.clear();
+                            self.variables = vec!["A".into()];
+                            self.modules.clear();
+                            self.project_path = None;
+                            self.pending_new = false;
+                            self.output.push("已新建空白项目".into());
+                        }
                         ui.close_menu();
                     }
-                    if ui.button("打开（未实现）").clicked() {
-                        self.output.push("文件-打开：未实现（占位）".into());
+                    if ui.button("打开...").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("RobotBlocks 项目", &["rblocks", "json"])
+                            .pick_file() {
+                            match std::fs::read_to_string(&path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|t| serde_json::from_str::<Project>(&t)
+                                    .map_err(|e| e.to_string())) {
+                                Ok(pr) => {
+                                    self.apply_project(pr);
+                                    self.output.push(format!("已打开：{}", path.display()));
+                                    self.project_path = Some(path);
+                                }
+                                Err(e) => self.output.push(format!("错误：打开失败 {e}")),
+                            }
+                        }
                         ui.close_menu();
                     }
-                    if ui.button("保存（未实现）").clicked() {
-                        self.output.push("文件-保存：未实现（占位）".into());
+                    if ui.button("保存").clicked() {
+                        match self.project_path.clone() {
+                            Some(path) => self.save_to(path),
+                            None => {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("RobotBlocks 项目", &["rblocks"])
+                                    .set_file_name("project.rblocks")
+                                    .save_file() {
+                                    self.save_to(path);
+                                }
+                            }
+                        }
                         ui.close_menu();
                     }
+                    if ui.button("另存为...").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("RobotBlocks 项目", &["rblocks"])
+                            .set_file_name("project.rblocks")
+                            .save_file() {
+                            self.save_to(path);
+                        }
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    ui.label(if self.dirty { "状态：有未保存修改" } else { "状态：已保存" });
                 });
                 ui.menu_button("设置", |ui| {
                     let theme_label = if self.theme_manual {
@@ -1190,6 +2398,13 @@ impl eframe::App for App {
                         self.theme_manual = false;
                     }
                     ui.separator();
+                    ui.label("目标语言");
+                    for lang in [TargetLang::Python, TargetLang::MicroPython] {
+                        if ui.selectable_label(self.target_lang == lang, lang.name()).clicked() {
+                            self.target_lang = lang;
+                        }
+                    }
+                    ui.separator();
                     if ui.button("画布放大").clicked() {
                         self.zoom = (self.zoom * 1.15).min(2.5);
                     }
@@ -1201,17 +2416,53 @@ impl eframe::App for App {
                     }
                 });
                 ui.menu_button("串口", |ui| {
-                    if ui.button("连接串口（未实现）").clicked() {
-                        self.output.push("串口-连接：未实现（占位）".into());
-                        ui.close_menu();
+                    if ui.button("刷新端口").clicked() {
+                        self.refresh_serial_ports();
                     }
-                    if ui.button("选择端口（未实现）").clicked() {
-                        self.output.push("串口-端口：未实现（占位）".into());
-                        ui.close_menu();
+                    if self.serial_ports.is_empty() {
+                        ui.label("未检测到串口设备");
                     }
-                    if ui.button("下载程序（未实现）").clicked() {
-                        self.output.push("串口-下载：未实现（占位）".into());
-                        ui.close_menu();
+                    for port in self.serial_ports.clone() {
+                        if ui.selectable_label(self.serial_selected == port, &port).clicked() {
+                            self.serial_selected = port;
+                        }
+                    }
+                    ui.separator();
+                    ui.label("波特率");
+                    for baud in [9600u32, 57600, 115200, 230400, 460800, 921600] {
+                        if ui.selectable_label(self.serial_baud == baud,
+                            baud.to_string()).clicked() {
+                            self.serial_baud = baud;
+                        }
+                    }
+                    ui.separator();
+                    if self.serial_conn.is_some() {
+                        ui.label(format!("已连接 {} @ {}", self.serial_selected, self.serial_baud));
+                        if ui.button("断开").clicked() {
+                            self.serial_conn = None;
+                            self.serial_msg = "串口已断开".into();
+                        }
+                    } else if ui.button("连接").clicked() {
+                        if self.serial_selected.is_empty() {
+                            self.refresh_serial_ports();
+                        }
+                        if self.serial_selected.is_empty() {
+                            self.serial_msg = "无可用串口，先接设备再刷新".into();
+                        } else {
+                            match serialport::new(&self.serial_selected, self.serial_baud)
+                                .timeout(std::time::Duration::from_millis(10))
+                                .open() {
+                                Ok(conn) => {
+                                    self.serial_msg = format!(
+                                        "已连接 {} @ {}", self.serial_selected, self.serial_baud);
+                                    self.serial_conn = Some(conn);
+                                }
+                                Err(e) => self.serial_msg = format!("连接失败：{e}"),
+                            }
+                        }
+                    }
+                    if !self.serial_msg.is_empty() {
+                        ui.label(&self.serial_msg);
                     }
                 });
                 if let Some(i) = self.selected {
@@ -1228,60 +2479,8 @@ impl eframe::App for App {
                             self.canvas.remove(i);
                             self.selected = None;
                         }
-                        if self.selected.map(|j| j < self.canvas.len()).unwrap_or(false) {
-                            let j = self.selected.unwrap();
-                            if self.canvas[j].kind == "compare" {
-                                // 比较块：左值 / 运算符下拉 / 右值
-                                ui.label("左值:");
-                                ui.add(egui::TextEdit::singleline(
-                                    &mut self.canvas[j].left_text).desired_width(56.0));
-                                let cur_op = self.canvas[j].cmp_op().to_string();
-                                let mut chosen: Option<&str> = None;
-                                egui::ComboBox::from_id_salt("compare_op")
-                                    .selected_text(cur_op.clone()).width(64.0)
-                                    .show_ui(ui, |ui| {
-                                        for op in ["<", ">", "<=", ">=", "==", "!="] {
-                                            if ui.selectable_label(op == cur_op, op)
-                                                .clicked() { chosen = Some(op); }
-                                        }
-                                    });
-                                if let Some(op) = chosen {
-                                    self.canvas[j].value = op.to_string();
-                                }
-                                ui.label("右值:");
-                                ui.add(egui::TextEdit::singleline(
-                                    &mut self.canvas[j].right_text).desired_width(56.0));
-                            } else {
-                                ui.label("参数:");
-                                let mut val = self.canvas[j].value.clone();
-                                if ui.add(egui::TextEdit::singleline(&mut val)
-                                    .desired_width(90.0)).changed() {
-                                    self.canvas[j].value = val;
-                                }
-                                // 参数槽里嵌比较块时，运算符下拉改其 value
-                                let nested_op = match &self.canvas[j].input {
-                                    Some(e) if e.kind == "compare" =>
-                                        Some(e.cmp_op().to_string()),
-                                    _ => None,
-                                };
-                                if let Some(cur_op) = nested_op {
-                                    let mut chosen: Option<&str> = None;
-                                    ui.label("运算符:");
-                                    egui::ComboBox::from_id_salt("compare_op2")
-                                        .selected_text(cur_op.clone()).width(64.0)
-                                        .show_ui(ui, |ui| {
-                                            for op in ["<", ">", "<=", ">=", "==", "!="] {
-                                                if ui.selectable_label(op == cur_op, op)
-                                                    .clicked() { chosen = Some(op); }
-                                            }
-                                        });
-                                    if let (Some(op), Some(e)) =
-                                        (chosen, &mut self.canvas[j].input) {
-                                        e.value = op.to_string();
-                                    }
-                                }
-                            }
-                        }
+                        ui.label(egui::RichText::new("参数：点块上输入框填值，右键/双击改运算符与重命名")
+                            .size(11.0).color(ui.visuals().weak_text_color()));
                     }
                 }
             });
@@ -1291,7 +2490,7 @@ impl eframe::App for App {
         // 右侧代码预览 + 输出 + 真终端
         egui::SidePanel::right("code").exact_width(350.0).resizable(false).show(ctx, |ui| {
             ui.add_space(6.0);
-            ui.heading("代码预览");
+            ui.heading(format!("代码预览（{}）", self.target_lang.name()));
             let code = self.generated_code();
             egui::ScrollArea::vertical().id_salt("code").max_height(300.0).stick_to_bottom(true).show(ui, |ui| {
                 ui.monospace(&code);
@@ -1386,6 +2585,36 @@ impl eframe::App for App {
                 }
             }
         });
+
+        // 串口监视（右侧面板底部由终端区下方承载时用独立窗口避免挤压）
+        if self.serial_conn.is_some() || !self.serial_log.is_empty() {
+            egui::Window::new("串口监视").default_width(360.0).show(ctx, |ui| {
+                ui.label(format!("{} @ {}", self.serial_selected, self.serial_baud));
+                egui::ScrollArea::vertical().id_salt("serial_log")
+                    .max_height(200.0).stick_to_bottom(true).show(ui, |ui| {
+                        for line in &self.serial_log { ui.monospace(line); }
+                    });
+                ui.horizontal(|ui| {
+                    let resp = ui.text_edit_singleline(&mut self.serial_send);
+                    let send = ui.button("发送").clicked()
+                        || (resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if send {
+                        let text = format!("{}\r\n", self.serial_send);
+                        self.serial_send.clear();
+                        if let Some(conn) = &mut self.serial_conn {
+                            match conn.write_all(text.as_bytes()) {
+                                Ok(()) => self.serial_log.push(format!("> {}", text.trim())),
+                                Err(e) => self.serial_msg = format!("发送失败：{e}"),
+                            }
+                        } else {
+                            self.serial_msg = "串口未连接".into();
+                        }
+                    }
+                    if ui.button("清空").clicked() { self.serial_log.clear(); }
+                });
+            });
+        }
 
         // 左侧分类栏（信号灯）
         egui::SidePanel::left("cats").exact_width(116.0).resizable(false).show(ctx, |ui| {
@@ -1655,6 +2884,26 @@ impl eframe::App for App {
                 egui::Color32::from_rgba_unmultiplied(255, 59, 48, trash_alpha));
             painter.text(trash_rect.center(), egui::Align2::CENTER_CENTER, "删除",
                 egui::FontId::proportional(20.0), egui::Color32::WHITE);
+            // 缩放按钮：删除区左侧
+            let zb_y = canvas_rect.bottom() - 68.0;
+            let mut zb_x = canvas_rect.right() - 68.0 - 8.0 - 54.0;
+            for label in ["复位", "-", "+"] {
+                let rect = egui::Rect::from_min_size(egui::pos2(zb_x, zb_y), egui::vec2(54.0, 54.0));
+                let resp = ui.interact(rect, ui.id().with(("zoom_btn", label)), egui::Sense::click());
+                let alpha = if resp.hovered() { 90 } else { 45 };
+                painter.rect_filled(rect, 14.0,
+                    egui::Color32::from_rgba_unmultiplied(120, 120, 128, alpha));
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, label,
+                    egui::FontId::proportional(18.0), egui::Color32::WHITE);
+                if resp.clicked() {
+                    match label {
+                        "+" => self.zoom = (self.zoom * 1.15).min(2.5),
+                        "-" => self.zoom = (self.zoom / 1.15).max(0.4),
+                        _ => { self.zoom = 1.0; self.pan = egui::Vec2::ZERO; }
+                    }
+                }
+                zb_x -= 62.0;
+            }
 
             // 先收集动作，遍历后执行（避免借用冲突）
             enum Action { Delete(usize), Snap(usize, SnapTarget) }
@@ -1726,6 +2975,19 @@ impl eframe::App for App {
                     self.canvas[i].x += resp.drag_delta().x / zoom;
                     self.canvas[i].y += resp.drag_delta().y / zoom;
                 }
+                if resp.double_clicked() && self.detach_drag.is_none() {
+                    // 双击左键同样打开功能菜单（命中具体子积木）；
+                    // 单击槽填值、双击开菜单：双击时取消刚打开的内联编辑
+                    if let Some(press) = ctx.pointer_latest_pos() {
+                        let point = ((press - canvas_rect.min - pan) / zoom).to_pos2();
+                        let path = hit_path(&self.canvas[i],
+                            egui::pos2(bx, by), point, &mut Vec::new())
+                            .unwrap_or_default();
+                        self.selected = Some(i);
+                        self.inline_edit = None;
+                        self.context_menu = Some((i, path, press));
+                    }
+                }
                 if resp.secondary_clicked() && self.detach_drag.is_none() {
                     // 右键弹出功能菜单（不再直接删除）
                     if let Some(press) = ctx.pointer_latest_pos() {
@@ -1758,7 +3020,7 @@ impl eframe::App for App {
                             let want: &[SnapKind] = if drag_shape == Shape::Expr {
                                 &[SnapKind::Input, SnapKind::Input2]
                             } else {
-                                &[SnapKind::Body, SnapKind::Next]
+                                &[SnapKind::Body, SnapKind::Body2, SnapKind::Next]
                             };
                             for kind in want {
                                 if let Some(t) = targets.iter()
@@ -1783,6 +3045,7 @@ impl eframe::App for App {
                         0 => parent.next.take(),
                         1 => parent.body.take(),
                         3 => parent.input2.take(),
+                        4 => parent.body2.take(),
                         _ => parent.input.take(),
                     }
                 });
@@ -1826,7 +3089,7 @@ impl eframe::App for App {
                                 let want: &[SnapKind] = if drag_shape == Shape::Expr {
                                     &[SnapKind::Input, SnapKind::Input2]
                                 } else {
-                                    &[SnapKind::Body, SnapKind::Next]
+                                    &[SnapKind::Body, SnapKind::Body2, SnapKind::Next]
                                 };
                                 for kind in want {
                                     if let Some(t) = targets.iter()
@@ -1910,7 +3173,8 @@ impl eframe::App for App {
                             if target.path.last() == Some(&2)
                                 && self.canvas[t].get_path(
                                     &target.path[..target.path.len() - 1])
-                                    .map(|b| b.kind == "compare").unwrap_or(false) =>
+                                    .map(|b| b.is_binary_expr()
+                                        || b.is_unary_expr()).unwrap_or(false) =>
                             &target.path[..target.path.len() - 1],
                         _ => &target.path,
                     };
@@ -1920,6 +3184,10 @@ impl eframe::App for App {
                             SnapKind::Body => match &mut host.body {
                                 Some(body) => append_next(body, dragged),
                                 None => host.body = Some(Box::new(dragged)),
+                            },
+                            SnapKind::Body2 => match &mut host.body2 {
+                                Some(body2) => append_next(body2, dragged),
+                                None => host.body2 = Some(Box::new(dragged)),
                             },
                             SnapKind::Input => {
                                 // 比较块左槽 target.path 末尾为 2，host 已定位到比较块
@@ -1962,9 +3230,12 @@ impl eframe::App for App {
                     + path_origin(head_block, &edit.path).to_vec2();
                 let b = head_block.get_path(&edit.path).unwrap();
                 let slot0 = match edit.field {
+                    EditField::Left if b.is_unary_expr() => b.not_slot_rect(sub),
+                    EditField::Left if b.is_two_slot() => b.first_slot_rect(sub),
                     EditField::Left => b.cmp_left_rect(sub),
                     EditField::Right => b.cmp_right_rect(sub),
-                    EditField::Value if b.kind == "math_number" =>
+                    EditField::Value if matches!(b.kind.as_str(),
+                        "math_number" | "list_create" | "text" | "input") =>
                         egui::Rect::from_min_size(sub,
                             egui::vec2(b.width(), EXPR_H)),
                     EditField::Value => b.slot_rect(sub),
@@ -2020,11 +3291,11 @@ impl eframe::App for App {
                 self.context_menu = None;
             } else {
                 #[derive(Clone, Copy, PartialEq)]
-                enum MenuAction { Copy, Delete, Detach }
+                enum MenuAction { Copy, Delete, Detach, Rename }
                 let mut menu_action: Option<MenuAction> = None;
                 let mut close = false;
                 let has_param = self.canvas[head].get_path(&path)
-                    .map(|b| (b.has_param() || b.shape() == Shape::Expr) && b.kind != "var_get")
+                    .map(|b| b.has_param() && b.kind != "var_get")
                     .unwrap_or(false);
                 let area = egui::Area::new(egui::Id::new("block_context_menu"))
                     .order(egui::Order::Foreground)
@@ -2044,30 +3315,62 @@ impl eframe::App for App {
                                 menu_action = Some(MenuAction::Detach);
                                 close = true;
                             }
+                            // 变量/模块重命名（块身菜单内完成）
+                            let rename_target = self.canvas[head].get_path(&path)
+                                .and_then(|b| {
+                                    if b.kind.starts_with("module_") {
+                                        Some((b.var_name.clone(), true))
+                                    } else if b.kind.starts_with("var_") {
+                                        Some((b.var_name.clone(), false))
+                                    } else { None }
+                                });
+                            if let Some((old_name, _)) = &rename_target {
+                                ui.separator();
+                                ui.label(format!("重命名 {old_name} 为:"));
+                                ui.text_edit_singleline(&mut self.rename_input);
+                                if ui.button("应用重命名").clicked() {
+                                    menu_action = Some(MenuAction::Rename);
+                                    close = true;
+                                }
+                            }
                             if has_param {
                                 ui.separator();
                                 ui.label("参数编辑");
                                 if let Some(b) = self.canvas[head].get_mut_path(&path) {
-                                    if b.kind == "compare" {
+                                    if b.is_binary_expr() {
                                         ui.label("左值:");
                                         ui.text_edit_singleline(&mut b.left_text);
-                                        let cur_op = b.cmp_op().to_string();
-                                        let mut chosen: Option<&str> = None;
-                                        egui::ComboBox::from_id_salt("menu_cmp_op")
-                                            .selected_text(cur_op.clone()).width(64.0)
-                                            .show_ui(ui, |ui| {
-                                                for op in ["<", ">", "<=", ">=", "==", "!="] {
-                                                    if ui.selectable_label(
-                                                        op == cur_op, op).clicked() {
-                                                        chosen = Some(op);
+                                        if b.kind == "compare" {
+                                            let cur_op = b.cmp_op().to_string();
+                                            let mut chosen: Option<&str> = None;
+                                            egui::ComboBox::from_id_salt("menu_cmp_op")
+                                                .selected_text(cur_op.clone()).width(64.0)
+                                                .show_ui(ui, |ui| {
+                                                    for op in ["<", ">", "<=", ">=", "==", "!="] {
+                                                        if ui.selectable_label(
+                                                            op == cur_op, op).clicked() {
+                                                            chosen = Some(op);
+                                                        }
                                                     }
-                                                }
-                                            });
-                                        if let Some(op) = chosen {
-                                            b.value = op.to_string();
+                                                });
+                                            if let Some(op) = chosen {
+                                                b.value = op.to_string();
+                                            }
+                                        } else {
+                                            ui.label(format!("运算符: {}", b.op_display()));
                                         }
                                         ui.label("右值:");
                                         ui.text_edit_singleline(&mut b.right_text);
+                                    } else if b.is_unary_expr() {
+                                        ui.label("操作数:");
+                                        ui.text_edit_singleline(&mut b.left_text);
+                                    } else if b.is_two_slot() {
+                                        ui.label(if b.kind == "for_each" {
+                                            "变量名:"
+                                        } else { "列表名:" });
+                                        ui.text_edit_singleline(&mut b.left_text);
+                                        ui.label("参数:");
+                                        ui.text_edit_singleline(&mut b.value);
                                     } else {
                                         ui.text_edit_singleline(&mut b.value);
                                     }
@@ -2112,6 +3415,7 @@ impl eframe::App for App {
                                     0 => { parent.next = None; }
                                     1 => { parent.body = None; }
                                     3 => { parent.input2 = None; }
+                                    4 => { parent.body2 = None; }
                                     _ => { parent.input = None; }
                                 }
                             }
@@ -2128,6 +3432,7 @@ impl eframe::App for App {
                                 0 => parent.next.take(),
                                 1 => parent.body.take(),
                                 3 => parent.input2.take(),
+                                4 => parent.body2.take(),
                                 _ => parent.input.take(),
                             });
                         if let Some(mut block) = taken {
@@ -2136,6 +3441,32 @@ impl eframe::App for App {
                             self.canvas.push(*block);
                             self.selected = Some(self.canvas.len() - 1);
                         }
+                    }
+                    Some(MenuAction::Rename) => {
+                        let new_name = self.rename_input.trim().to_string();
+                        let target = self.canvas[head].get_path(&path).and_then(|b| {
+                            if b.kind.starts_with("module_") {
+                                Some((b.var_name.clone(), true))
+                            } else if b.kind.starts_with("var_") {
+                                Some((b.var_name.clone(), false))
+                            } else { None }
+                        });
+                        if let Some((old_name, is_module)) = target {
+                            if !new_name.is_empty() && new_name != old_name {
+                                self.snapshot();
+                                for b in &mut self.canvas {
+                                    rename_in_block(b, &old_name, &new_name, is_module);
+                                }
+                                let list = if is_module {
+                                    &mut self.modules
+                                } else { &mut self.variables };
+                                for n in list.iter_mut() {
+                                    if *n == old_name { *n = new_name.clone(); }
+                                }
+                                self.output.push(format!("已重命名 {old_name} -> {new_name}"));
+                            }
+                        }
+                        self.rename_input.clear();
                     }
                     None => {}
                 }
@@ -2208,4 +3539,147 @@ fn main() -> eframe::Result {
         cc.egui_ctx.set_fonts(fonts);
         Ok(Box::new(App::default()))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cblock(kind: &str, label: &str, body: Block) -> Block {
+        let mut b = Block::new(kind, label, [255, 159, 10], "");
+        b.body = Some(Box::new(body));
+        b
+    }
+
+    #[test]
+    fn empty_slots_uniform() {
+        for (kind, label) in [("if", "如果"), ("while", "当"),
+                              ("time_wait", "等待"), ("text_print", "输出"),
+                              ("repeat", "重复")] {
+            assert_eq!(Block::new(kind, label, [0, 0, 0], "").slot_w(), SLOT_W);
+        }
+        let cmp = Block::new("compare", "比较", [48, 209, 88], "<");
+        assert_eq!(cmp.cmp_left_w(), SLOT_W);
+        assert_eq!(cmp.cmp_right_w(), SLOT_W);
+        // 数字空值与默认 50 同宽
+        assert_eq!(Block::new("math_number", "数字", [48, 209, 88], "").width(),
+                   Block::new("math_number", "数字", [48, 209, 88], "50").width());
+    }
+
+    #[test]
+    fn three_level_nesting_layout() {
+        let out = Block::new("text_print", "输出", [255, 159, 10], "");
+        let l3 = cblock("if", "如果", out);
+        let l2 = cblock("repeat", "重复", l3.clone());
+        let l1 = cblock("if", "如果", l2.clone());
+        // 每层父框宽 >= 缩进 + 子链宽 + 右内边距 14，不溢出
+        assert!(l3.width() >= INDENT + 140.0 + 14.0);
+        assert!(l2.width() >= INDENT + l3.width() + 14.0);
+        assert!(l1.width() >= INDENT + l2.width() + 14.0);
+        assert!(l1.width() > l2.width() && l2.width() > l3.width());
+        // 高度逐层累加：头部 + 内层 + 底栏
+        assert_eq!(l1.height(), BLOCK_H + l2.height() + BOTTOM_BAR);
+        assert_eq!(l2.height(), BLOCK_H + l3.height() + BOTTOM_BAR);
+    }
+
+    #[test]
+    fn depth_shading_steps() {
+        assert!(depth_factor(0) > depth_factor(1));
+        assert!(depth_factor(1) > depth_factor(2));
+        assert!(depth_factor(2) > depth_factor(3));
+        assert_eq!(depth_factor(20), 0.62);
+    }
+    fn run_block(b: &Block) -> (HashMap<String, Value>, Vec<String>) {
+        let mut vars = HashMap::new();
+        let mut out = Vec::new();
+        let modules = HashMap::new();
+        b.run(&mut vars, &mut out, &modules, 0, 0, 0);
+        (vars, out)
+    }
+
+    #[test]
+    fn if_else_elif_code_and_run() {
+        let mut elif = Block::new("elif", "否则如果", [255,159,10], "A < 5");
+        elif.body = Some(Box::new(Block::new("text_print", "输出", [255,159,10], "2")));
+        let mut b = Block::new("if_else", "如果否则", [255,159,10], "A < 0");
+        b.body = Some(Box::new(Block::new("text_print", "输出", [255,159,10], "1")));
+        b.body2 = Some(Box::new(elif));
+        let code = b.code(0);
+        assert!(code.contains("if A < 0:"));
+        assert!(code.contains("elif A < 5:"));
+        // A 未赋值：条件报错不当假
+        let (_, out) = run_block(&b);
+        assert!(out.iter().any(|l| l.contains("错误")));
+        // 纯数字条件报错
+        let bad = Block::new("if", "如果", [255,159,10], "5");
+        let (_, out) = run_block(&bad);
+        assert!(out.iter().any(|l| l.contains("纯数字")));
+    }
+
+    #[test]
+    fn logic_short_circuit_and_arith() {
+        // 与：左假短路，右空不报错
+        let mut and = Block::new("logic_and", "与", [255,159,10], "");
+        and.left_text = "假".into();
+        let mut vars = HashMap::new();
+        let mut out = Vec::new();
+        let modules = HashMap::new();
+        assert_eq!(and.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Bool(false)));
+        // 除零报错
+        let mut div = Block::new("math_div", "除", [48,209,88], "");
+        div.left_text = "1".into();
+        div.right_text = "0".into();
+        assert!(div.eval_expr(&mut vars, &mut out, &modules, 0).is_err());
+    }
+
+    #[test]
+    fn break_continue_and_for_each() {
+        // 遍历范围 1到5，跳过 3（continue），到 4 跳出
+        let mut print = Block::new("text_print", "输出", [255,159,10], "i");
+        let mut cont = Block::new("continue", "继续", [94,92,230], "");
+        cont.next = Some(Box::new(print.clone()));
+        let mut if3 = Block::new("if", "如果", [255,159,10], "i == 3");
+        if3.body = Some(Box::new(cont));
+        let mut brk = Block::new("break", "跳出循环", [94,92,230], "");
+        brk.next = Some(Box::new(print));
+        let mut if4 = Block::new("if", "如果", [255,159,10], "i == 4");
+        if4.body = Some(Box::new(brk));
+        if3.next = Some(Box::new(if4));
+        let mut range = Block::new("range", "范围", [94,92,230], "");
+        range.left_text = "1".into();
+        range.right_text = "5".into();
+        let mut fe = Block::new("for_each", "遍历", [94,92,230], "");
+        fe.left_text = "i".into();
+        fe.input = Some(Box::new(range));
+        fe.body = Some(Box::new(if3));
+        let (_, out) = run_block(&fe);
+        assert_eq!(out, vec!["1".to_string(), "2".to_string()]);
+        // 循环外 break 报错
+        let (_, out) = run_block(&Block::new("break", "跳出循环", [94,92,230], ""));
+        assert!(out.iter().any(|l| l.contains("只能用在循环")));
+    }
+
+    #[test]
+    fn module_params_and_return() {
+        // 定义 double(x): 返回 x+x（用变量块拼四则）
+        let mut add = Block::new("math_add", "加", [48,209,88], "");
+        add.left_text = "x".into();
+        add.right_text = "x".into();
+        let mut ret = Block::new("return", "返回", [255,159,10], "");
+        ret.input = Some(Box::new(add));
+        let mut def = Block::var_block("module_def", "定义 double".into(),
+                                       [0,168,150], "x", "double");
+        def.body = Some(Box::new(ret));
+        let mut modules = HashMap::new();
+        collect_modules(&def, &mut modules);
+        let mut call = Block::var_block("module_call_expr", "调用 double".into(),
+                                        [0,168,150], "", "double");
+        call.left_text = "21".into();
+        let mut vars = HashMap::new();
+        let mut out = Vec::new();
+        assert_eq!(call.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Num(42.0)));
+        assert!(def.code(0).contains("def double(x):"));
+    }
 }

@@ -20,3 +20,62 @@ cargo run
 2. 代码生成 + 试运行真执行
 3. 文件保存/打开、串口下载、终端
 4. 自动更新
+
+## 打包（Windows exe）
+
+### 本地打包
+
+在仓库根目录执行：
+
+```
+cargo build --release
+```
+
+产物位置：
+
+```
+target/release/robot-blocks.exe
+```
+
+这是单个可执行文件，拷到任意 Windows 电脑双击即可运行，无需安装。
+（首次构建需联网下载依赖，耗时较长；之后增量构建会快很多。）
+
+开发调试则用 `cargo run`（debug 版，产物在 `target/debug/robot-blocks.exe`）。
+
+### 图标与版本说明
+
+- 图标：`build.rs` + winres 在 Windows 构建时把 `assets/icon.ico` 嵌入 exe
+  并写入产品名/描述版本信息；非 Windows 构建为空操作。更换图标只需替换
+  `assets/icon.ico`。
+- 版本号目前有三处、尚未统一，发布前请同步：
+  - 界面显示：`src/main.rs` 里写死的 `v0.30`；
+  - `Cargo.toml` 的 `version = "0.0.1"`（决定 exe 的包版本信息）；
+  - Git 标签（如 `v0.30`，决定 GitHub Release 的名称）。
+  建议发版时三处改成同一个版本号再打标签。
+
+### CI 与自动发布（GitHub Actions）
+
+仓库里有两个 workflow，**只有提交并推送到 GitHub 后才会生效**，
+本地文件本身不会自动运行：
+
+- `.github/workflows/ci.yml`：每次 push / PR 自动在
+  windows-latest + ubuntu-latest 上跑 `cargo check` + `cargo test`
+  （Ubuntu 上会先装 egui 需要的 `libxkbcommon-dev`、`libwayland-dev`、
+  `libx11-dev` 等系统库）。
+- `.github/workflows/release.yml`：推送 `v*` 标签时在 Windows 上
+  `cargo build --release`，把 `target/release/robot-blocks.exe`
+  上传为构建 artifact，并发布到对应的 GitHub Release 供下载。
+  也可以在 GitHub 的 Actions 页面手动触发（只出 artifact，不发 Release）。
+
+发一个新版本的完整步骤（需手动执行，本仓库的推送由维护者确认后进行）：
+
+```
+git add -A
+git commit -m "release v0.30"
+git push
+git tag v0.30
+git push origin v0.30
+```
+
+推送标签后，到 GitHub 仓库的 Actions 页看 Release 构建进度，
+完成后在 Releases 页即可下载 `robot-blocks.exe`。
