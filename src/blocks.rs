@@ -3153,8 +3153,32 @@ impl Block {
     pub(crate) fn body2_offset(&self) -> egui::Vec2 {
         egui::vec2(INDENT, BLOCK_H + self.body_h() + ELSE_BAR)
     }
+    /// 文字宽度估算（积木几何与绘制共用同一把尺，防文字被槽/框遮挡）。
+    /// 绘制字号 15.5 粗体（bold_text 还叠 0.55px 伪粗），估算必须
+    /// 不小于真实字宽：汉字全角 15.5 + 余量按 16，大写字母远宽于
+    /// 小写（W/M 最宽），不能 ASCII 一律按 8 估——此前 "PWM 占空比"
+    /// 中间词被低估约 10px，后槽把「比/率」盖住。宁可积木略宽，
+    /// 不可文字被遮；新增标签/中间词/后缀后跑 tests 的遮挡审计。
     pub(crate) fn text_w(text: &str) -> f32 {
-        text.chars().map(|c| if c.is_ascii() { 8.0 } else { 15.0 }).sum()
+        text.chars().map(|c| match c {
+            ' ' => 5.0,
+            'W' => 15.0,
+            'M' => 13.5,
+            'I' => 5.5,
+            'A'..='Z' => 11.0,
+            '0'..='9' => 9.5,
+            'm' => 13.0,
+            'w' => 11.5,
+            'i' | 'l' | 'j' => 4.5,
+            'f' | 't' | 'r' => 6.0,
+            'a'..='z' => 9.5,
+            '.' | ',' | ':' | ';' | '\'' | '!' | '|' => 5.0,
+            '(' | ')' | '[' | ']' | '{' | '}' => 6.5,
+            '+' | '-' | '*' | '/' | '%' | '=' | '<' | '>' => 10.0,
+            '_' => 9.5,
+            c if c.is_ascii() => 9.0,
+            _ => 16.0,
+        }).sum()
     }
     pub(crate) fn slot_w(&self) -> f32 {
         match &self.input {
@@ -3256,11 +3280,15 @@ impl Block {
     }
     pub(crate) fn cmp_left_w(&self) -> f32 { Self::cmp_slot_w(&self.left_text, &self.input) }
     pub(crate) fn cmp_right_w(&self) -> f32 { Self::cmp_slot_w(&self.right_text, &self.input2) }
-    /// 双槽表达式左侧标签宽（范围/随机带标签，其余为 0）
+    /// 双槽表达式左侧标签宽（范围/随机/SPI 带标签，其余为 0）。
+    /// 标签从 x=12 画起、左槽在 expr_pad+label_w 处，label_w 必须
+    /// 按 text_w 实算留间隙，不能写死——英文 random 写死 56 时
+    /// 标签尾巴会压到左槽。
     pub(crate) fn binary_label_w(&self) -> f32 {
         match self.kind.as_str() {
-            "range" | "random" => if ui_en() { 56.0 } else { 40.0 },
-            "hw_spi_transfer" => 36.0,
+            "range" => Self::text_w(tr("范围", "range")) + 10.0,
+            "random" => Self::text_w(tr("随机", "random")) + 10.0,
+            "hw_spi_transfer" => Self::text_w("SPI") + 10.0,
             _ => 0.0,
         }
     }

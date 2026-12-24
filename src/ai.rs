@@ -325,10 +325,10 @@ pub(crate) const FAQ: &[Faq] = &[
         answer: "SOUL 是 AI 助教的人格说明，默认收起，在模块面板「AI 助手配置」里点「查看 SOUL」展开后可以改、单独保存，也能打开/导出 SOUL.md 文件，改乱了可以重置为默认。" },
     Faq { title: "AI 生成代码", core: &["生成代码模式", "ai生成代码", "生成积木模式", "描述生成"],
         keys: &["ai", "生成", "程序"],
-        answer: "AI 生成代码在模块面板「AI 助手配置」页签里，默认关闭：先在本页签启动 AI 助手并配置好模型，再描述需求生成，代码会自动写入代码反向框，检查后点「解析并生成积木」。" },
+        answer: "AI 生成代码在模块面板「AI 助手配置」页签里，默认关闭：先在本页签启动 AI 助手并配置好模型，再描述需求生成，代码会自动写入代码反向框，检查后点「解析并生成积木」。AI 助手与代码生成的输入框都是固定宽高，长内容只在框内滚动，不会把框无限撑长。" },
     Faq { title: "代码反向生成", core: &["反向生成", "代码变积木", "粘贴代码"],
         keys: &["python", "解析"],
-        answer: "右侧「查看代码」旁点「反向生成」（或模块面板「代码反向生成」页签）粘贴 Python 代码，点解析就生成积木链。支持基础语法（print/赋值/if/for/while/def 等）、三引号文档字符串、常见库 import（无操作/模拟），超出范围会报行号、整段不生成，改掉那行再试。" },
+        answer: "右侧「查看代码」旁点「反向生成」（或模块面板「代码反向生成」页签）粘贴 Python 代码，点解析就生成积木链。代码框固定宽高，长代码在框内滚动/换行，不会无限延长。支持基础语法（print/赋值/if/for/while/def 等）、三引号文档字符串、常见库 import（无操作/模拟），超出范围会报行号、整段不生成，改掉那行再试。" },
     Faq { title: "目标语言", core: &["micropython", "python区别", "目标语言"],
         keys: &["代码", "区别"],
         answer: "设置里可以切换生成 Python 还是 MicroPython，点右侧「查看代码」打开独立面板会跟着变。积木逻辑一样，区别主要在导入库的写法，MicroPython 是给开发板用的精简版。" },
@@ -1094,16 +1094,13 @@ impl App {
     /// 服务商 / Base URL / API Key / 模型拉取与筛选 / 默认模型 /
     /// 连通测试 / SOUL。悬浮助手只保留聊天框，不再放配置区。
     pub(crate) fn ai_config_ui(&mut self, ui: &mut egui::Ui, width: f32) {
-        // 旧布局以 panel_w 为基准算内宽（panel_w-68 等），
-        // 这里 width 为配置区可用宽，换算保持原比例。
-        let panel_w = width + 68.0;
                                     ui.add_space(6.0);
                                     egui::Frame::none()
                                         .fill(ui.visuals().faint_bg_color)
                                         .rounding(10.0)
                                         .inner_margin(egui::Margin::same(10.0))
                                         .show(ui, |ui| {
-                                        ui.set_width(panel_w - 68.0);
+                                        ui.set_width(width);
                                         ui.strong("模型导入");
                                         if let Err(e) =
                                                 self.ai_settings.validate() {
@@ -1155,12 +1152,18 @@ impl App {
                                             ui.add(egui::TextEdit::singleline(
                                                     &mut provider.base_url)
                                                 .hint_text("https://api.example.com/v1")
-                                                .desired_width(panel_w - 68.0));
+                                                .clip_text(true)
+                                                .desired_width(fixed_input_length(
+                                                    ui.available_width(),
+                                                    AI_FIXED_INPUT_WIDTH)));
                                             ui.label("API Key（可空）");
                                             ui.add(egui::TextEdit::singleline(
                                                     &mut provider.api_key)
                                                 .password(true)
-                                                .desired_width(panel_w - 68.0));
+                                                .clip_text(true)
+                                                .desired_width(fixed_input_length(
+                                                    ui.available_width(),
+                                                    AI_FIXED_INPUT_WIDTH)));
                                         }
                                         ui.horizontal(|ui| {
                                             if ui.add_enabled(!fetching,
@@ -1262,7 +1265,11 @@ impl App {
                                             ui.add(egui::TextEdit::singleline(
                                                     &mut self.ai_model_input)
                                                 .hint_text("手填模型名")
-                                                .desired_width(panel_w - 150.0));
+                                                .clip_text(true)
+                                                .desired_width(fixed_input_length(
+                                                    (ui.available_width()
+                                                        - 88.0).max(0.0),
+                                                    AI_FIXED_SHORT_INPUT_WIDTH)));
                                             if ui.button("添加模型").clicked() {
                                                 let model = self.ai_model_input
                                                     .trim().to_string();
@@ -1312,7 +1319,11 @@ impl App {
                                                 ui.add(egui::TextEdit::singleline(
                                                         &mut self.ai_model_search)
                                                     .hint_text("搜索模型，如 free、nemotron")
-                                                    .desired_width(panel_w - 150.0));
+                                                    .clip_text(true)
+                                                    .desired_width(fixed_input_length(
+                                                        (ui.available_width()
+                                                            - 88.0).max(0.0),
+                                                        AI_FIXED_SHORT_INPUT_WIDTH)));
                                                 if !self.ai_model_search.is_empty()
                                                     && ui.button("清空").clicked() {
                                                     self.ai_model_search.clear();
@@ -1544,10 +1555,12 @@ impl App {
                                             }
                                         });
                                         if self.show_soul_panel {
-                                        ui.add(egui::TextEdit::multiline(
-                                                &mut self.ai_settings.soul)
-                                            .desired_rows(8)
-                                            .desired_width(panel_w - 68.0));
+                                        fixed_multiline_input(ui,
+                                            "ai_soul_input",
+                                            &mut self.ai_settings.soul, "",
+                                            egui::vec2(AI_FIXED_INPUT_WIDTH,
+                                                       AI_SOUL_INPUT_HEIGHT),
+                                            8, false, true);
                                         ui.horizontal_wrapped(|ui| {
                                             // 单独保存键：单击即持久化，不依赖上方保存配置
                                             if ui.button("保存 SOUL").clicked() {

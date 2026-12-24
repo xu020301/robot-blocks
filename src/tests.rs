@@ -2442,6 +2442,28 @@
     }
 
     #[test]
+    fn ai_code_inputs_fixed_length() {
+        // 容器再宽也不超过固定长度，内容长短不参与尺寸计算
+        assert_eq!(fixed_input_length(2000.0, AI_FIXED_INPUT_WIDTH),
+                   AI_FIXED_INPUT_WIDTH);
+        assert_eq!(fixed_input_length(2000.0, AI_FIXED_SHORT_INPUT_WIDTH),
+                   AI_FIXED_SHORT_INPUT_WIDTH);
+        assert_eq!(fixed_input_length(2000.0, AI_CHAT_INPUT_WIDTH),
+                   AI_CHAT_INPUT_WIDTH);
+        assert_eq!(fixed_input_length(2000.0, CODE_INPUT_WIDTH),
+                   CODE_INPUT_WIDTH);
+        assert_eq!(fixed_input_length(2000.0, CODE_INPUT_HEIGHT),
+                   CODE_INPUT_HEIGHT);
+        // 容器比固定尺寸窄时只收窄防溢出，不反向撑大
+        assert_eq!(fixed_input_length(320.0, AI_FIXED_INPUT_WIDTH), 320.0);
+        assert_eq!(fixed_input_length(-10.0, CODE_INPUT_WIDTH), 0.0);
+        // 多行框固定高：描述/聊天 56、SOUL 168、代码 360
+        assert_eq!(AI_PROMPT_INPUT_HEIGHT, 56.0);
+        assert_eq!(AI_SOUL_INPUT_HEIGHT, 168.0);
+        assert_eq!(CODE_INPUT_HEIGHT, 360.0);
+    }
+
+    #[test]
     fn cat_bar_adaptive_width() {
         // 两字分类（硬件/逻辑…）按钮收窄到 70，栏宽 86（原 116）
         assert_eq!(cat_button_width("硬件"), 70.0);
@@ -2449,4 +2471,79 @@
         // 长扩展名自动放宽，不截断
         assert!(cat_button_width("智能小车") > cat_button_width("硬件"));
         assert!(cat_panel_width(&["硬件".into(), "智能小车".into()]) > 86.0);
+    }
+
+    #[test]
+    fn block_text_never_occluded() {
+        // 硬下限：15.5 粗体下真实字宽的保守值。旧估算 ASCII 一律 8、
+        // 汉字 15，把 "PWM 占空比" 算成 77，后槽盖住「比/率」；
+        // 只用 text_w 自证的断言拦不住，必须钉死下限。
+        assert!(Block::text_w("占") >= 15.5);
+        assert!(Block::text_w("W") >= 14.0);
+        assert!(Block::text_w("PWM 占空比") >= 88.0);
+        assert!(Block::text_w("PWM 频率") >= 72.0);
+        assert!(Block::text_w("random") >= 52.0);
+        assert!(Block::text_w("frequency") >= 74.0);
+        // 全积木审计：每段文字（前缀/中间词/后缀/标签）与相邻槽、
+        // 积木右缘之间都留足间隙，几何与绘制共用同一把尺
+        for cat in categories() {
+            for sec in &cat.sections {
+                for b in &sec.blocks {
+                    if b.is_binary_expr() {
+                        assert!(b.width()
+                                >= b.cmp_right_rect(egui::Pos2::ZERO).right()
+                                   + b.expr_pad(),
+                                "{} 双槽表达式右槽出框", b.kind);
+                        assert!(b.op_w() >= Block::text_w(b.op_display()) + 8.0,
+                                "{} 运算符「{}」被左右槽挤压",
+                                b.kind, b.op_display());
+                    } else if b.is_unary_expr() {
+                        let suffix_w = if b.unary_suffix().is_empty() { 0.0 }
+                            else { SUFFIX_GAP + Block::text_w(b.unary_suffix()) };
+                        assert!(b.width() >= b.unary_slot_x() + b.not_slot_w()
+                                + suffix_w,
+                                "{} 单槽表达式后缀出框", b.kind);
+                    } else if b.shape() == Shape::Expr {
+                        assert!(b.width()
+                                >= Block::text_w(&b.expr_text()) + 24.0,
+                                "{} 表达式文字贴边", b.kind);
+                    } else if b.is_two_slot() {
+                        assert!(b.second_slot_x()
+                                - (b.slot_x() + b.first_slot_w())
+                                >= Block::text_w(b.two_slot_mid())
+                                   + 2.0 * MID_LABEL_GAP,
+                                "{} 中间词「{}」被后槽遮挡",
+                                b.kind, b.two_slot_mid());
+                        let suffix_w = if b.suffix().is_empty() { 0.0 }
+                            else { SUFFIX_GAP + Block::text_w(b.suffix()) };
+                        assert!(b.width() >= b.second_slot_x() + b.slot_w()
+                                + suffix_w + BLOCK_TRAILING_PAD,
+                                "{} 后缀「{}」出框", b.kind, b.suffix());
+                    } else if b.has_param() {
+                        assert!(b.slot_x() >= BLOCK_LABEL_X
+                                + Block::text_w(&b.prefix_label())
+                                + LABEL_SLOT_GAP,
+                                "{} 前缀「{}」被参数槽遮挡",
+                                b.kind, b.prefix_label());
+                        let suffix_w = if b.suffix().is_empty() { 0.0 }
+                            else { SUFFIX_GAP + Block::text_w(b.suffix()) };
+                        assert!(b.width() >= b.slot_x() + b.slot_w() + suffix_w,
+                                "{} 后缀「{}」出框", b.kind, b.suffix());
+                    } else {
+                        assert!(b.width() >= BLOCK_LABEL_X
+                                + Block::text_w(&b.prefix_label())
+                                + BLOCK_TRAILING_PAD,
+                                "{} 标签「{}」出框", b.kind, b.prefix_label());
+                    }
+                }
+            }
+        }
+        // 双槽表达式左侧标签按实算留宽，英文 random 不压左槽
+        for (kind, label) in [("range", "范围"), ("random", "随机"),
+                              ("hw_spi_transfer", "SPI")] {
+            let b = Block::new(kind, label, [0, 0, 0], "");
+            assert!(b.binary_label_w() >= Block::text_w(label) + 8.0,
+                    "{kind} 左侧标签被左槽遮挡");
+        }
+        assert!(Block::text_w("random") + 10.0 >= 62.0);
     }

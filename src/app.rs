@@ -4,6 +4,57 @@ use crate::*;
 
 pub(crate) const VERSION: &str = "0.94";
 
+/// AI 助手 / AI 生成代码 / 代码反向生成的输入框固定尺寸：
+/// 框体不随内容行数、最长行或面板拉宽而无限延长，长内容
+/// 只在框内裁剪/滚动；容器比固定尺寸还窄时才收窄防溢出。
+pub(crate) const AI_FIXED_INPUT_WIDTH: f32 = 480.0;
+pub(crate) const AI_FIXED_SHORT_INPUT_WIDTH: f32 = 400.0;
+pub(crate) const AI_CHAT_INPUT_WIDTH: f32 = 320.0;
+pub(crate) const AI_PROMPT_INPUT_HEIGHT: f32 = 56.0;
+pub(crate) const AI_SOUL_INPUT_HEIGHT: f32 = 168.0;
+pub(crate) const CODE_INPUT_WIDTH: f32 = 560.0;
+pub(crate) const CODE_INPUT_HEIGHT: f32 = 360.0;
+
+pub(crate) fn fixed_input_length(available: f32, fixed: f32) -> f32 {
+    available.max(0.0).min(fixed)
+}
+
+/// 固定宽高多行输入框：外层滚动视口钉死宽高，内层 TextEdit
+/// 只按固定宽换行、内容再长也只在视口内滚动，不撑大面板。
+pub(crate) fn fixed_multiline_input(ui: &mut egui::Ui, id_salt: &str,
+                                     text: &mut String, hint: &str,
+                                     fixed_size: egui::Vec2, rows: usize,
+                                     monospace: bool,
+                                     always_scroll: bool)
+    -> egui::Response {
+    let size = egui::vec2(
+        fixed_input_length(ui.available_width(), fixed_size.x),
+        fixed_size.y);
+    // 给右侧滚动条留位，框体右缘不被滚动条压住
+    let edit_w = (size.x - 14.0).max(40.0);
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .auto_shrink([false, false])
+        .min_scrolled_width(size.x)
+        .max_width(size.x)
+        .min_scrolled_height(size.y)
+        .max_height(size.y);
+    if always_scroll {
+        scroll = scroll.scroll_bar_visibility(
+            egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible);
+    }
+    scroll.show(ui, |ui| {
+        let mut edit = egui::TextEdit::multiline(text)
+            .hint_text(hint)
+            .desired_rows(rows)
+            .desired_width(edit_w);
+        if monospace {
+            edit = edit.font(egui::TextStyle::Monospace);
+        }
+        ui.add_sized([edit_w, size.y], edit)
+    }).inner
+}
+
 /// 绿色指示灯：已启用模块徽标与模块面板三点共用。
 /// 三点只让当前选中的子面板发光，未选中的灯灭（灰芯、无光晕）。
 pub(crate) fn module_light_color() -> egui::Color32 {
@@ -208,7 +259,6 @@ pub(crate) fn module_panel_entry(ui: &mut egui::Ui) -> bool {
         egui::vec2(46.0, 46.0), egui::Sense::click());
     let painter = ui.painter();
     let center = rect.center();
-    let accent = egui::Color32::from_rgb(255, 179, 64);
     let base = ui.visuals().weak_text_color();
     let ink = if resp.hovered() || resp.is_pointer_button_down_on() {
         ui.visuals().text_color()
@@ -1774,8 +1824,6 @@ impl eframe::App for App {
                         .color(egui::Color32::from_rgb(52, 199, 89)));
                 }
             });
-            ui.label(egui::RichText::new(if en { "Right-click a line to copy" } else { "右键某一行复制该行" }).size(11.0)
-                .color(ui.visuals().weak_text_color()));
             let mut copy_line: Option<String> = None;
             // 输出框固定高度：内容再多也只在框内滚动，
             // 不随行数长高把下方试运行/终端/AI 输入往下压。
@@ -1814,7 +1862,7 @@ impl eframe::App for App {
                 }
             });
             ui.separator();
-            ui.label(if en { "Terminal (system commands)" } else { "终端（系统命令）" });
+            ui.label(if en { "Terminal" } else { "终端" });
             // 终端快捷只保留正式两项：串口列表（真枚举）/清屏
             ui.horizontal(|ui| {
                 if ui.button(if en { "Serial ports" } else { "串口列表" }).clicked() {
@@ -1951,34 +1999,16 @@ impl eframe::App for App {
                                 egui::Color32::from_rgb(255, 59, 48)
                             } else { ui.visuals().weak_text_color() }));
                     }
-                    let fill_h = (ui.available_height() - 8.0).max(80.0);
-                    // 常显滑动条：长代码拖右侧/底部滑动条滚动查看，
-                    // 不靠滚轮猜；按钮在顶部始终可达。
-                    egui::ScrollArea::both()
-                        .id_salt("code_reverse_quick")
-                        .auto_shrink([false, false])
-                        .min_scrolled_height(fill_h)
-                        .max_height(fill_h)
-                        .scroll_bar_visibility(
-                            egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                        .show(ui, |ui| {
-                            let rows = self.code_reverse_input
-                                .lines().count().max(6) + 2;
-                            // 按最长行给宽，长行不折行、靠底部滑动条横滚
-                            let longest = self.code_reverse_input.lines()
-                                .map(|l| l.chars().map(|c| {
-                                    if c.is_ascii() { 1.0 } else { 2.0 }
-                                }).sum::<f32>())
-                                .fold(0.0_f32, f32::max);
-                            let code_w = (longest * 7.5 + 24.0)
-                                .max(ui.available_width());
-                            ui.add(egui::TextEdit::multiline(
-                                &mut self.code_reverse_input)
-                                .hint_text(if en { "Paste Python, e.g. print(1 + 2)" } else { "粘贴 Python 代码，如 print(1 + 2)" })
-                                .font(egui::TextStyle::Monospace)
-                                .desired_rows(rows)
-                                .desired_width(code_w));
-                        });
+                    // 固定宽高代码框：长代码在框内滚动/换行，
+                    // 不按行数和最长行无限延长；按钮在顶部始终可达。
+                    let code_h = fixed_input_length(
+                        (ui.available_height() - 8.0).max(80.0),
+                        CODE_INPUT_HEIGHT);
+                    fixed_multiline_input(ui, "code_reverse_quick",
+                        &mut self.code_reverse_input,
+                        if en { "Paste Python, e.g. print(1 + 2)" } else { "粘贴 Python 代码，如 print(1 + 2)" },
+                        egui::vec2(CODE_INPUT_WIDTH, code_h),
+                        16, true, true);
                 });
             if let Some(resp) = resp {
                 self.reverse_panel_rect = Some(resp.response.rect);
@@ -2010,8 +2040,6 @@ impl eframe::App for App {
                         .collect::<Vec<_>>().join("\n"));
                             self.copy_msg = if en { "Output copied".into() } else { "已复制全部输出".into() };
                         }
-                        ui.label(egui::RichText::new(if en { "Right-click a line to copy" } else { "右键某一行复制该行" })
-                            .size(11.0).color(ui.visuals().weak_text_color()));
                         if !self.copy_msg.is_empty() {
                             ui.label(egui::RichText::new(&self.copy_msg)
                                 .size(12.0)
@@ -2403,6 +2431,9 @@ impl eframe::App for App {
             let flyout_response = egui::SidePanel::left("flyout")
                 .exact_width(panel_w)
                 .resizable(false)
+                // 关掉面板自带分隔线：它在右缘预留一条未填充的空带，
+                // 露出窗口底色成黑条，边上还带一条细线
+                .show_separator_line(false)
                 .frame(egui::Frame::default()
                     .fill(fly_fill)
                     // 无边框线：面板描边与拖宽把手线叠加会形成黑白粗线，
@@ -2412,6 +2443,9 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(16.0, 12.0)))
                 .show(ctx, |ui| {
                 ui.set_width((panel_w - 32.0).max(40.0));
+                // 滚动条轨道色默认是 extreme_bg_color（深色近黑），
+                // 在积木栏右缘形成一条黑条；改成与面板同色，只留滑块可见
+                ui.visuals_mut().extreme_bg_color = fly_fill;
                 // 展开/收起动画期间面板不可交互，防截断积木误触生成
                 if !flyout_ready { ui.disable(); }
                 let scroll_h = ui.available_height().max(100.0);
@@ -2881,11 +2915,12 @@ impl eframe::App for App {
                             self.save_all_settings();
                         }
                         ui.strong(if en { "AI generate code" } else { "AI 生成代码" });
-                        ui.add(egui::TextEdit::multiline(
-                                &mut self.ai_blocks_prompt)
-                            .hint_text("描述想要的程序，如：重复 5 次输出计数")
-                            .desired_rows(2)
-                            .desired_width(ui.available_width()));
+                        fixed_multiline_input(ui, "ai_blocks_prompt",
+                            &mut self.ai_blocks_prompt,
+                            "描述想要的程序，如：重复 5 次输出计数",
+                            egui::vec2(AI_FIXED_INPUT_WIDTH,
+                                       AI_PROMPT_INPUT_HEIGHT),
+                            2, false, false);
                         ui.horizontal(|ui| {
                             let generating = self.ai_blocks_rx.is_some();
                             if ui.add_enabled(
@@ -2943,33 +2978,16 @@ impl eframe::App for App {
                                     egui::Color32::from_rgb(255, 59, 48)
                                 } else { ui.visuals().weak_text_color() }));
                         }
-                        let fill_h = (ui.available_height() - 8.0).max(80.0);
-                        // 常显滑动条：长代码拖右侧/底部滑动条滚动查看，
-                        // 按钮在顶部始终可达。
-                        egui::ScrollArea::both()
-                            .id_salt("code_reverse_tab")
-                            .auto_shrink([false, false])
-                            .min_scrolled_height(fill_h)
-                            .max_height(fill_h)
-                            .scroll_bar_visibility(
-                                egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                            .show(ui, |ui| {
-                                let rows = self.code_reverse_input
-                                    .lines().count().max(4) + 2;
-                                let longest = self.code_reverse_input.lines()
-                                    .map(|l| l.chars().map(|c| {
-                                        if c.is_ascii() { 1.0 } else { 2.0 }
-                                    }).sum::<f32>())
-                                    .fold(0.0_f32, f32::max);
-                                let code_w = (longest * 7.5 + 24.0)
-                                    .max(ui.available_width());
-                                ui.add(egui::TextEdit::multiline(
-                                    &mut self.code_reverse_input)
-                                    .hint_text(if en { "Paste Python, e.g. print(1 + 2)" } else { "粘贴 Python 代码，如 print(1 + 2)" })
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_rows(rows)
-                                    .desired_width(code_w));
-                            });
+                        // 固定宽高代码框：长代码在框内滚动/换行，
+                        // 不按行数和最长行无限延长；按钮在顶部始终可达。
+                        let code_h = fixed_input_length(
+                            (ui.available_height() - 8.0).max(80.0),
+                            CODE_INPUT_HEIGHT);
+                        fixed_multiline_input(ui, "code_reverse_tab",
+                            &mut self.code_reverse_input,
+                            if en { "Paste Python, e.g. print(1 + 2)" } else { "粘贴 Python 代码，如 print(1 + 2)" },
+                            egui::vec2(CODE_INPUT_WIDTH, code_h),
+                            16, true, true);
                     } else {
                         // 应用面板：图标网格，一格一个模块，
                         // 点格子导入/停用，悬停看积木预览；
@@ -4926,11 +4944,11 @@ impl eframe::App for App {
                                             .weak_text_color()));
                                 }
                                 ui.add_space(6.0);
-                                let resp = ui.add(
-                                    egui::TextEdit::multiline(
-                                        &mut self.ai_input)
-                                    .desired_rows(2)
-                                    .desired_width(panel_w - 24.0));
+                                let resp = fixed_multiline_input(ui,
+                                    "ai_chat_input", &mut self.ai_input, "",
+                                    egui::vec2(AI_CHAT_INPUT_WIDTH,
+                                               AI_PROMPT_INPUT_HEIGHT),
+                                    2, false, false);
                                 let ctrl_enter = resp.has_focus()
                                     && ui.input(|i| i.modifiers.ctrl
                                         && i.key_pressed(egui::Key::Enter));
