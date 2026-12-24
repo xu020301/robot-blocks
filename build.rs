@@ -1,5 +1,7 @@
 // Windows exe 图标与版本信息；非 Windows 平台为空操作
 fn main() {
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-changed=assets/icon.png");
     #[cfg(windows)]
     {
         let mut res = winres::WindowsResource::new();

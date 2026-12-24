@@ -1,4 +1,5 @@
-//! RobotBlocks 全 Rust 原生版 v0.83
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! RobotBlocks 全 Rust 原生版 v0.84
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +7,22 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.83";
+const VERSION: &str = "0.84";
+/// 界面语言（中/英）：顶栏小地球图标切换，持久化 settings.json
+/// 的 ui_language；积木绘制层无 App 引用，用全局标志同步，
+/// App.lang_en 为真值源，启动/切换时写入。
+static UI_ENGLISH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+fn ui_en() -> bool {
+    UI_ENGLISH.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn set_ui_en(en: bool) {
+    UI_ENGLISH.store(en, std::sync::atomic::Ordering::Relaxed);
+}
+/// 按当前界面语言选文案（绘制层/自由函数用）
+fn tr<'a>(zh: &'a str, en: &'a str) -> &'a str {
+    if ui_en() { en } else { zh }
+}
 /// 代码反向生成示例：模块面板页签与右侧快速面板共用同一份
 const CODE_REVERSE_EXAMPLE: &str =
     "total = 0\nfor i in range(5):\n    total += i\nif total >= 10:\n    print(total)\nelse:\n    print(\"small\")\n";
@@ -23,6 +39,15 @@ const OP_W: f32 = 34.0; // 双槽表达式中间运算符区宽（中文运算�
 /// 数学函数下拉（适合学生的 Scratch Operators 子集；三角函数用角度制）
 const MATH_FUNCS: &[&str] = &["绝对值", "向下取整", "向上取整", "四舍五入",
     "平方根", "正弦", "余弦", "正切", "自然对数", "常用对数"];
+/// 数学函数中文名 -> 英文显示名（value 仍存中文，逻辑不变）
+fn math_func_en(zh: &str) -> &'static str {
+    match zh {
+        "绝对值" => "abs", "向下取整" => "floor", "向上取整" => "ceil",
+        "四舍五入" => "round", "平方根" => "sqrt", "正弦" => "sin",
+        "余弦" => "cos", "正切" => "tan", "自然对数" => "ln",
+        "常用对数" => "log10", _ => "abs",
+    }
+}
 /// 嵌入表达式在参数槽内的绘制缩放：槽高 28 / 表达式高 34，
 /// 嵌入块完整绘制自身槽位（比较左右框等不消失），父槽宽按缩放后宽自适应
 const EMBED_SCALE: f32 = (EXPR_H - 6.0) / EXPR_H;
@@ -197,7 +222,7 @@ impl Block {
                 .unwrap_or_else(|| self.left_text.clone());
             format!("{} {inner}", self.unary_label())
         } else if self.kind == "logic_bool" {
-            if self.value.trim() == "假" { "假".into() } else { "真".into() }
+            if self.value.trim() == "假" { tr("假", "false").into() } else { tr("真", "true").into() }
         } else if self.kind == "math_number" {
             self.value.clone()
         } else if self.kind == "list_comp" {
@@ -239,8 +264,10 @@ impl Block {
         } else if self.kind == "text" {
             format!("\"{}\"", self.value)
         } else if self.kind == "input" {
-            format!("输入 {}", self.value)
-        } else if self.kind == "var_get" || self.value.is_empty() {
+            format!("{} {}", tr("输入", "input"), self.value)
+        } else if self.kind == "var_get" {
+            format!("{} {}", tr("变量", "variable"), self.var())
+        } else if self.value.is_empty() {
             self.label.clone()
         } else {
             format!("{} {}", self.label, self.value)
@@ -311,9 +338,10 @@ impl Block {
     /// 运算符显示文本（逻辑用中文，代码生成另行映射 and/or）
     fn op_display(&self) -> &str {
         match self.kind.as_str() {
-            "logic_and" => "与",
-            "logic_or" => "或",
-            "logic_op" => if self.value.trim() == "或" { "或" } else { "与" },
+            "logic_and" => tr("与", "and"),
+            "logic_or" => tr("或", "or"),
+            "logic_op" => if self.value.trim() == "或" {
+                tr("或", "or") } else { tr("与", "and") },
             "math_add" => "+",
             "math_sub" => "-",
             "math_mul" => "*",
@@ -324,7 +352,7 @@ impl Block {
                 "**" => "**", "//" => "//", "&" => "&", "|" => "|",
                 "^" => "^", "<<" => "<<", ">>" => ">>", _ => "+",
             },
-            "list_get" | "text_char" => "第",
+            "list_get" | "text_char" => tr("第", "item"),
             "range" | "random" => "到",
             "text_join" => "连接",
             "text_contains" => "包含",
@@ -355,20 +383,24 @@ impl Block {
     }
     fn unary_label(&self) -> String {
         match self.kind.as_str() {
-            "logic_not" => "非".into(),
-            "list_len" => "长度".into(),
-            "text_len" => "文本长度".into(),
-            "math_round" => "四舍五入".into(),
-            "math_abs" => "绝对值".into(),
-            "math_floor" => "取整".into(),
+            "logic_not" => tr("非", "not").into(),
+            "list_len" => tr("长度", "length of").into(),
+            "text_len" => tr("文本长度", "length of text").into(),
+            "math_round" => tr("四舍五入", "round").into(),
+            "math_abs" => tr("绝对值", "abs").into(),
+            "math_floor" => tr("取整", "floor").into(),
             "math_func" => {
                 let v = self.value.trim();
-                if MATH_FUNCS.contains(&v) { v.to_string() }
-                else { "绝对值".into() }
+                if MATH_FUNCS.contains(&v) {
+                    // value 存中文函数名（代码生成/试运行按中文匹配），
+                    // 英文界面只换显示名
+                    if ui_en() { math_func_en(v).into() }
+                    else { v.to_string() }
+                } else { tr("绝对值", "abs").into() }
             }
-            "module_call_expr" => format!("调用 {}", self.var()),
-            "list_slice" => format!("切片[{}]", self.value),
-            "enumerate" => "枚举".into(),
+            "module_call_expr" => format!("{} {}", tr("调用", "call"), self.var()),
+            "list_slice" => format!("{}[{}]", tr("切片", "slice"), self.value),
+            "enumerate" => tr("枚举", "enumerate").into(),
             "py_convert" | "py_builtin" => self.value.clone(),
             "py_method" => format!(".{}()", self.value),
             "py_range" => format!("range({})", self.value),
@@ -402,36 +434,36 @@ impl Block {
     /// 如 等待【】毫秒、重复执行【】次、重复执行直到【】，旧积木标签也不会错位
     fn prefix_label(&self) -> String {
         match self.kind.as_str() {
-            "time_wait" => "等待".into(),
-            "repeat" => "重复执行".into(),
+            "time_wait" => tr("等待", "wait").into(),
+            "repeat" => tr("重复执行", "repeat").into(),
             // kind 仍为 while 兼容旧存档，语义已改为 until：重复执行直到【条件】
-            "while" | "repeat_until" => "重复执行直到".into(),
-            "if" | "if_else" => "如果".into(),
-            "elif" => "否则如果".into(),
-            "for_each" => "遍历".into(),
-            "list_append" => "向".into(),
-            "return" => "返回".into(),
-            "comment" => "注释".into(),
-            "break" => "跳出循环".into(),
-            "continue" => "继续".into(),
-            "text_print" => "输出".into(),
-            "program_start" => "程序开始".into(),
-            "var_set" => format!("设 {} 为", self.var()),
-            "var_change" => format!("{} 增加", self.var()),
-            "var_get" => format!("变量 {}", self.var()),
-            "module_def" => format!("定义 {}", self.var()),
-            "class_def" => format!("类 {}", self.var()),
-            "method_def" => format!("方法 {}", self.var()),
-            "module_call" => format!("调用 {}", self.var()),
+            "while" | "repeat_until" => tr("重复执行直到", "repeat until").into(),
+            "if" | "if_else" => tr("如果", "if").into(),
+            "elif" => tr("否则如果", "else if").into(),
+            "for_each" => tr("遍历", "for each").into(),
+            "list_append" => tr("向", "add to").into(),
+            "return" => tr("返回", "return").into(),
+            "comment" => tr("注释", "comment").into(),
+            "break" => tr("跳出循环", "break").into(),
+            "continue" => tr("继续", "continue").into(),
+            "text_print" => tr("输出", "print").into(),
+            "program_start" => tr("程序开始", "program start").into(),
+            "var_set" => if ui_en() { format!("set {} to", self.var()) } else { format!("设 {} 为", self.var()) },
+            "var_change" => if ui_en() { format!("change {} by", self.var()) } else { format!("{} 增加", self.var()) },
+            "var_get" => format!("{} {}", tr("变量", "variable"), self.var()),
+            "module_def" => format!("{} {}", tr("定义", "define"), self.var()),
+            "class_def" => format!("{} {}", tr("类", "class"), self.var()),
+            "method_def" => format!("{} {}", tr("方法", "method"), self.var()),
+            "module_call" => format!("{} {}", tr("调用", "call"), self.var()),
             "method_call" => format!("{}.{}", self.left_text, self.var()),
-            "attr_set" => format!("设 {}.{} 为", self.left_text, self.var()),
-            "list_set" => format!("设 {}[{}] 为", self.left_text, self.value),
-            "py_unpack" => format!("解包 {} 为", self.left_text),
+            "attr_set" => if ui_en() { format!("set {}.{} to", self.left_text, self.var()) } else { format!("设 {}.{} 为", self.left_text, self.var()) },
+            "list_set" => if ui_en() { format!("set {}[{}] to", self.left_text, self.value) } else { format!("设 {}[{}] 为", self.left_text, self.value) },
+            "py_unpack" => if ui_en() { format!("unpack {} to", self.left_text) } else { format!("解包 {} 为", self.left_text) },
             "list_method" => format!("{}.{}()", self.left_text, self.value),
-            "py_try" => "尝试".into(),
-            "py_assert" => "断言".into(),
-            "py_del" => format!("删除 {}", self.left_text),
-            "py_raise" => "抛出错误".into(),
+            "py_try" => tr("尝试", "try").into(),
+            "py_assert" => tr("断言", "assert").into(),
+            "py_del" => format!("{} {}", tr("删除", "delete"), self.left_text),
+            "py_raise" => tr("抛出错误", "raise").into(),
             _ => self.label.clone(),
         }
     }
@@ -465,7 +497,7 @@ impl Block {
     /// 双槽表达式左侧标签宽（范围/随机带标签，其余为 0）
     fn binary_label_w(&self) -> f32 {
         match self.kind.as_str() {
-            "range" | "random" => 40.0,
+            "range" | "random" => if ui_en() { 56.0 } else { 40.0 },
             _ => 0.0,
         }
     }
@@ -480,8 +512,8 @@ impl Block {
     }
     fn binary_suffix(&self) -> &'static str {
         match self.kind.as_str() {
-            "list_get" => "项",
-            "text_char" => "个字符",
+            "list_get" => tr("项", ""),
+            "text_char" => tr("个字符", "of text"),
             _ => "",
         }
     }
@@ -508,13 +540,13 @@ impl Block {
             egui::vec2(self.first_slot_w(), SLOT_H))
     }
     fn two_slot_mid(&self) -> &'static str {
-        match self.kind.as_str() { "for_each" => "在", _ => "添加" }
+        match self.kind.as_str() { "for_each" => tr("在", "in"), _ => tr("添加", "add") }
     }
     fn suffix(&self) -> &'static str {
         match self.kind.as_str() {
-            "time_wait" => "毫秒",
-            "repeat" => "次",
-            "if" | "if_else" | "elif" => "那么",
+            "time_wait" => tr("毫秒", "ms"),
+            "repeat" => tr("次", "times"),
+            "if" | "if_else" | "elif" => tr("那么", "then"),
             _ => "",
         }
     }
@@ -5066,105 +5098,126 @@ fn cat_panel_width(names: &[String]) -> f32 {
     btn + 16.0
 }
 
-fn categories() -> Vec<Category> {
+fn categories() -> Vec<Category> { categories_lang(false) }
+/// 分类/分节/积木标签按界面语言生成；kind 与 value 内部值不变
+/// （逻辑与/真/绝对值等 value 仍存中文，代码生成与试运行逻辑不变）
+fn categories_lang(en: bool) -> Vec<Category> {
+    let t = |zh: &'static str, en_text: &'static str| -> &'static str {
+        if en { en_text } else { zh }
+    };
     let m = [10,132,255]; let s = [100,210,255]; let l = [255,159,10];
     let r = [94,92,230]; let g = [48,209,88]; let d = [175,82,222];
     vec![
-        Category { name: "硬件".into(), colour: m, sections: vec![] },
-        Category { name: "感知".into(), colour: s, sections: vec![] },
-        Category { name: "逻辑".into(), colour: l, sections: vec![
-            Section { title: "程序入口".into(), blocks: vec![
-                Block::new("program_start", "程序开始", [255, 191, 0], ""),
+        Category { name: t("硬件", "Hardware").into(), colour: m, sections: vec![] },
+        Category { name: t("感知", "Sensing").into(), colour: s, sections: vec![] },
+        Category { name: t("逻辑", "Logic").into(), colour: l, sections: vec![
+            Section { title: t("程序入口", "Program").into(), blocks: vec![
+                Block::new("program_start", t("程序开始", "program start"), [255, 191, 0], ""),
             ]},
-            Section { title: "条件判断".into(), blocks: vec![
-                Block::new("if", "如果", l, ""),
-                Block::new("if_else", "如果否则", l, ""),
-                Block::new("elif", "否则如果", l, ""),
+            Section { title: t("条件判断", "Conditions").into(), blocks: vec![
+                Block::new("if", t("如果", "if"), l, ""),
+                Block::new("if_else", t("如果否则", "if else"), l, ""),
+                Block::new("elif", t("否则如果", "else if"), l, ""),
             ]},
-            Section { title: "逻辑运算".into(), blocks: vec![
-                Block::new("logic_op", "与或", l, "与"),
-                Block::new("logic_not", "非", l, ""),
-                Block::new("logic_bool", "真假", l, "真"),
+            Section { title: t("逻辑运算", "Boolean").into(), blocks: vec![
+                Block::new("logic_op", t("与或", "and/or"), l, "与"),
+                Block::new("logic_not", t("非", "not"), l, ""),
+                Block::new("logic_bool", t("真假", "true/false"), l, "真"),
             ]},
-            Section { title: "输出与等待".into(), blocks: vec![
-                Block::new("text_print", "输出", l, ""),
-                Block::new("time_wait", "等待", l, ""),
+            Section { title: t("输出与等待", "Output & wait").into(), blocks: vec![
+                Block::new("text_print", t("输出", "print"), l, ""),
+                Block::new("time_wait", t("等待", "wait"), l, ""),
             ]},
-            Section { title: "函数".into(), blocks: vec![
-                Block::new("return", "返回", l, ""),
+            Section { title: t("函数", "Functions").into(), blocks: vec![
+                Block::new("return", t("返回", "return"), l, ""),
             ]},
-            Section { title: "注释".into(), blocks: vec![
-                Block::new("comment", "注释", l, ""),
-            ]},
-        ]},
-        Category { name: "循环".into(), colour: r, sections: vec![
-            Section { title: "循环".into(), blocks: vec![
-                Block::new("repeat", "重复执行", r, ""),
-                Block::new("while", "重复执行直到", r, ""),
-                Block::new("for_each", "遍历", r, ""),
-            ]},
-            Section { title: "循环控制".into(), blocks: vec![
-                Block::new("break", "跳出循环", r, ""),
-                Block::new("continue", "继续", r, ""),
+            Section { title: t("注释", "comment").into(), blocks: vec![
+                Block::new("comment", t("注释", "comment"), l, ""),
             ]},
         ]},
-        Category { name: "数学".into(), colour: g, sections: vec![
-            Section { title: "数值与比较".into(), blocks: vec![
-                Block::new("math_number", "数字", g, "50"),
-                Block::new("compare", "比较", g, "<"),
-                Block::new("range", "范围", g, ""),
+        Category { name: t("循环", "Loops").into(), colour: r, sections: vec![
+            Section { title: t("循环", "Loops").into(), blocks: vec![
+                Block::new("repeat", t("重复执行", "repeat"), r, ""),
+                Block::new("while", t("重复执行直到", "repeat until"), r, ""),
+                Block::new("for_each", t("遍历", "for each"), r, ""),
             ]},
-            Section { title: "运算".into(), blocks: vec![
-                Block::new("math_arith", "运算", g, "+"),
-                Block::new("math_round", "四舍五入", g, ""),
-            ]},
-            Section { title: "数学函数".into(), blocks: vec![
-                Block::new("random", "随机", g, ""),
-                Block::new("math_func", "数学函数", g, "绝对值"),
-            ]},
-            Section { title: "文本运算".into(), blocks: vec![
-                Block::new("text_join", "连接", g, ""),
-                Block::new("text_char", "文本字符", g, ""),
-                Block::new("text_len", "文本长度", g, ""),
-                Block::new("text_contains", "包含", g, ""),
+            Section { title: t("循环控制", "Loop control").into(), blocks: vec![
+                Block::new("break", t("跳出循环", "break"), r, ""),
+                Block::new("continue", t("继续", "continue"), r, ""),
             ]},
         ]},
-        Category { name: "数据".into(), colour: d, sections: vec![
-            Section { title: "列表".into(), blocks: vec![
-                Block::new("list_create", "列表", d, ""),
-                Block::new("list_append", "向", d, ""),
-                Block::new("list_get", "取项", d, ""),
-                Block::new("list_len", "长度", d, ""),
+        Category { name: t("数学", "Math").into(), colour: g, sections: vec![
+            Section { title: t("数值与比较", "Numbers & compare").into(), blocks: vec![
+                Block::new("math_number", t("数字", "number"), g, "50"),
+                Block::new("compare", t("比较", "compare"), g, "<"),
+                Block::new("range", t("范围", "range"), g, ""),
             ]},
-            Section { title: "文本与输入".into(), blocks: vec![
-                Block::new("text", "文本", d, ""),
-                Block::new("input", "输入", d, ""),
+            Section { title: t("运算", "Operators").into(), blocks: vec![
+                Block::new("math_arith", t("运算", "Operators"), g, "+"),
+                Block::new("math_round", t("四舍五入", "round"), g, ""),
+            ]},
+            Section { title: t("数学函数", "Math functions").into(), blocks: vec![
+                Block::new("random", t("随机", "random"), g, ""),
+                Block::new("math_func", t("数学函数", "Math functions"), g, "绝对值"),
+            ]},
+            Section { title: t("文本运算", "Text").into(), blocks: vec![
+                Block::new("text_join", t("连接", "join"), g, ""),
+                Block::new("text_char", t("文本字符", "letter of text"), g, ""),
+                Block::new("text_len", t("文本长度", "length of text"), g, ""),
+                Block::new("text_contains", t("包含", "contains"), g, ""),
+            ]},
+        ]},
+        Category { name: t("数据", "Data").into(), colour: d, sections: vec![
+            Section { title: t("列表", "Lists").into(), blocks: vec![
+                Block::new("list_create", t("列表", "Lists"), d, ""),
+                Block::new("list_append", t("向", "add to"), d, ""),
+                Block::new("list_get", t("取项", "item"), d, ""),
+                Block::new("list_len", t("长度", "length of"), d, ""),
+            ]},
+            Section { title: t("文本与输入", "Text & input").into(), blocks: vec![
+                Block::new("text", t("文本", "text"), d, ""),
+                Block::new("input", t("输入", "input"), d, ""),
             ]},
         ]},
         // 变量/模块独立分类（内容由列表动态生成，见子功能面板）
-        Category { name: "变量".into(), colour: [255,55,95], sections: vec![] },
-        Category { name: "模块".into(), colour: [0,168,150], sections: vec![] },
+        Category { name: t("变量", "Variables").into(), colour: [255,55,95], sections: vec![] },
+        Category { name: t("模块", "Modules").into(), colour: [0,168,150], sections: vec![] },
     ]
 }
 
 /// 某变量的三个积木：设为 / 增加 / 变量表达式
 fn variable_blocks(name: &str) -> Vec<Block> {
+    variable_blocks_lang(name, ui_en())
+}
+fn variable_blocks_lang(name: &str, en: bool) -> Vec<Block> {
     let v = [255,55,95];
-    vec![
-        Block::var_block("var_set", format!("设 {name} 为"), v, "", name),
-        Block::var_block("var_change", format!("{name} 增加"), v, "", name),
-        Block::var_block("var_get", format!("变量 {name}"), v, "", name),
-    ]
+    if en {
+        vec![
+            Block::var_block("var_set", format!("set {name} to"), v, "", name),
+            Block::var_block("var_change", format!("change {name} by"), v, "", name),
+            Block::var_block("var_get", format!("variable {name}"), v, "", name),
+        ]
+    } else {
+        vec![
+            Block::var_block("var_set", format!("设 {name} 为"), v, "", name),
+            Block::var_block("var_change", format!("{name} 增加"), v, "", name),
+            Block::var_block("var_get", format!("变量 {name}"), v, "", name),
+        ]
+    }
 }
 
 /// 某模块的积木：定义（C形打包，参数槽填参数名）/ 调用语句（槽填实参）
 /// / 调用表达式（可嵌入参数槽取返回值）
 fn module_blocks(name: &str) -> Vec<Block> {
+    module_blocks_lang(name, ui_en())
+}
+fn module_blocks_lang(name: &str, en: bool) -> Vec<Block> {
     let c = [0, 168, 150];
+    let (def, call) = if en { ("define", "call") } else { ("定义", "调用") };
     vec![
-        Block::var_block("module_def", format!("定义 {name}"), c, "", name),
-        Block::var_block("module_call", format!("调用 {name}"), c, "", name),
-        Block::var_block("module_call_expr", format!("调用 {name}"), c, "", name),
+        Block::var_block("module_def", format!("{def} {name}"), c, "", name),
+        Block::var_block("module_call", format!("{call} {name}"), c, "", name),
+        Block::var_block("module_call_expr", format!("{call} {name}"), c, "", name),
     ]
 }
 
@@ -9234,7 +9287,12 @@ fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::P
             if block.is_binary_expr() {
                 if block.binary_label_w() > 0.0 {
                     bold_text(painter, origin + egui::vec2(12.0*zoom, EXPR_H*zoom/2.0),
-                        egui::Align2::LEFT_CENTER, &block.label, 14.5, zoom);
+                        egui::Align2::LEFT_CENTER,
+                        match block.kind.as_str() {
+                            "range" => tr("范围", "range"),
+                            "random" => tr("随机", "random"),
+                            _ => &block.label,
+                        }, 14.5, zoom);
                 }
                 let bool_slot = matches!(block.kind.as_str(),
                     "logic_and" | "logic_or" | "logic_op");
@@ -9327,7 +9385,7 @@ fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::P
                     bold_text(painter,
                         origin + egui::vec2(14.0*zoom,
                             (else_y + ELSE_BAR / 2.0)*zoom),
-                        egui::Align2::LEFT_CENTER, "否则", 15.5, zoom);
+                        egui::Align2::LEFT_CENTER, tr("否则", "else"), 15.5, zoom);
                     let cavity2 = egui::Rect::from_min_size(
                         origin + egui::vec2((INDENT + 2.0)*zoom,
                             (else_y + ELSE_BAR)*zoom),
@@ -9590,6 +9648,52 @@ fn section_header(ui: &mut egui::Ui, title: &str) {
     ui.add_space(4.0);
 }
 
+/// 语言切换小地球图标：圆 + 经线椭圆 + 纬线，纯绘制无 emoji
+/// （防豆腐块）；旁标当前语言 EN/中文，点击切换中/英。
+fn globe_language_button(ui: &mut egui::Ui, en: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(58.0, 30.0), egui::Sense::click());
+    let painter = ui.painter();
+    let center = egui::pos2(rect.left() + 16.0, rect.center().y);
+    let ink = if resp.hovered() || resp.is_pointer_button_down_on() {
+        ui.visuals().text_color()
+    } else { ui.visuals().weak_text_color() };
+    if resp.hovered() {
+        painter.rect_filled(rect, 8.0,
+            egui::Color32::from_rgba_unmultiplied(120, 170, 255, 28));
+    }
+    let stroke = egui::Stroke::new(1.5_f32, ink);
+    let r = 10.0;
+    painter.circle_stroke(center, r, stroke);
+    // 经线：两条竖椭圆弧（用折线近似）
+    for k in [-0.55_f32, 0.0, 0.55] {
+        let pts: Vec<egui::Pos2> = (0..=20).map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2
+                + i as f32 / 20.0 * std::f32::consts::PI;
+            egui::pos2(center.x + k * r * a.cos(),
+                       center.y + r * a.sin())
+        }).collect();
+        painter.add(egui::Shape::line(pts, stroke));
+    }
+    // 纬线：上下两条横弧 + 赤道
+    for k in [-0.5_f32, 0.0, 0.5] {
+        let y = center.y + k * r;
+        let half = r * (1.0 - k * k).sqrt();
+        let pts: Vec<egui::Pos2> = (0..=20).map(|i| {
+            let t = i as f32 / 20.0 * 2.0 - 1.0;
+            egui::pos2(center.x + t * half,
+                       y + (1.0 - t * t) * 2.0 * k.signum())
+        }).collect();
+        painter.add(egui::Shape::line(pts, stroke));
+    }
+    painter.text(egui::pos2(rect.left() + 31.0, rect.center().y),
+        egui::Align2::LEFT_CENTER, if en { "EN" } else { "中文" },
+        egui::FontId::proportional(13.0), ink);
+    resp.on_hover_text(if en { "Language: English (click for 中文)" }
+                       else { "语言：中文（点击切换 English）" })
+        .clicked()
+}
+
 /// 模块面板入口：底部无文字图标按钮（芯片图标 + 悬停提示），克制优雅
 fn module_panel_entry(ui: &mut egui::Ui) -> bool {
     let (rect, resp) = ui.allocate_exact_size(
@@ -9632,7 +9736,7 @@ fn module_panel_entry(ui: &mut egui::Ui) -> bool {
     // 右下小圆点：导入/添加的单强调色标记
     painter.circle_filled(egui::pos2(chip.right() + 3.0, chip.bottom() + 3.0),
         3.2, accent);
-    let resp = resp.on_hover_text("模块面板 · 导入开发板");
+    let resp = resp.on_hover_text(tr("模块面板 · 导入开发板", "Modules · Import board"));
     resp.clicked()
 }
 
@@ -9930,12 +10034,16 @@ fn ai_endpoint(base_url: &str, path: &str) -> String {
 }
 
 fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>,
-                        AiSettings, Vec<Extension>) {
+                        AiSettings, Vec<Extension>, bool) {
     let value = std::fs::read_to_string(settings_path()).ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     let auto = value.as_ref()
         .and_then(|v| v.get("auto_update").and_then(|b| b.as_bool()))
         .unwrap_or(false);
+    // 界面语言：默认中文，存 "en" 时英文
+    let lang_en = value.as_ref()
+        .and_then(|v| v.get("ui_language").and_then(|t| t.as_str()))
+        == Some("en");
     let list = |key: &str| value.as_ref()
         .and_then(|v| v.get(key).and_then(|a| a.as_array()))
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|t| t.to_string()))
@@ -10027,15 +10135,17 @@ fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>,
     // 配置不完整不影响启动开关：悬浮入口照常显示，发送时再校验模型，
     // 不会误发请求。
     (auto, list("enabled_extensions"), list("favorite_extensions"),
-     list("recent_extensions"), ai, custom_ext)
+     list("recent_extensions"), ai, custom_ext, lang_en)
 }
 fn save_settings(auto_update: bool, enabled_extensions: &[String],
                  favorite_extensions: &[String], recent_extensions: &[String],
-                 ai: &AiSettings, custom_extensions: &[Extension]) {
+                 ai: &AiSettings, custom_extensions: &[Extension],
+                 lang_en: bool) {
     let path = settings_path();
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
     let _ = std::fs::write(&path, serde_json::json!({
         "auto_update": auto_update,
+        "ui_language": if lang_en { "en" } else { "zh" },
         "enabled_extensions": enabled_extensions,
         "favorite_extensions": favorite_extensions,
         "recent_extensions": recent_extensions,
@@ -11062,6 +11172,7 @@ struct App {
     canvas: Vec<Block>,
     output: Vec<String>,
     dark: bool,
+    lang_en: bool, // 界面语言：false 中文 / true English（小地球切换）
     // 快照含画布+变量+模块：只存画布时撤销恢复不了删掉的变量/模块
     undo_stack: Vec<(Vec<Block>, Vec<String>, Vec<String>)>,
     redo_stack: Vec<(Vec<Block>, Vec<String>, Vec<String>)>,
@@ -11218,14 +11329,15 @@ impl Default for App {
             _ => (vec![], vec!["A".into()], vec![], vec![], String::new()),
         };
         let (auto_update0, mut enabled_ext0, favorite_ext0, recent_ext0,
-             ai_settings0, custom_ext0) = load_settings();
+             ai_settings0, custom_ext0, lang_en0) = load_settings();
+        set_ui_en(lang_en0);
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.83 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.84 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
-               output: output0, dark: false,
+               output: output0, dark: false, lang_en: lang_en0,
                undo_stack: vec![], redo_stack: vec![], term_input: String::new(), search_query: String::new(), tex_cache: HashMap::new(),
                selected: None, zoom: 1.0, pan: egui::Vec2::ZERO,
                cat_springs: vec![Spring::new(1.0); 5],
@@ -11306,6 +11418,20 @@ impl Default for App {
 }
 
 impl App {
+    /// 界面文案按当前语言选（主要文案中/英）
+    fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
+        if self.lang_en { en } else { zh }
+    }
+    /// 小地球切换中/英：同步绘制层全局标志、重建分类标签、持久化
+    fn toggle_language(&mut self) {
+        self.lang_en = !self.lang_en;
+        set_ui_en(self.lang_en);
+        self.rebuild_cats();
+        self.save_all_settings();
+        self.output.push(if self.lang_en {
+            "Language: English".into()
+        } else { "界面语言：中文".into() });
+    }
     /// 线程里查最新版，结果经 channel 回 UI，不卡界面、不自动下载
     fn start_update_check(&mut self) {
         if self.update_rx.is_some() { return; }
@@ -12212,7 +12338,7 @@ impl App {
     }
     /// 重建分类列表：基础大类 + 已启用扩展以新分类注入一体化列表
     fn rebuild_cats(&mut self) {
-        self.cats = categories();
+        self.cats = categories_lang(self.lang_en);
         for ext in &self.extensions {
             // 未开通开发板不可注入（即使 settings/存档里残留 id）
             if ext.available && self.enabled_extensions.contains(&ext.id) {
@@ -12229,7 +12355,8 @@ impl App {
     fn save_all_settings(&self) {
         save_settings(self.auto_update, &self.enabled_extensions,
                       &self.favorite_extensions, &self.recent_extensions,
-                      &self.ai_settings, &self.custom_extensions);
+                      &self.ai_settings, &self.custom_extensions,
+                      self.lang_en);
     }
     fn set_extension_enabled(&mut self, id: &str, on: bool) {
         // 未开通开发板：拒绝启用（将来 available=true 后自动放行）
@@ -12437,6 +12564,8 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let en = self.lang_en;
+        set_ui_en(en);
         if !self.theme_manual {
             if let Some(theme) = ctx.system_theme() {
                 self.dark = theme == egui::Theme::Dark;
@@ -12723,12 +12852,12 @@ impl eframe::App for App {
                 ui.heading("RobotBlocks");
                 ui.label(format!("v{VERSION}"));
                 if self.dirty {
-                    ui.label(egui::RichText::new("● 未保存")
+                    ui.label(egui::RichText::new(if en { "● Unsaved" } else { "● 未保存" })
                         .color(egui::Color32::from_rgb(255, 159, 10)));
                 }
                 ui.separator();
-                ui.menu_button("文件", |ui| {
-                    if ui.button("新建").clicked() {
+                ui.menu_button(if en { "File" } else { "文件" }, |ui| {
+                    if ui.button(if en { "New" } else { "新建" }).clicked() {
                         if self.dirty && !self.pending_new {
                             self.pending_new = true;
                             self.pending_hash = self.state_hash();
@@ -12745,7 +12874,7 @@ impl eframe::App for App {
                         }
                         ui.close_menu();
                     }
-                    if ui.button("打开...").clicked() {
+                    if ui.button(if en { "Open..." } else { "打开..." }).clicked() {
                         if self.dirty && !self.pending_open {
                             self.pending_open = true;
                             self.pending_hash = self.state_hash();
@@ -12769,7 +12898,7 @@ impl eframe::App for App {
                         }
                         ui.close_menu();
                     }
-                    if ui.button("保存").clicked() {
+                    if ui.button(if en { "Save" } else { "保存" }).clicked() {
                         match self.project_path.clone() {
                             Some(path) => self.save_to(path),
                             None => {
@@ -12783,7 +12912,7 @@ impl eframe::App for App {
                         }
                         ui.close_menu();
                     }
-                    if ui.button("另存为...").clicked() {
+                    if ui.button(if en { "Save As..." } else { "另存为..." }).clicked() {
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("RobotBlocks 项目", &["rblocks"])
                             .set_file_name("project.rblocks")
@@ -12793,10 +12922,15 @@ impl eframe::App for App {
                         ui.close_menu();
                     }
                     ui.separator();
-                    ui.label(if self.dirty { "状态：有未保存修改" } else { "状态：已保存" });
+                    ui.label(if self.dirty { if en { "Unsaved changes" } else { "状态：有未保存修改" } } else if en { "Saved" } else { "状态：已保存" });
                 });
-                ui.menu_button("设置", |ui| {
-                    let theme_label = if self.theme_manual {
+                ui.menu_button(if en { "Settings" } else { "设置" }, |ui| {
+                    let theme_label = if en {
+                        if self.theme_manual {
+                            if self.dark { "Dark (manual)" } else { "Light (manual)" }
+                        } else if self.dark { "Dark (system)" }
+                        else { "Light (system)" }
+                    } else if self.theme_manual {
                         if self.dark { "深色（手动）" } else { "浅色（手动）" }
                     } else if self.dark { "深色（跟随系统）" }
                     else { "浅色（跟随系统）" };
@@ -12804,29 +12938,29 @@ impl eframe::App for App {
                         self.dark = !self.dark;
                         self.theme_manual = true;
                     }
-                    if self.theme_manual && ui.button("跟随系统").clicked() {
+                    if self.theme_manual && ui.button(if en { "Follow system" } else { "跟随系统" }).clicked() {
                         self.theme_manual = false;
                     }
                     ui.separator();
-                    ui.label("目标语言");
+                    ui.label(if en { "Target language" } else { "目标语言" });
                     for lang in [TargetLang::Python, TargetLang::MicroPython] {
                         if ui.selectable_label(self.target_lang == lang, lang.name()).clicked() {
                             self.target_lang = lang;
                         }
                     }
                 });
-                ui.menu_button("串口", |ui| {
+                ui.menu_button(if en { "Serial" } else { "串口" }, |ui| {
                     if ui.checkbox(&mut self.show_serial_monitor,
-                        "串口监视窗口").changed()
+                        if en { "Serial monitor" } else { "串口监视窗口" }).changed()
                         && self.show_serial_monitor {
                         self.serial_monitor_just_opened = true;
                     }
                     ui.separator();
-                    if ui.button("刷新端口").clicked() {
+                    if ui.button(if en { "Refresh ports" } else { "刷新端口" }).clicked() {
                         self.refresh_serial_ports();
                     }
                     if self.serial_ports.is_empty() {
-                        ui.label("未检测到串口设备");
+                        ui.label(if en { "No serial device" } else { "未检测到串口设备" });
                     }
                     for port in self.serial_ports.clone() {
                         if ui.selectable_label(self.serial_selected == port, &port).clicked() {
@@ -12834,7 +12968,7 @@ impl eframe::App for App {
                         }
                     }
                     ui.separator();
-                    ui.label("波特率");
+                    ui.label(if en { "Baud rate" } else { "波特率" });
                     for baud in [9600u32, 57600, 115200, 230400, 460800, 921600] {
                         if ui.selectable_label(self.serial_baud == baud,
                             baud.to_string()).clicked() {
@@ -12843,12 +12977,12 @@ impl eframe::App for App {
                     }
                     ui.separator();
                     if self.serial_conn.is_some() {
-                        ui.label(format!("已连接 {} @ {}", self.serial_selected, self.serial_baud));
-                        if ui.button("断开").clicked() {
+                        ui.label(format!("{} {} @ {}", if en { "Connected" } else { "已连接" }, self.serial_selected, self.serial_baud));
+                        if ui.button(if en { "Disconnect" } else { "断开" }).clicked() {
                             self.serial_conn = None;
                             self.serial_msg = "串口已断开".into();
                         }
-                    } else if ui.button("连接").clicked() {
+                    } else if ui.button(if en { "Connect" } else { "连接" }).clicked() {
                         if self.serial_selected.is_empty() {
                             self.refresh_serial_ports();
                         }
@@ -12873,17 +13007,17 @@ impl eframe::App for App {
                         ui.label(&self.serial_msg);
                     }
                 });
-                ui.menu_button("关于", |ui| {
+                ui.menu_button(if en { "About" } else { "关于" }, |ui| {
                     ui.set_min_width(270.0);
                     ui.heading("RobotBlocks");
-                    ui.label(format!("当前版本：v{VERSION}"));
-                    ui.label("图形化机器人编程软件（全 Rust）");
-                    ui.label("许可证：Apache-2.0");
-                    ui.hyperlink_to("GitHub 仓库：xu020301/robot-blocks",
+                    ui.label(format!("{}: v{VERSION}", if en { "Version" } else { "当前版本" }));
+                    ui.label(if en { "Graphical robot programming (pure Rust)" } else { "图形化机器人编程软件（全 Rust）" });
+                    ui.label(if en { "License: Apache-2.0" } else { "许可证：Apache-2.0" });
+                    ui.hyperlink_to(if en { "GitHub: xu020301/robot-blocks" } else { "GitHub 仓库：xu020301/robot-blocks" },
                         "https://github.com/xu020301/robot-blocks");
                     ui.separator();
                     if ui.checkbox(&mut self.auto_update,
-                        "自动更新（启动时检查新版本）").changed() {
+                        if en { "Auto update (check on start)" } else { "自动更新（启动时检查新版本）" }).changed() {
                         self.save_all_settings();
                         if self.auto_update {
                             self.start_update_check();
@@ -12893,30 +13027,34 @@ impl eframe::App for App {
                         }
                     }
                     ui.label(egui::RichText::new(
-                        "只检查并提示，不自动下载安装")
+                        if en { "Check and notify only" } else { "只检查并提示，不自动下载安装" })
                         .size(11.0).color(ui.visuals().weak_text_color()));
-                    if ui.button("检查更新").clicked() {
+                    if ui.button(if en { "Check for updates" } else { "检查更新" }).clicked() {
                         self.start_update_check();
                     }
                     if !self.update_status.is_empty() {
                         ui.label(&self.update_status);
                     }
                 });
+                ui.separator();
+                if globe_language_button(ui, en) {
+                    self.toggle_language();
+                }
                 if let Some(i) = self.selected {
                     if i < self.canvas.len() {
                         ui.separator();
-                        if ui.button("复制积木").clicked() {
+                        if ui.button(if en { "Duplicate" } else { "复制积木" }).clicked() {
                             self.snapshot();
                             let mut copy = self.canvas[i].clone();
                             copy.x += 32.0; copy.y += 32.0;
                             self.canvas.push(copy);
                         }
-                        if ui.button("删除积木").clicked() {
+                        if ui.button(if en { "Delete block" } else { "删除积木" }).clicked() {
                             self.snapshot();
                             self.canvas.remove(i);
                             self.selected = None;
                         }
-                        ui.label(egui::RichText::new("参数：点块上输入框填值，右键/双击改运算符与重命名")
+                        ui.label(egui::RichText::new(if en { "Click a slot to fill; right-click to edit" } else { "参数：点块上输入框填值，右键/双击改运算符与重命名" })
                             .size(11.0).color(ui.visuals().weak_text_color()));
                     }
                 }
@@ -12936,20 +13074,20 @@ impl eframe::App for App {
                         }
                     }
                 }
-                if cat.name == "变量" {
+                if cat.name == "变量" || cat.name == "Variables" {
                     for name in &self.variables {
                         for b in variable_blocks(name) {
-                            if block_matches_search(&search_q, &cat.name, "变量", &b) {
-                                search_results.push((ci, cat.name.clone(), "变量".into(), b));
+                            if block_matches_search(&search_q, &cat.name, &cat.name, &b) {
+                                search_results.push((ci, cat.name.clone(), cat.name.clone(), b));
                             }
                         }
                     }
                 }
-                if cat.name == "模块" {
+                if cat.name == "模块" || cat.name == "Modules" {
                     for name in &self.modules {
                         for b in module_blocks(name) {
-                            if block_matches_search(&search_q, &cat.name, "模块", &b) {
-                                search_results.push((ci, cat.name.clone(), "模块".into(), b));
+                            if block_matches_search(&search_q, &cat.name, &cat.name, &b) {
+                                search_results.push((ci, cat.name.clone(), cat.name.clone(), b));
                             }
                         }
                     }
@@ -12967,35 +13105,38 @@ impl eframe::App for App {
           if self.right_collapsed {
             ui.add_space(6.0);
             // 窄边竖排按钮：点开恢复右侧栏
-            let btn = egui::Button::new("打\n开\n右\n侧\n栏")
+            let btn = egui::Button::new(if en { "O\np\ne\nn" } else { "打\n开\n右\n侧\n栏" })
                 .min_size(egui::vec2(26.0, 150.0));
-            if ui.add(btn).on_hover_text("展开右侧栏").clicked() {
+            if ui.add(btn).on_hover_text(if en { "Expand panel" } else { "展开右侧栏" }).clicked() {
                 self.right_collapsed = false;
             }
           } else {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.heading("搜索积木");
-                if ui.small_button("收起").on_hover_text("收缩右侧栏到边栏").clicked() {
+                ui.heading(if en { "Search blocks" } else { "搜索积木" });
+                if ui.small_button(if en { "Hide" } else { "收起" }).on_hover_text(if en { "Collapse panel" } else { "收缩右侧栏到边栏" }).clicked() {
                     self.right_collapsed = true;
                 }
             });
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.search_query)
-                    .hint_text("积木名/分类，如：如果、循环、变量")
+                    .hint_text(if en { "Block or category, e.g. if, loop" } else { "积木名/分类，如：如果、循环、变量" })
                     .desired_width(262.0));
                 if !self.search_query.is_empty()
-                    && ui.button("清空").clicked() {
+                    && ui.button(if en { "Clear" } else { "清空" }).clicked() {
                     self.search_query.clear();
                 }
             });
             if searching {
                 if search_results.is_empty() {
-                    ui.label(egui::RichText::new("无匹配积木，换个关键词试试")
+                    ui.label(egui::RichText::new(if en { "No matching blocks" } else { "无匹配积木，换个关键词试试" })
                         .size(12.0).color(ui.visuals().weak_text_color()));
                 } else {
-                    ui.label(egui::RichText::new(format!(
-                        "找到 {} 个，点击生成或拖到画布", search_results.len()))
+                    ui.label(egui::RichText::new(if en {
+                        format!("{} found, click or drag", search_results.len())
+                    } else {
+                        format!("找到 {} 个，点击生成或拖到画布", search_results.len())
+                    })
                         .size(12.0).color(ui.visuals().weak_text_color()));
                     egui::ScrollArea::vertical().id_salt("search_results")
                         .max_height(250.0).show(ui, |ui| {
@@ -13005,7 +13146,7 @@ impl eframe::App for App {
                                 ui.label(egui::RichText::new(
                                     format!("{cat_name} · {sec_title}")).size(11.0)
                                     .color(ui.visuals().weak_text_color()));
-                                if ui.small_button("定位").clicked() {
+                                if ui.small_button(if en { "Locate" } else { "定位" }).clicked() {
                                     search_locate = Some(*ci);
                                 }
                             });
@@ -13025,13 +13166,15 @@ impl eframe::App for App {
             // 各开独立面板；反向面板与模块面板页签共用同一代码框。
             ui.horizontal(|ui| {
                 if ui.button(if self.show_code_panel {
-                    "收起代码" } else { "查看代码" }).clicked() {
+                    if en { "Hide code" } else { "收起代码" }
+                } else if en { "View code" } else { "查看代码" }).clicked() {
                     self.show_code_panel = !self.show_code_panel;
                     if !self.show_code_panel { self.code_panel_rect = None; }
                 }
                 if ui.button(if self.show_reverse_panel {
-                    "收起反向" } else { "反向生成" })
-                    .on_hover_text("粘贴 Python 代码，解析生成积木")
+                    if en { "Hide" } else { "收起反向" }
+                } else if en { "From code" } else { "反向生成" })
+                    .on_hover_text(if en { "Paste Python, parse to blocks" } else { "粘贴 Python 代码，解析生成积木" })
                     .clicked() {
                     self.show_reverse_panel = !self.show_reverse_panel;
                     if !self.show_reverse_panel {
@@ -13043,22 +13186,23 @@ impl eframe::App for App {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                ui.heading("输出");
+                ui.heading(if en { "Output" } else { "输出" });
                 if ui.small_button(if self.show_output_panel {
-                    "收起" } else { "展开" }).clicked() {
+                    if en { "Hide" } else { "收起" }
+                } else if en { "Expand" } else { "展开" }).clicked() {
                     self.show_output_panel = !self.show_output_panel;
                     if !self.show_output_panel { self.output_panel_rect = None; }
                 }
-                if ui.small_button("复制全部").clicked() {
+                if ui.small_button(if en { "Copy all" } else { "复制全部" }).clicked() {
                     ctx.copy_text(self.output.join("\n"));
-                    self.copy_msg = "已复制全部输出".into();
+                    self.copy_msg = if en { "Output copied".into() } else { "已复制全部输出".into() };
                 }
                 if !self.copy_msg.is_empty() {
                     ui.label(egui::RichText::new(&self.copy_msg).size(12.0)
                         .color(egui::Color32::from_rgb(52, 199, 89)));
                 }
             });
-            ui.label(egui::RichText::new("右键某一行复制该行").size(11.0)
+            ui.label(egui::RichText::new(if en { "Right-click a line to copy" } else { "右键某一行复制该行" }).size(11.0)
                 .color(ui.visuals().weak_text_color()));
             let mut copy_line: Option<String> = None;
             // 输出框固定高度：内容再多也只在框内滚动，
@@ -13080,32 +13224,37 @@ impl eframe::App for App {
             });
             if let Some(line) = copy_line {
                 ctx.copy_text(line);
-                self.copy_msg = "已复制该行".into();
+                self.copy_msg = if en { "Line copied".into() } else { "已复制该行".into() };
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if spring_button(ui, &mut self.press_springs, "试运行", dt) {
+                if spring_button(ui, &mut self.press_springs, if en { "Run" } else { "试运行" }, dt) {
                     self.trial_run();
                 }
-                if spring_button(ui, &mut self.press_springs, "撤回", dt) {
+                if spring_button(ui, &mut self.press_springs, if en { "Undo" } else { "撤回" }, dt) {
                     self.undo();
                 }
-                if spring_button(ui, &mut self.press_springs, "重做", dt) {
+                if spring_button(ui, &mut self.press_springs, if en { "Redo" } else { "重做" }, dt) {
                     self.redo();
                 }
-                if spring_button(ui, &mut self.press_springs, "清空输出", dt) {
+                if spring_button(ui, &mut self.press_springs, if en { "Clear output" } else { "清空输出" }, dt) {
                     self.output.clear();
                 }
             });
             ui.separator();
-            ui.label("终端（系统命令）");
+            ui.label(if en { "Terminal (system commands)" } else { "终端（系统命令）" });
             // 常用快捷指令
-            let shortcuts: [(&str, &str); 8] = [
-                ("目录", "dir"), ("当前路径", "cd"), ("Cargo版本", "cargo --version"),
-                ("Rust版本", "rustc --version"), ("Git状态", "git status"),
-                ("Git同步", "git pull"), ("串口列表", "mode"),
-                ("清屏", "__clear__"),
-            ];
+            let shortcuts: [(&str, &str); 8] = if en {
+                [("Dir", "dir"), ("Path", "cd"), ("Cargo", "cargo --version"),
+                 ("Rust", "rustc --version"), ("Git status", "git status"),
+                 ("Git pull", "git pull"), ("Serial", "mode"),
+                 ("Clear", "__clear__")]
+            } else {
+                [("目录", "dir"), ("当前路径", "cd"), ("Cargo版本", "cargo --version"),
+                 ("Rust版本", "rustc --version"), ("Git状态", "git status"),
+                 ("Git同步", "git pull"), ("串口列表", "mode"),
+                 ("清屏", "__clear__")]
+            };
             let mut run_cmd: Option<String> = None;
             ui.horizontal_wrapped(|ui| {
                 for (label, cmd) in shortcuts {
@@ -13155,7 +13304,8 @@ impl eframe::App for App {
             let mut open = true;
             let code_full = self.generated_code();
             let resp = egui::Window::new(format!(
-                "代码预览（{}）", self.target_lang.name()))
+                "{} ({})", if en { "Code preview" } else { "代码预览" },
+                self.target_lang.name()))
                 .id(egui::Id::new("code_full_panel"))
                 .open(&mut open)
                 .order(egui::Order::Foreground)
@@ -13163,9 +13313,9 @@ impl eframe::App for App {
                 .min_size([320.0, 240.0])
                 .resizable(true).movable(true)
                 .show(ctx, |ui| {
-                    if ui.small_button("复制全部代码").clicked() {
+                    if ui.small_button(if en { "Copy all code" } else { "复制全部代码" }).clicked() {
                         ctx.copy_text(code_full.clone());
-                        self.copy_msg = "已复制全部代码".into();
+                        self.copy_msg = if en { "Code copied".into() } else { "已复制全部代码".into() };
                     }
                     egui::ScrollArea::both().id_salt("code_full")
                         .auto_shrink([false, false])
@@ -13187,7 +13337,7 @@ impl eframe::App for App {
         if self.show_reverse_panel {
             let mut open = true;
             let mut reverse_generate = false;
-            let resp = egui::Window::new("代码反向生成")
+            let resp = egui::Window::new(if en { "Code to blocks" } else { "代码反向生成" })
                 .id(egui::Id::new("code_reverse_panel"))
                 .open(&mut open)
                 .order(egui::Order::Foreground)
@@ -13196,21 +13346,22 @@ impl eframe::App for App {
                 .resizable(true).movable(true)
                 .show(ctx, |ui| {
                     ui.label(egui::RichText::new(
-                        "粘贴 Python 代码，真解析生成积木链（全有或全无，超出范围报行号）。")
+                        if en { "Paste Python code to parse into blocks." }
+                        else { "粘贴 Python 代码，真解析生成积木链（全有或全无，超出范围报行号）。" })
                         .size(12.0).color(ui.visuals().weak_text_color()));
                     // 按钮顶部常驻：代码再长也顶不走「解析并生成积木」，
                     // 代码框只占剩余高度并在框内滚动。
                     ui.horizontal(|ui| {
-                        if ui.button("填入示例").clicked() {
+                        if ui.button(if en { "Example" } else { "填入示例" }).clicked() {
                             self.code_reverse_input =
                                 CODE_REVERSE_EXAMPLE.into();
                             self.code_reverse_msg.clear();
                         }
-                        if ui.button("清空").clicked() {
+                        if ui.button(if en { "Clear" } else { "清空" }).clicked() {
                             self.code_reverse_input.clear();
                             self.code_reverse_msg.clear();
                         }
-                        if ui.button("解析并生成积木").clicked() {
+                        if ui.button(if en { "Parse to blocks" } else { "解析并生成积木" }).clicked() {
                             reverse_generate = true;
                         }
                     });
@@ -13246,7 +13397,7 @@ impl eframe::App for App {
                                 .max(ui.available_width());
                             ui.add(egui::TextEdit::multiline(
                                 &mut self.code_reverse_input)
-                                .hint_text("粘贴 Python 代码，如 print(1 + 2)")
+                                .hint_text(if en { "Paste Python, e.g. print(1 + 2)" } else { "粘贴 Python 代码，如 print(1 + 2)" })
                                 .font(egui::TextStyle::Monospace)
                                 .desired_rows(rows)
                                 .desired_width(code_w));
@@ -13268,7 +13419,7 @@ impl eframe::App for App {
         if self.show_output_panel {
             let mut open = true;
             let mut copy_line_full: Option<String> = None;
-            let resp = egui::Window::new("输出")
+            let resp = egui::Window::new(if en { "Output" } else { "输出" })
                 .id(egui::Id::new("output_full_panel"))
                 .open(&mut open)
                 .order(egui::Order::Foreground)
@@ -13277,11 +13428,11 @@ impl eframe::App for App {
                 .resizable(true).movable(true)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.small_button("复制全部").clicked() {
+                        if ui.small_button(if en { "Copy all" } else { "复制全部" }).clicked() {
                             ctx.copy_text(self.output.join("\n"));
-                            self.copy_msg = "已复制全部输出".into();
+                            self.copy_msg = if en { "Output copied".into() } else { "已复制全部输出".into() };
                         }
-                        ui.label(egui::RichText::new("右键某一行复制该行")
+                        ui.label(egui::RichText::new(if en { "Right-click a line to copy" } else { "右键某一行复制该行" })
                             .size(11.0).color(ui.visuals().weak_text_color()));
                         if !self.copy_msg.is_empty() {
                             ui.label(egui::RichText::new(&self.copy_msg)
@@ -13304,7 +13455,7 @@ impl eframe::App for App {
                 });
             if let Some(line) = copy_line_full {
                 ctx.copy_text(line);
-                self.copy_msg = "已复制该行".into();
+                self.copy_msg = if en { "Line copied".into() } else { "已复制该行".into() };
             }
             if let Some(resp) = resp {
                 self.output_panel_rect = Some(resp.response.rect);
@@ -13343,7 +13494,7 @@ impl eframe::App for App {
         if self.show_serial_monitor
             && (self.serial_conn.is_some() || !self.serial_log.is_empty()) {
             let mut serial_open = true;
-            let serial_resp = egui::Window::new("串口监视")
+            let serial_resp = egui::Window::new(if en { "Serial monitor" } else { "串口监视" })
                 .open(&mut serial_open)
                 .default_width(360.0).show(ctx, |ui| {
                 ui.label(format!("{} @ {}", self.serial_selected, self.serial_baud));
@@ -13353,7 +13504,7 @@ impl eframe::App for App {
                     });
                 ui.horizontal(|ui| {
                     let resp = ui.text_edit_singleline(&mut self.serial_send);
-                    let send = ui.button("发送").clicked()
+                    let send = ui.button(if en { "Send" } else { "发送" }).clicked()
                         || (resp.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                     if send {
@@ -13368,7 +13519,7 @@ impl eframe::App for App {
                             self.serial_msg = "串口未连接".into();
                         }
                     }
-                    if ui.button("清空").clicked() { self.serial_log.clear(); }
+                    if ui.button(if en { "Clear" } else { "清空" }).clicked() { self.serial_log.clear(); }
                 });
             });
             if let Some(resp) = serial_resp {
@@ -13516,9 +13667,10 @@ impl eframe::App for App {
                     }
                     ui.separator();
                     if sections.is_empty() && cat_name != "变量"
-                        && cat_name != "模块" {
+                        && cat_name != "Variables" && cat_name != "模块"
+                        && cat_name != "Modules" {
                         ui.add_space(6.0);
-                        ui.label("暂无功能");
+                        ui.label(if en { "No blocks yet" } else { "暂无功能" });
                     }
                     for (title, blocks) in sections {
                         section_header(ui, title);
@@ -13533,13 +13685,13 @@ impl eframe::App for App {
                             bi += 1;
                         }
                     }
-                    if cat_name == "变量" {
-                        section_header(ui, "变量");
+                    if cat_name == "变量" || cat_name == "Variables" {
+                        section_header(ui, cat_name);
                         ui.horizontal(|ui| {
                             let resp = ui.add(egui::TextEdit::singleline(
                                 &mut self.new_var_input)
-                                .hint_text("变量名").desired_width(110.0));
-                            if ui.button("新建变量").clicked() { create_var = true; }
+                                .hint_text(if en { "Name" } else { "变量名" }).desired_width(110.0));
+                            if ui.button(if en { "New variable" } else { "新建变量" }).clicked() { create_var = true; }
                             if resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 create_var = true;
@@ -13552,7 +13704,7 @@ impl eframe::App for App {
                         for name in &variables {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(name).strong());
-                                if ui.small_button("删除").clicked() {
+                                if ui.small_button(if en { "Delete" } else { "删除" }).clicked() {
                                     delete_var = Some(name.clone());
                                 }
                             });
@@ -13568,16 +13720,17 @@ impl eframe::App for App {
                             }
                         }
                     }
-                    if cat_name == "模块" {
-                        section_header(ui, "模块");
+                    if cat_name == "模块" || cat_name == "Modules" {
+                        section_header(ui, cat_name);
                         ui.label(egui::RichText::new(
-                            "创建模块后把积木拖进定义块打包，再用调用块直接调用")
+                            if en { "Create a module, pack blocks into its define block, then call it" }
+                            else { "创建模块后把积木拖进定义块打包，再用调用块直接调用" })
                             .size(11.0).color(ui.visuals().weak_text_color()));
                         ui.horizontal(|ui| {
                             let resp = ui.add(egui::TextEdit::singleline(
                                 &mut self.new_module_input)
-                                .hint_text("模块名").desired_width(110.0));
-                            if ui.button("创建模块").clicked() { create_module = true; }
+                                .hint_text(if en { "Name" } else { "模块名" }).desired_width(110.0));
+                            if ui.button(if en { "Create module" } else { "创建模块" }).clicked() { create_module = true; }
                             if resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 create_module = true;
@@ -13590,7 +13743,7 @@ impl eframe::App for App {
                         for name in &modules {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(name).strong());
-                                if ui.small_button("删除").clicked() {
+                                if ui.small_button(if en { "Delete" } else { "删除" }).clicked() {
                                     delete_module = Some(name.clone());
                                 }
                             });
@@ -13779,7 +13932,7 @@ impl eframe::App for App {
             let panel_fixed = ext_panel_fixed_size(
                 panel_size, self.ext_panel_chrome);
             let mut blank_rects: Vec<egui::Rect> = Vec::new();
-            let win_resp = egui::Window::new("模块面板").open(&mut open)
+            let win_resp = egui::Window::new(if en { "Modules" } else { "模块面板" }).open(&mut open)
                 .order(egui::Order::Foreground)
                 .movable(false)
                 .constrain(false) // 自管钳制；egui 默认屏幕钳制会让上下拖动差一截
@@ -13814,9 +13967,9 @@ impl eframe::App for App {
                             2.2, bar_colour);
                     }
                     ui.horizontal(|ui| {
-                        for (tab, label) in [("modules", "模块面板"),
-                                             ("ai_config", "AI 助手配置"),
-                                             ("code", "代码反向生成")] {
+                        for (tab, label) in [("modules", if en { "Modules" } else { "模块面板" }),
+                                             ("ai_config", if en { "AI settings" } else { "AI 助手配置" }),
+                                             ("code", if en { "Code to blocks" } else { "代码反向生成" })] {
                             let selected = self.ext_tab == tab;
                             if ui.add_sized([132.0, 30.0],
                                 egui::Button::new(label)
@@ -13830,7 +13983,7 @@ impl eframe::App for App {
                     // 配置保留在「AI 助手配置」页签。
                     ui.horizontal_wrapped(|ui| {
                         if ui.checkbox(&mut self.ai_settings.assistant_on,
-                                       "启动 AI 助手").changed() {
+                                       if en { "Enable AI assistant" } else { "启动 AI 助手" }).changed() {
                             if !self.ai_settings.assistant_on {
                                 self.show_ai_assistant = false;
                             }
@@ -13847,11 +14000,11 @@ impl eframe::App for App {
                     blank_rects.push(ui.separator().rect);
                     if self.ext_tab == "modules" {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("搜索");
+                        ui.label(if en { "Search" } else { "搜索" });
                         ui.add(egui::TextEdit::singleline(&mut self.ext_search)
                             .hint_text("开发板/积木名，如 OpenMV、K230、ESP32、灯")
                             .desired_width((ui.available_width() - 330.0).clamp(140.0, 320.0)));
-                        if ui.button("清空").clicked() {
+                        if ui.button(if en { "Clear" } else { "清空" }).clicked() {
                             self.ext_search.clear();
                         }
                         ui.label(egui::RichText::new(format!(
@@ -13878,12 +14031,12 @@ impl eframe::App for App {
                     }
                     blank_rects.push(ui.separator().rect);
                     if self.ext_tab == "ai_config" {
-                        ui.label(egui::RichText::new("AI 助手配置").strong().size(16.0));
+                        ui.label(egui::RichText::new(if en { "AI settings" } else { "AI 助手配置" }).strong().size(16.0));
                         ui.label(egui::RichText::new(
                             "服务商、模型、API Key、连通测试与助教人格（SOUL）都在这里配置；启动开关在本面板上方，默认关闭。开启后悬浮 AI 助手只识别终端输出并匹配常见问题；AI 生成代码也在本页签，直接调用这里配置的 API，生成后写入代码反向框。")
                             .size(12.0).color(ui.visuals().weak_text_color()));
                         ui.horizontal(|ui| {
-                            ui.strong("AI 生成代码");
+                            ui.strong(if en { "AI generate code" } else { "AI 生成代码" });
                             ui.label(egui::RichText::new(
                                 if self.ai_settings.assistant_on {
                                     "描述需求，生成后自动写入代码反向框"
@@ -13928,23 +14081,23 @@ impl eframe::App for App {
                                 self.ai_config_ui(ui, w);
                             });
                     } else if self.ext_tab == "code" {
-                        ui.label(egui::RichText::new("代码反向生成积木").strong().size(16.0));
+                        ui.label(egui::RichText::new(if en { "Code to blocks" } else { "代码反向生成积木" }).strong().size(16.0));
                         ui.label(egui::RichText::new(
                             "粘贴 Python 代码。真解析生成积木链（全有或全无）。支持 print 多参数/赋值与下标切片赋值/解包交换/if-elif-else/for/while/def+return/列表推导/enumerate/zip/切片/幂整除/字典/字符串方法/try 等常见写法；超出范围报行号且不生成半截链。")
                             .size(12.0).color(ui.visuals().weak_text_color()));
                         // 按钮顶部常驻：长代码只在下方框内滚动，
                         // 顶不走「解析并生成积木」。
                         ui.horizontal(|ui| {
-                            if ui.button("填入示例").clicked() {
+                            if ui.button(if en { "Example" } else { "填入示例" }).clicked() {
                                 self.code_reverse_input =
                                     CODE_REVERSE_EXAMPLE.into();
                                 self.code_reverse_msg.clear();
                             }
-                            if ui.button("清空").clicked() {
+                            if ui.button(if en { "Clear" } else { "清空" }).clicked() {
                                 self.code_reverse_input.clear();
                                 self.code_reverse_msg.clear();
                             }
-                            if ui.button("解析并生成积木").clicked() {
+                            if ui.button(if en { "Parse to blocks" } else { "解析并生成积木" }).clicked() {
                                 code_reverse_generate = true;
                             }
                         });
@@ -13978,7 +14131,7 @@ impl eframe::App for App {
                                     .max(ui.available_width());
                                 ui.add(egui::TextEdit::multiline(
                                     &mut self.code_reverse_input)
-                                    .hint_text("粘贴 Python 代码，如 print(1 + 2)")
+                                    .hint_text(if en { "Paste Python, e.g. print(1 + 2)" } else { "粘贴 Python 代码，如 print(1 + 2)" })
                                     .font(egui::TextStyle::Monospace)
                                     .desired_rows(rows)
                                     .desired_width(code_w));
@@ -14318,7 +14471,7 @@ impl eframe::App for App {
                                 255, 59, 48, 46));
                         fg.text(egui::pos2(canvas_rect.min.x / 2.0,
                                 canvas_rect.center().y),
-                            egui::Align2::CENTER_CENTER, "松手删除",
+                            egui::Align2::CENTER_CENTER, if en { "Release to delete" } else { "松手删除" },
                             egui::FontId::proportional(20.0),
                             egui::Color32::from_rgb(255, 59, 48));
                     }
@@ -14332,12 +14485,12 @@ impl eframe::App for App {
             let trash_alpha = if near_trash { 130 } else { 45 };
             painter.rect_filled(trash_rect, 14.0,
                 egui::Color32::from_rgba_unmultiplied(255, 59, 48, trash_alpha));
-            painter.text(trash_rect.center(), egui::Align2::CENTER_CENTER, "删除",
+            painter.text(trash_rect.center(), egui::Align2::CENTER_CENTER, if en { "Delete" } else { "删除" },
                 egui::FontId::proportional(20.0), egui::Color32::WHITE);
             // 缩放按钮：删除区左侧
             let zb_y = canvas_rect.bottom() - 68.0;
             let mut zb_x = canvas_rect.right() - 68.0 - 8.0 - 54.0;
-            for label in ["复位", "-", "+"] {
+            for label in [if en { "Reset" } else { "复位" }, "-", "+"] {
                 let rect = egui::Rect::from_min_size(egui::pos2(zb_x, zb_y), egui::vec2(54.0, 54.0));
                 let resp = ui.interact(rect, ui.id().with(("zoom_btn", label)), egui::Sense::click());
                 let alpha = if resp.hovered() { 90 } else { 45 };
@@ -14357,7 +14510,7 @@ impl eframe::App for App {
                         _ => { self.zoom = 1.0;
                                self.pan = reset_view_pan(canvas_rect, &self.canvas); }
                     }
-                    if label != "复位" {
+                    if label != "复位" && label != "Reset" {
                         self.pan = center - canvas_rect.min - before * self.zoom;
                     }
                 }
@@ -14958,7 +15111,7 @@ impl eframe::App for App {
                             }
                             ui.separator();
                             let btn = ui.add_sized([menu_w, 26.0],
-                                egui::Button::new("复制积木"));
+                                egui::Button::new(if en { "Duplicate" } else { "复制积木" }));
                             interactive.push(btn.rect);
                             if btn.clicked() {
                                 menu_action = Some(MenuAction::Copy);
@@ -14966,8 +15119,9 @@ impl eframe::App for App {
                             }
                             let btn = ui.add_sized([menu_w, 26.0],
                                 egui::Button::new(if path.is_empty() {
-                                    "删除积木"
-                                } else { "删除此块及后续" }));
+                                    if en { "Delete block" } else { "删除积木" }
+                                } else if en { "Delete this and below" }
+                                else { "删除此块及后续" }));
                             interactive.push(btn.rect);
                             if btn.clicked() {
                                 menu_action = Some(MenuAction::Delete);
@@ -14975,7 +15129,7 @@ impl eframe::App for App {
                             }
                             let detach_btn = if !path.is_empty() {
                                 let b = ui.add_sized([menu_w, 26.0],
-                                    egui::Button::new("拆卸/分离"));
+                                    egui::Button::new(if en { "Detach" } else { "拆卸/分离" }));
                                 interactive.push(b.rect);
                                 Some(b)
                             } else { None };
@@ -14994,12 +15148,12 @@ impl eframe::App for App {
                                 });
                             if let Some((old_name, _)) = &rename_target {
                                 ui.separator();
-                                ui.label(format!("重命名 {old_name} 为:"));
+                                ui.label(if en { format!("Rename {old_name} to:") } else { format!("重命名 {old_name} 为:") });
                                 let te = ui.add(egui::TextEdit::singleline(
                                     &mut self.rename_input).desired_width(menu_w - 12.0));
                                 interactive.push(te.rect);
                                 let apply_btn = ui.add_sized([menu_w, 26.0],
-                                    egui::Button::new("应用重命名"));
+                                    egui::Button::new(if en { "Apply rename" } else { "应用重命名" }));
                                 interactive.push(apply_btn.rect);
                                 if apply_btn.clicked() {
                                     menu_action = Some(MenuAction::Rename);
@@ -15008,14 +15162,14 @@ impl eframe::App for App {
                             }
                             if has_param {
                                 ui.separator();
-                                ui.label("参数编辑");
+                                ui.label(if en { "Parameters" } else { "参数编辑" });
                                 if let Some(b) = self.canvas[head].get_mut_path(&path) {
                                     if b.is_binary_expr() {
-                                        ui.label("左值:");
+                                        ui.label(if en { "Left:" } else { "左值:" });
                                         if let Some(name) = &embedded_input {
-                                            ui.label(format!("已嵌入：{name}"));
+                                            ui.label(if en { format!("Embedded: {name}") } else { format!("已嵌入：{name}") });
                                             let db = ui.add_sized([menu_w, 26.0],
-                                                egui::Button::new("拆卸左值嵌入"));
+                                                egui::Button::new(if en { "Detach left" } else { "拆卸左值嵌入" }));
                                             interactive.push(db.rect);
                                             if db.clicked() {
                                                 menu_action =
@@ -15035,7 +15189,7 @@ impl eframe::App for App {
                                             _ => &[],
                                         };
                                         if op_options.is_empty() {
-                                            ui.label(format!("运算符: {}", b.op_display()));
+                                            ui.label(if en { format!("Operator: {}", b.op_display()) } else { format!("运算符: {}", b.op_display()) });
                                         } else {
                                             let cur_op = if b.kind == "compare" {
                                                 b.cmp_op().to_string()
@@ -15049,11 +15203,11 @@ impl eframe::App for App {
                                                 b.value = op;
                                             }
                                         }
-                                        ui.label("右值:");
+                                        ui.label(if en { "Right:" } else { "右值:" });
                                         if let Some(name) = &embedded_input2 {
-                                            ui.label(format!("已嵌入：{name}"));
+                                            ui.label(if en { format!("Embedded: {name}") } else { format!("已嵌入：{name}") });
                                             let db = ui.add_sized([menu_w, 26.0],
-                                                egui::Button::new("拆卸右值嵌入"));
+                                                egui::Button::new(if en { "Detach right" } else { "拆卸右值嵌入" }));
                                             interactive.push(db.rect);
                                             if db.clicked() {
                                                 menu_action =
@@ -15083,11 +15237,11 @@ impl eframe::App for App {
                                                 b.value = op;
                                             }
                                         }
-                                        ui.label("操作数:");
+                                        ui.label(if en { "Operand:" } else { "操作数:" });
                                         if let Some(name) = &embedded_input {
-                                            ui.label(format!("已嵌入：{name}"));
+                                            ui.label(if en { format!("Embedded: {name}") } else { format!("已嵌入：{name}") });
                                             let db = ui.add_sized([menu_w, 26.0],
-                                                egui::Button::new("拆卸嵌入"));
+                                                egui::Button::new(if en { "Detach embedded" } else { "拆卸嵌入" }));
                                             interactive.push(db.rect);
                                             if db.clicked() {
                                                 menu_action =
@@ -15106,11 +15260,11 @@ impl eframe::App for App {
                                         let te = ui.add(egui::TextEdit::singleline(
                                             &mut b.left_text).desired_width(menu_w - 12.0));
                                         interactive.push(te.rect);
-                                        ui.label("参数:");
+                                        ui.label(if en { "Parameter:" } else { "参数:" });
                                         if let Some(name) = &embedded_input {
-                                            ui.label(format!("已嵌入：{name}"));
+                                            ui.label(if en { format!("Embedded: {name}") } else { format!("已嵌入：{name}") });
                                             let db = ui.add_sized([menu_w, 26.0],
-                                                egui::Button::new("拆卸嵌入"));
+                                                egui::Button::new(if en { "Detach embedded" } else { "拆卸嵌入" }));
                                             interactive.push(db.rect);
                                             if db.clicked() {
                                                 menu_action =
@@ -15124,9 +15278,9 @@ impl eframe::App for App {
                                         }
                                     } else if let Some(name) = &embedded_input {
                                         // 条件槽/语句参数槽已嵌入：只显示元素+拆卸
-                                        ui.label(format!("已嵌入：{name}"));
+                                        ui.label(if en { format!("Embedded: {name}") } else { format!("已嵌入：{name}") });
                                         let db = ui.add_sized([menu_w, 26.0],
-                                            egui::Button::new("拆卸嵌入"));
+                                            egui::Button::new(if en { "Detach embedded" } else { "拆卸嵌入" }));
                                         interactive.push(db.rect);
                                         if db.clicked() {
                                             menu_action =
@@ -15343,36 +15497,40 @@ impl eframe::App for App {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(170.0);
                         if ui.add_enabled(!self.undo_stack.is_empty(),
-                            egui::Button::new("撤销")).clicked() {
+                            egui::Button::new(if en { "Undo" } else { "撤销" })).clicked() {
                             ws_action = Some(WsAction::Undo);
                             close = true;
                         }
                         if ui.add_enabled(!self.redo_stack.is_empty(),
-                            egui::Button::new("重做")).clicked() {
+                            egui::Button::new(if en { "Redo" } else { "重做" })).clicked() {
                             ws_action = Some(WsAction::Redo);
                             close = true;
                         }
                         ui.separator();
                         if ui.add_enabled(count > 0,
-                            egui::Button::new("整理积木")).clicked() {
+                            egui::Button::new(if en { "Clean up" } else { "整理积木" })).clicked() {
                             ws_action = Some(WsAction::CleanUp);
                             close = true;
                         }
                         if self.confirm_delete_all {
-                            ui.label(egui::RichText::new(format!(
-                                "确定删除全部 {count} 条积木链？"))
+                            ui.label(egui::RichText::new(if en {
+                                format!("Delete all {count} chains?")
+                            } else {
+                                format!("确定删除全部 {count} 条积木链？")
+                            }))
                                 .color(egui::Color32::from_rgb(255, 59, 48)));
                             ui.horizontal(|ui| {
-                                if ui.button("确定删除").clicked() {
+                                if ui.button(if en { "Delete" } else { "确定删除" }).clicked() {
                                     ws_action = Some(WsAction::DeleteAll);
                                     close = true;
                                 }
-                                if ui.button("取消").clicked() {
+                                if ui.button(if en { "Cancel" } else { "取消" }).clicked() {
                                     self.confirm_delete_all = false;
                                 }
                             });
                         } else if ui.add_enabled(count > 0, egui::Button::new(
-                            format!("删除全部（{count} 条链）"))).clicked() {
+                            if en { format!("Delete all ({count})") }
+                            else { format!("删除全部（{count} 条链）") })).clicked() {
                             self.confirm_delete_all = true; // 先确认，不直接删
                         }
                     });
@@ -15640,6 +15798,11 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1320.0, 820.0])
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: include_bytes!("../assets/icon-64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            }))
             .with_title("RobotBlocks - 图形化机器人编程"),
         ..Default::default()
     };
@@ -17300,6 +17463,22 @@ mod tests {
         let pan = reset_view_pan(canvas, &blocks);
         // zoom=1 时几何中心的屏幕坐标应正好是画布中心
         assert_eq!(canvas.min + pan + center.to_vec2(), canvas.center());
+    }
+
+    #[test]
+    fn ui_language_english_categories() {
+        let en_cats = categories_lang(true);
+        let names: Vec<&str> = en_cats.iter()
+            .map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Hardware", "Sensing", "Logic", "Loops",
+                           "Math", "Data", "Variables", "Modules"]);
+        // kind/value 内部值不变：逻辑与 value 仍存中文
+        let logic_op = &en_cats[2].sections[2].blocks[0];
+        assert_eq!(logic_op.kind, "logic_op");
+        assert_eq!(logic_op.value, "与");
+        assert_eq!(variable_blocks_lang("A", true)[0].label, "set A to");
+        assert_eq!(module_blocks_lang("run", true)[0].label, "define run");
+        assert_eq!(categories_lang(false)[2].name, "逻辑");
     }
 
     #[test]
