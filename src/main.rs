@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.75
+//! RobotBlocks 全 Rust 原生版 v0.76
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 const VERSION: &str = "0.71";
+/// 代码反向生成示例：模块面板页签与右侧快速面板共用同一份
+const CODE_REVERSE_EXAMPLE: &str =
+    "total = 0\nfor i in range(5):\n    total += i\nif total >= 10:\n    print(total)\nelse:\n    print(\"small\")\n";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -27,6 +30,7 @@ const EMBED_SCALE: f32 = (EXPR_H - 6.0) / EXPR_H;
 /// 试运行控制流信号：break/continue 穿透嵌套传到最近循环
 #[derive(Clone, PartialEq, Debug)]
 enum Value { Num(f64), Bool(bool), Str(String), List(Vec<Value>),
+             Tuple(Vec<Value>), Set(Vec<Value>),
              Dict(Vec<(Value, Value)>), None }
 impl Value {
     fn as_num(&self) -> Option<f64> {
@@ -41,6 +45,18 @@ impl Value {
             Value::Str(t) => t.clone(),
             Value::List(items) => format!("[{}]",
                 items.iter().map(|v| v.display()).collect::<Vec<_>>().join(", ")),
+            Value::Tuple(items) => if items.len() == 1 {
+                format!("({},)", items[0].display())
+            } else {
+                format!("({})", items.iter().map(|v| v.display())
+                    .collect::<Vec<_>>().join(", "))
+            },
+            Value::Set(items) => if items.is_empty() {
+                "set()".into()
+            } else {
+                format!("{{{}}}", items.iter().map(|v| v.display())
+                    .collect::<Vec<_>>().join(", "))
+            },
             Value::Dict(pairs) => format!("{{{}}}",
                 pairs.iter().map(|(k, v)| format!("{}: {}",
                     match k { Value::Str(t) => format!("'{t}'"),
@@ -143,6 +159,8 @@ impl Block {
             format!("range({})", self.value)
         } else if self.kind == "py_zip" {
             format!("zip({})", self.value)
+        } else if self.kind == "tuple_create" {
+            format!("({})", self.value)
         } else if self.kind == "list_create" {
             format!("[{}]", self.value)
         } else if self.kind == "text" {
@@ -167,7 +185,7 @@ impl Block {
         }
         match self.kind.as_str() {
             "repeat" | "if" | "if_else" | "elif" | "while" | "repeat_until" | "for_each"
-            | "module_def" | "py_try" => Shape::CBlock,
+            | "module_def" | "py_try" | "py_with" => Shape::CBlock,
             "math_number" | "var_get" | "compare" | "ultrasonic" | "line_sensor"
             | "light_sensor" | "button_sensor" | "logic_and" | "logic_or"
             | "logic_op" | "logic_not" | "logic_true" | "logic_false" | "logic_bool"
@@ -179,8 +197,8 @@ impl Block {
             | "math_round"
             | "module_call_expr" | "list_slice" | "list_comp" | "enumerate"
             | "py_convert" | "py_builtin" | "py_method" | "py_ternary"
-            | "py_zip" | "py_range" | "dict_create" | "dict_comp"
-            | "py_none" | "py_walrus" | "py_map"
+            | "py_zip" | "py_range" | "dict_create" | "dict_comp" | "tuple_create"
+            | "py_none" | "py_walrus" | "py_map" | "py_open"
                 => Shape::Expr,
             _ => Shape::Statement,
         }
@@ -200,6 +218,12 @@ impl Block {
     }
     /// 帽子入口块：顶部圆弧、无上接口，只能作脚本入口
     fn is_hat(&self) -> bool { self.kind == "program_start" }
+    /// 帽子外型：程序开始与模块定义同属帽子类型（顶部圆顶、无上凹口）。
+    /// 定义仍是 C 形带腔（腔内装打包积木），但独立成链、不参与普通吸附；
+    /// is_hat 只认程序开始，避免定义被当入口执行/生成 HatNext 目标。
+    fn is_hat_shape(&self) -> bool {
+        matches!(self.kind.as_str(), "program_start" | "module_def")
+    }
     /// 双槽表达式：左框 | 运算符 | 右框（比较/逻辑与或/四则运算共用布局）
     fn is_binary_expr(&self) -> bool {
         matches!(self.kind.as_str(), "compare" | "logic_and" | "logic_or"
@@ -550,8 +574,37 @@ impl Block {
                         } else {
                             format!("enumerate({inner}, {})", self.value.trim())
                         },
-                        "py_convert" | "py_builtin" =>
-                            format!("{}({inner})", self.value.trim()),
+                        "py_convert" | "py_builtin" => {
+                            let v = self.value.trim();
+                            if let Some(ty) = v.strip_prefix("isinstance:") {
+                                format!("isinstance({inner}, {ty})")
+                            } else if v == "format" {
+                                format!("format({inner}, {})",
+                                        self.right_text.trim())
+                            } else if v == "sorted:rev" {
+                                format!("sorted({inner}, reverse=True)")
+                            } else if v == "json_dumps" {
+                                format!("json.dumps({inner})")
+                            } else if v == "json_loads" {
+                                format!("json.loads({inner})")
+                            } else if v == "os_exists" {
+                                format!("os.path.exists({inner})")
+                            } else if v == "os_listdir" {
+                                "os.listdir()".into()
+                            } else if v == "os_getcwd" {
+                                "os.getcwd()".into()
+                            } else if v == "random_choice" {
+                                format!("random.choice({inner})")
+                            } else if v == "counter" {
+                                format!("Counter({inner})")
+                            } else if v == "sum"
+                                && !self.right_text.trim().is_empty() {
+                                format!("sum({inner}, {})",
+                                        self.right_text.trim())
+                            } else {
+                                format!("{v}({inner})")
+                            }
+                        }
                         "py_method" => if self.value.trim() == "round2" {
                             format!("round({inner}, {})", self.right_text.trim())
                         } else if self.right_text.trim().is_empty() {
@@ -602,6 +655,12 @@ impl Block {
                 self.input.as_ref().map(|e| e.expr_code())
                     .unwrap_or_else(|| self.right_text.clone())),
             "py_range" => format!("range({})", self.value.trim()),
+            "py_open" => format!("open({})", self.value.trim()),
+            "tuple_create" => if self.value.trim().is_empty() {
+                "()".into()
+            } else if split_args(self.value.trim()).len() == 1 {
+                format!("({},)", self.value.trim().trim_end_matches(','))
+            } else { format!("({})", self.value.trim()) },
             "list_create" => format!("[{}]", self.value.trim()),
             "text" => format!("{:?}", self.value),
             "input" => format!("input({:?})", self.value),
@@ -695,10 +754,23 @@ impl Block {
                     Some(b) => b.code(indent + 1),
                     None => format!("{}pass\n", "  ".repeat(indent + 1)),
                 };
+                if !self.right_text.trim().is_empty() {
+                    for line in self.right_text.lines() {
+                        out += &format!("{pad}{line}\n");
+                    }
+                }
+                if let Some(els) = &self.input2 {
+                    out += &format!("{pad}else:\n");
+                    out += &els.code(indent + 1);
+                }
                 if let Some(fin) = &self.input {
                     out += &format!("{pad}finally:\n");
                     out += &fin.code(indent + 1);
                 }
+            }
+            "py_with" => {
+                out += &format!("{pad}with {}:\n", self.value.trim());
+                out += &self.body_code(indent);
             }
             "module_def" => {
                 out += &format!("{pad}def {}({}):\n", self.var(), self.value.trim());
@@ -737,9 +809,16 @@ impl Block {
                     "list_append" => format!("{}.append({p})",
                         if self.left_text.trim().is_empty() { "None" }
                         else { self.left_text.trim() }),
-                    "py_assert" => format!("assert {p}"),
+                    "py_assert" => if self.right_text.trim().is_empty() {
+                        format!("assert {p}")
+                    } else {
+                        format!("assert {p}, {}", self.right_text.trim())
+                    },
                     "py_del" => format!("del {}", self.left_text.trim()),
-                    "py_raise" => format!("raise Exception({p})"),
+                    "py_raise" => format!("raise {}({p})",
+                        if self.left_text.trim().is_empty() {
+                            "Exception"
+                        } else { self.left_text.trim() }),
                     "break" => "break".into(),
                     "continue" => "continue".into(),
                     _ if ext_block_def(&self.kind).is_some() => {
@@ -878,6 +957,39 @@ impl Block {
                         _ => {}
                     }
                 }
+                // 元组拼接/重复、集合运算、字符串 % 格式化
+                match (self.op_display(), &l, &r) {
+                    ("+", Value::Tuple(a), Value::Tuple(b)) => {
+                        let mut v = a.clone(); v.extend(b.clone());
+                        return Ok(Value::Tuple(v));
+                    }
+                    ("*", Value::Tuple(a), Value::Num(n))
+                    | ("*", Value::Num(n), Value::Tuple(a)) => {
+                        let mut v = Vec::new();
+                        for _ in 0..(*n as i64).max(0) { v.extend(a.clone()); }
+                        return Ok(Value::Tuple(v));
+                    }
+                    ("|", Value::Set(a), Value::Set(b)) => {
+                        let mut v = a.clone();
+                        for x in b { if !v.contains(x) { v.push(x.clone()); } }
+                        return Ok(Value::Set(v));
+                    }
+                    ("&", Value::Set(a), Value::Set(b)) =>
+                        return Ok(Value::Set(a.iter()
+                            .filter(|x| b.contains(x)).cloned().collect())),
+                    ("-", Value::Set(a), Value::Set(b)) =>
+                        return Ok(Value::Set(a.iter()
+                            .filter(|x| !b.contains(x)).cloned().collect())),
+                    ("^", Value::Set(a), Value::Set(b)) => {
+                        let mut v: Vec<Value> = a.iter()
+                            .filter(|x| !b.contains(x)).cloned().collect();
+                        v.extend(b.iter().filter(|x| !a.contains(x)).cloned());
+                        return Ok(Value::Set(v));
+                    }
+                    ("%", Value::Str(fmt), _) =>
+                        return py_percent_format(fmt, &r),
+                    _ => {}
+                }
                 let (a, b) = (l.as_num(), r.as_num());
                 let (a, b) = match (a, b) {
                     (Some(a), Some(b)) => (a, b),
@@ -943,7 +1055,9 @@ impl Block {
             "text_len" => {
                 match self.eval_operand(vars, out, modules, depth)? {
                     Value::Str(t) => Ok(Value::Num(t.chars().count() as f64)),
-                    Value::List(items) => Ok(Value::Num(items.len() as f64)),
+                    Value::List(items) | Value::Tuple(items)
+                    | Value::Set(items) =>
+                        Ok(Value::Num(items.len() as f64)),
                     v => Ok(Value::Num(v.display().chars().count() as f64)),
                 }
             }
@@ -973,9 +1087,15 @@ impl Block {
                 } else { Vec::new() };
                 Ok(Value::List(items))
             }
-            "list_create" => {
+            "list_create" | "tuple_create" => {
                 let mut items = Vec::new();
                 for part in split_args(&self.value) {
+                    if let Some(star) = part.trim().strip_prefix('*') {
+                        let v = py_expr(star.trim(), 0)?
+                            .eval_expr(vars, out, modules, depth)?;
+                        items.extend(py_iter_items(v)?);
+                        continue;
+                    }
                     // 元素可为任意表达式（嵌套列表/运算/调用），简单值走原路
                     let v = match py_expr(&part, 0) {
                         Ok(b) => b.eval_expr(vars, out, modules, depth)?,
@@ -983,7 +1103,9 @@ impl Block {
                     };
                     items.push(v);
                 }
-                Ok(Value::List(items))
+                if self.kind == "tuple_create" {
+                    Ok(Value::Tuple(items))
+                } else { Ok(Value::List(items)) }
             }
             "list_get" => {
                 let list = self.eval_side(true, vars, out, modules, depth)?;
@@ -997,7 +1119,7 @@ impl Block {
                     .ok_or_else(|| "空值：下标不是数值".to_string())? as i64;
                 let py = self.value.trim() == "py";
                 match list {
-                    Value::List(items) => {
+                    Value::List(items) | Value::Tuple(items) => {
                         let i = if py {
                             if idx < 0 { idx + items.len() as i64 } else { idx }
                         } else { idx - 1 };
@@ -1024,11 +1146,26 @@ impl Block {
             }
             "list_len" => {
                 match self.eval_operand(vars, out, modules, depth)? {
-                    Value::List(items) => Ok(Value::Num(items.len() as f64)),
+                    Value::List(items) | Value::Tuple(items)
+                    | Value::Set(items) =>
+                        Ok(Value::Num(items.len() as f64)),
                     Value::Dict(pairs) => Ok(Value::Num(pairs.len() as f64)),
                     Value::Str(t) => Ok(Value::Num(t.chars().count() as f64)),
                     _ => Err("空值：长度对象不是列表或文本".into()),
                 }
+            }
+            "py_open" => {
+                let args = split_args(&self.value);
+                if args.is_empty() || args.len() > 2 {
+                    return Err("open 需要文件名和可选模式".into());
+                }
+                let path = py_expr(&args[0], 0)?
+                    .eval_expr(vars, out, modules, depth)?.display();
+                let mode = if args.len() == 2 {
+                    py_expr(&args[1], 0)?
+                        .eval_expr(vars, out, modules, depth)?.display()
+                } else { "r".to_string() };
+                py_open_virtual(&path, &mode)
             }
             "py_none" => Ok(Value::None),
             "py_walrus" => {
@@ -1043,6 +1180,21 @@ impl Block {
             "dict_create" => {
                 let mut pairs: Vec<(Value, Value)> = Vec::new();
                 for part in split_args(&self.value) {
+                    if let Some(star) = part.trim().strip_prefix("**") {
+                        let other = py_expr(star.trim(), 0)?
+                            .eval_expr(vars, out, modules, depth)?;
+                        if let Value::Dict(more) = other {
+                            for (k, v) in more {
+                                if let Some(slot) = pairs.iter_mut()
+                                    .find(|(ek, _)| *ek == k) {
+                                    slot.1 = v;
+                                } else { pairs.push((k, v)); }
+                            }
+                        } else {
+                            return Err("字典展开对象不是字典".into());
+                        }
+                        continue;
+                    }
                     let colon = py_find_top_char(&part, ':')
                         .ok_or("字典项缺少冒号")?;
                     let k = py_expr(part[..colon].trim(), 0)?
@@ -1241,7 +1393,11 @@ impl Block {
                 }
             }
             "py_convert" => {
-                let v = self.eval_operand(vars, out, modules, depth)?;
+                let v = if self.input.is_none() {
+                    Value::None
+                } else {
+                    self.eval_operand(vars, out, modules, depth)?
+                };
                 match self.value.trim() {
                     "int" => match &v {
                         Value::Str(t) => t.trim().parse::<f64>()
@@ -1258,13 +1414,127 @@ impl Block {
                     },
                     "str" => Ok(Value::Str(v.display())),
                     "bool" => Ok(Value::Bool(py_truthy(&v))),
-                    "list" | "tuple" => Ok(Value::List(py_iter_items(v)?)),
+                    "list" => Ok(Value::List(py_iter_items(v)?)),
+                    "tuple" => Ok(Value::Tuple(py_iter_items(v)?)),
                     "set" => {
                         let mut uniq: Vec<Value> = Vec::new();
                         for it in py_iter_items(v)? {
                             if !uniq.contains(&it) { uniq.push(it); }
                         }
-                        Ok(Value::List(uniq))
+                        Ok(Value::Set(uniq))
+                    }
+                    "dict" => match &v {
+                        Value::Dict(pairs) => Ok(Value::Dict(pairs.clone())),
+                        _ => {
+                            let mut pairs: Vec<(Value, Value)> = Vec::new();
+                            for item in py_iter_items(v.clone())? {
+                                let kv = py_iter_items(item)?;
+                                if kv.len() != 2 {
+                                    return Err("dict 键值对须为二元组".into());
+                                }
+                                pairs.push((kv[0].clone(), kv[1].clone()));
+                            }
+                            Ok(Value::Dict(pairs))
+                        }
+                    },
+                    "chr" => {
+                        let n = v.as_num()
+                            .ok_or("空值：chr 操作数不是数值")? as u32;
+                        char::from_u32(n).map(|c| Value::Str(c.to_string()))
+                            .ok_or_else(|| "chr 编码不合法".to_string())
+                    }
+                    "ord" => match &v {
+                        Value::Str(t) if t.chars().count() == 1 =>
+                            Ok(Value::Num(t.chars().next().unwrap() as u32 as f64)),
+                        _ => Err("ord 需要单个字符".into()),
+                    },
+                    "bin" | "hex" | "oct" => {
+                        let n = v.as_num()
+                            .ok_or("空值：进制转换操作数不是数值")? as i64;
+                        Ok(Value::Str(match self.value.trim() {
+                            "bin" => format!("{n:#b}"),
+                            "hex" => format!("{n:#x}"),
+                            _ => format!("{n:#o}"),
+                        }))
+                    }
+                    "type" => Ok(Value::Str(format!("<class '{}'>",
+                        match &v {
+                            Value::Num(n) if n.fract() == 0.0 => "int",
+                            Value::Num(_) => "float",
+                            Value::Bool(_) => "bool",
+                            Value::Str(_) => "str",
+                            Value::List(_) => "list",
+                            Value::Tuple(_) => "tuple",
+                            Value::Set(_) => "set",
+                            Value::Dict(_) => "dict",
+                            Value::None => "NoneType",
+                        }))),
+                    "repr" => Ok(Value::Str(match &v {
+                        Value::Str(t) => format!("'{t}'"),
+                        other => other.display(),
+                    })),
+                    "format" => {
+                        let spec = self.right_text.trim()
+                            .trim_matches(|c| c == '"' || c == '\'');
+                        py_format_value(&v, spec).map(Value::Str)
+                    }
+                    other if other.starts_with("isinstance:") => {
+                        let ty = other["isinstance:".len()..].trim()
+                            .trim_matches(|c| c == '(' || c == ')');
+                        let hit = ty.split(',').any(|t| match t.trim() {
+                            "int" => matches!(&v, Value::Num(n)
+                                if n.fract() == 0.0) || matches!(&v, Value::Bool(_)),
+                            "float" => matches!(&v, Value::Num(_)),
+                            "str" => matches!(&v, Value::Str(_)),
+                            "bool" => matches!(&v, Value::Bool(_)),
+                            "list" => matches!(&v, Value::List(_)),
+                            "tuple" => matches!(&v, Value::Tuple(_)),
+                            "set" => matches!(&v, Value::Set(_)),
+                            "dict" => matches!(&v, Value::Dict(_)),
+                            _ => false,
+                        });
+                        Ok(Value::Bool(hit))
+                    }
+                    "json_dumps" => Ok(Value::Str(py_json_dumps(&v))),
+                    "json_loads" => {
+                        let t = v.display();
+                        let py = t.replace("true", "True")
+                            .replace("false", "False")
+                            .replace("null", "None");
+                        py_expr(&py, 0)
+                            .and_then(|b| b.eval_expr(
+                                vars, out, modules, depth))
+                            .map_err(|e| format!("json 解析失败：{e}"))
+                    }
+                    "os_exists" => Ok(Value::Bool(VIRTUAL_FILES.with(|fs|
+                        fs.borrow().contains_key(&v.display())))),
+                    "os_listdir" => Ok(Value::List(VIRTUAL_FILES.with(|fs|
+                        fs.borrow().keys()
+                            .map(|k| Value::Str(k.clone())).collect()))),
+                    "os_getcwd" => Ok(Value::Str(".".into())),
+                    "random_choice" => {
+                        let items = py_iter_items(v)?;
+                        if items.is_empty() {
+                            return Err("random.choice 空序列".into());
+                        }
+                        let seed = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as usize).unwrap_or(0);
+                        Ok(items[seed % items.len()].clone())
+                    }
+                    "counter" => {
+                        let mut pairs: Vec<(Value, Value)> = Vec::new();
+                        for item in py_iter_items(v)? {
+                            if let Some(slot) = pairs.iter_mut()
+                                .find(|(k, _)| *k == item) {
+                                if let Value::Num(n) = &mut slot.1 {
+                                    *n += 1.0;
+                                }
+                            } else {
+                                pairs.push((item, Value::Num(1.0)));
+                            }
+                        }
+                        Ok(Value::Dict(pairs))
                     }
                     _ => Err(format!("转换 {} 暂不支持", self.value)),
                 }
@@ -1274,7 +1544,13 @@ impl Block {
                 let items = py_iter_items(v)?;
                 match self.value.trim() {
                     "sum" => {
-                        let mut total = 0.0;
+                        let mut total = if self.right_text.trim().is_empty() {
+                            0.0
+                        } else {
+                            py_expr(self.right_text.trim(), 0)?
+                                .eval_expr(vars, out, modules, depth)?
+                                .as_num().ok_or("空值：sum 起点不是数值")?
+                        };
                         for it in &items {
                             total += it.as_num()
                                 .ok_or("空值：sum 元素不是数值")?;
@@ -1282,24 +1558,32 @@ impl Block {
                         Ok(Value::Num(total))
                     }
                     "min" | "max" => {
-                        let mut best: Option<f64> = None;
+                        let mut best: Option<Value> = None;
                         for it in &items {
-                            let n = it.as_num()
-                                .ok_or("空值：min/max 元素不是数值")?;
                             best = Some(match best {
-                                None => n,
-                                Some(b) if self.value.trim() == "min" => b.min(n),
-                                Some(b) => b.max(n),
+                                None => it.clone(),
+                                Some(b) => {
+                                    let less = match (it.as_num(), b.as_num()) {
+                                        (Some(x), Some(y)) => x < y,
+                                        _ => it.display() < b.display(),
+                                    };
+                                    if (self.value.trim() == "min") == less {
+                                        it.clone()
+                                    } else { b }
+                                }
                             });
                         }
-                        best.map(Value::Num)
-                            .ok_or_else(|| "空序列没有最小/最大值".to_string())
+                        best.ok_or_else(||
+                            "空序列没有最小/最大值".to_string())
                     }
-                    "sorted" => {
+                    "sorted" | "sorted:rev" => {
                         let mut v = items;
-                        v.sort_by(|a, b| a.as_num().unwrap_or(0.0)
-                            .partial_cmp(&b.as_num().unwrap_or(0.0))
-                            .unwrap_or(std::cmp::Ordering::Equal));
+                        v.sort_by(|a, b| match (a.as_num(), b.as_num()) {
+                            (Some(x), Some(y)) => x.partial_cmp(&y)
+                                .unwrap_or(std::cmp::Ordering::Equal),
+                            _ => a.display().cmp(&b.display()),
+                        });
+                        if self.value.trim() == "sorted:rev" { v.reverse(); }
                         Ok(Value::List(v))
                     }
                     "reversed" => {
@@ -1313,6 +1597,23 @@ impl Block {
             }
             "py_method" => {
                 let base = self.eval_operand(vars, out, modules, depth)?;
+                if self.value.trim() == "format" {
+                    let mut positional = Vec::new();
+                    let mut named: Vec<(String, Value)> = Vec::new();
+                    for part in split_args(&self.right_text) {
+                        match py_find_assign(&part, "=") {
+                            Some(i) if py_is_ident(part[..i].trim()) => {
+                                let v = py_expr(part[i + 1..].trim(), 0)?
+                                    .eval_expr(vars, out, modules, depth)?;
+                                named.push((part[..i].trim().to_string(), v));
+                            }
+                            _ => positional.push(py_expr(&part, 0)?
+                                .eval_expr(vars, out, modules, depth)?),
+                        }
+                    }
+                    return py_str_format(&base.display(), &positional, &named)
+                        .map(Value::Str);
+                }
                 let mut args = Vec::new();
                 for part in split_args(&self.right_text) {
                     args.push(py_expr(&part, 0)?
@@ -1383,7 +1684,8 @@ impl Block {
         let rv = self.eval_side(false, vars, out, modules, depth)?;
         if matches!(self.cmp_op(), "in" | "not in") {
             let found = match &rv {
-                Value::List(items) => items.contains(&lv),
+                Value::List(items) | Value::Tuple(items)
+                | Value::Set(items) => items.contains(&lv),
                 Value::Str(t) => t.contains(&lv.display()),
                 Value::Dict(pairs) => pairs.iter().any(|(k, _)| *k == lv),
                 _ => return Err("空值：in 右侧不是列表或文本".into()),
@@ -1400,6 +1702,22 @@ impl Block {
             return Ok(match self.cmp_op() {
                 "==" => a == b, "!=" => a != b,
                 _ => return Err("字典只支持 ==/!= 比较".into()),
+            });
+        }
+        if let (Value::Set(a), Value::Set(b)) = (&lv, &rv) {
+            let sub = a.iter().all(|x| b.contains(x));
+            let sup = b.iter().all(|x| a.contains(x));
+            return Ok(match self.cmp_op() {
+                "==" => sub && sup, "!=" => !(sub && sup),
+                "<=" => sub, ">=" => sup,
+                "<" => sub && !sup, ">" => sup && !sub,
+                _ => return Err("集合只支持 ==/!=/子集比较".into()),
+            });
+        }
+        if let (Value::Tuple(a), Value::Tuple(b)) = (&lv, &rv) {
+            return Ok(match self.cmp_op() {
+                "==" => a == b, "!=" => a != b,
+                _ => return Err("元组只支持 ==/!= 比较".into()),
             });
         }
         if let (Value::List(a), Value::List(b)) = (&lv, &rv) {
@@ -1543,7 +1861,8 @@ impl Block {
                     Flow::Normal
                 } else {
                     match self.eval_param(vars, out, modules, depth) {
-                        Ok(Value::List(items)) => {
+                        Ok(Value::List(items) | Value::Tuple(items)
+                        | Value::Set(items)) => {
                             let mut flow = Flow::Normal;
                             for item in items {
                                 let names: Vec<String> = split_args(&var);
@@ -1576,6 +1895,27 @@ impl Block {
                                         Flow::Break => break,
                                         Flow::Continue | Flow::Normal => {}
                                         ret @ (Flow::Return(_) | Flow::Error) => {
+                                            flow = ret; break;
+                                        }
+                                    }
+                                }
+                            }
+                            flow
+                        }
+                        Ok(v) if py_file_path(&v).is_some() => {
+                            let content = py_file_content(
+                                &py_file_path(&v).unwrap());
+                            let mut flow = Flow::Normal;
+                            for line in content.lines() {
+                                vars.insert(var.clone(), Value::Str(
+                                    format!("{line}\n")));
+                                if let Some(b) = &self.body {
+                                    match b.run(vars, out, modules, depth,
+                                                loop_depth + 1, fn_depth) {
+                                        Flow::Break => break,
+                                        Flow::Continue | Flow::Normal => {}
+                                        ret @ (Flow::Return(_)
+                                        | Flow::Error) => {
                                             flow = ret; break;
                                         }
                                     }
@@ -1732,13 +2072,31 @@ impl Block {
                 }
                 Flow::Normal
             }
+            "py_with" => {
+                match self.eval_param(vars, out, modules, depth) {
+                    Ok(handle) => {
+                        if !self.left_text.trim().is_empty() {
+                            vars.insert(self.left_text.trim().to_string(),
+                                        handle);
+                        }
+                        self.body.as_ref()
+                            .map(|b| b.run(vars, out, modules, depth,
+                                           loop_depth, fn_depth))
+                            .unwrap_or(Flow::Normal)
+                    }
+                    Err(e) => {
+                        out.push(format!("错误：{e}（打开文件）"));
+                        Flow::Normal
+                    }
+                }
+            }
             "py_try" => {
                 let before = out.len();
                 let flow = self.body.as_ref()
                     .map(|b| b.run(vars, out, modules, depth,
                                    loop_depth, fn_depth))
                     .unwrap_or(Flow::Normal);
-                let flow = if flow == Flow::Error {
+                let flow = if flow == Flow::Error && self.body2.is_some() {
                     // 吞掉 try 内的错误行，执行 except 分支
                     out.truncate(before);
                     if !self.left_text.trim().is_empty() {
@@ -1749,6 +2107,13 @@ impl Block {
                         .map(|b| b.run(vars, out, modules, depth,
                                        loop_depth, fn_depth))
                         .unwrap_or(Flow::Normal)
+                } else if flow == Flow::Normal {
+                    // try-else：无异常才执行
+                    match &self.input2 {
+                        Some(els) => els.run(vars, out, modules, depth,
+                                             loop_depth, fn_depth),
+                        None => flow,
+                    }
                 } else { flow };
                 if let Some(fin) = &self.input {
                     let fin_flow = fin.run(vars, out, modules, depth,
@@ -1759,7 +2124,13 @@ impl Block {
             "py_assert" => {
                 match self.cond_result(vars, out, modules, depth) {
                     Ok(true) => {}
-                    Ok(false) => out.push("错误：断言失败".into()),
+                    Ok(false) => out.push(if self.right_text.trim().is_empty() {
+                        "错误：断言失败".into()
+                    } else {
+                        format!("错误：断言失败：{}",
+                            self.right_text.trim()
+                                .trim_matches(|c| c == '"' || c == '\''))
+                    }),
                     Err(e) => out.push(format!("错误：{e}（断言）")),
                 }
                 Flow::Normal
@@ -1820,6 +2191,90 @@ impl Block {
                             .ok_or_else(|| "空值：insert 下标不是数值".to_string()))
                         .map(|n| n as i64)
                 } else { Ok(0) };
+                // 文件 write/writelines/close、集合 add/discard/*_update、
+                // 字典 setdefault（变量类型分发）
+                match self.value.trim() {
+                    "write" | "writelines" => {
+                        let path = vars.get(&name)
+                            .and_then(|v| py_file_path(v));
+                        match (path, arg) {
+                            (Some(path), Some(v)) => {
+                                let text = if self.value.trim() == "write" {
+                                    v.display()
+                                } else {
+                                    py_iter_items(v).map(|items| items
+                                        .iter().map(|x| x.display())
+                                        .collect::<String>())
+                                        .unwrap_or_default()
+                                };
+                                VIRTUAL_FILES.with(|fs| {
+                                    fs.borrow_mut().entry(path)
+                                        .or_default().push_str(&text);
+                                });
+                            }
+                            _ => out.push(format!(
+                                "错误：{name} 不是打开的文件，无法 write")),
+                        }
+                        return Flow::Normal;
+                    }
+                    "close" => return Flow::Normal,
+                    "add" | "discard" => {
+                        match (arg, vars.get_mut(&name)) {
+                            (Some(v), Some(Value::Set(items))) => {
+                                if self.value.trim() == "add" {
+                                    if !items.contains(&v) { items.push(v); }
+                                } else {
+                                    items.retain(|x| *x != v);
+                                }
+                            }
+                            _ => out.push(format!(
+                                "错误：{name} 不是集合，无法 {}",
+                                self.value.trim())),
+                        }
+                        return Flow::Normal;
+                    }
+                    "intersection_update" | "difference_update"
+                    | "symmetric_difference_update" => {
+                        let other = arg.and_then(|v|
+                            py_iter_items(v).ok()).unwrap_or_default();
+                        if let Some(Value::Set(items)) = vars.get_mut(&name) {
+                            match self.value.trim() {
+                                "intersection_update" =>
+                                    items.retain(|x| other.contains(x)),
+                                "difference_update" =>
+                                    items.retain(|x| !other.contains(x)),
+                                _ => {
+                                    let old = items.clone();
+                                    items.retain(|x| !other.contains(x));
+                                    for x in other {
+                                        if !old.contains(&x) {
+                                            items.push(x);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            out.push(format!("错误：{name} 不是集合"));
+                        }
+                        return Flow::Normal;
+                    }
+                    "setdefault" => {
+                        let key = py_expr(&self.right_text, 0)
+                            .and_then(|b| b.eval_expr(
+                                vars, out, modules, depth));
+                        match (key, arg, vars.get_mut(&name)) {
+                            (Ok(k), Some(v), Some(Value::Dict(pairs))) => {
+                                if !pairs.iter().any(|(ek, _)| *ek == k) {
+                                    pairs.push((k, v));
+                                }
+                            }
+                            _ => out.push(format!(
+                                "错误：setdefault 需要字典 {name}")),
+                        }
+                        return Flow::Normal;
+                    }
+                    _ => {}
+                }
                 if self.value.trim() == "update" {
                     match (arg, vars.get_mut(&name)) {
                         (Some(Value::Dict(more)), Some(Value::Dict(pairs))) => {
@@ -1830,17 +2285,55 @@ impl Block {
                                 } else { pairs.push((k, v)); }
                             }
                         }
+                        (Some(v), Some(Value::Set(items))) => {
+                            if let Ok(more) = py_iter_items(v) {
+                                for x in more {
+                                    if !items.contains(&x) {
+                                        items.push(x);
+                                    }
+                                }
+                            }
+                        }
                         _ => out.push(format!(
-                            "错误：update 需要字典参数且 {name} 是字典")),
+                            "错误：update 需要字典/集合且 {name} 类型匹配")),
                     }
                     return Flow::Normal;
                 }
                 match vars.get_mut(&name) {
+                    Some(Value::Set(items))
+                        if matches!(self.value.trim(),
+                            "clear" | "remove" | "pop") => {
+                        match self.value.trim() {
+                            "clear" => items.clear(),
+                            "pop" => { items.pop(); }
+                            _ => match arg {
+                                Some(v) => {
+                                    if items.contains(&v) {
+                                        items.retain(|x| *x != v);
+                                    } else {
+                                        out.push("错误：集合里没有这个元素，无法 remove".into());
+                                    }
+                                }
+                                None => out.push(
+                                    "错误：remove 需要参数".into()),
+                            },
+                        }
+                    }
+                    Some(Value::Dict(pairs))
+                        if self.value.trim() == "clear" => pairs.clear(),
                     Some(Value::List(items)) => match self.value.trim() {
-                        "sort" => items.sort_by(|a, b|
-                            a.as_num().unwrap_or(0.0)
-                                .partial_cmp(&b.as_num().unwrap_or(0.0))
-                                .unwrap_or(std::cmp::Ordering::Equal)),
+                        "sort" => {
+                            items.sort_by(|a, b|
+                                match (a.as_num(), b.as_num()) {
+                                    (Some(x), Some(y)) => x.partial_cmp(&y)
+                                        .unwrap_or(
+                                            std::cmp::Ordering::Equal),
+                                    _ => a.display().cmp(&b.display()),
+                                });
+                            if self.right_text.contains("True") {
+                                items.reverse();
+                            }
+                        }
                         "reverse" => items.reverse(),
                         "clear" => items.clear(),
                         "pop" => { items.pop(); }
@@ -2121,7 +2614,8 @@ fn py_truthy(v: &Value) -> bool {
         Value::Bool(b) => *b,
         Value::Num(n) => *n != 0.0,
         Value::Str(t) => !t.is_empty(),
-        Value::List(items) => !items.is_empty(),
+        Value::List(items) | Value::Tuple(items) | Value::Set(items) =>
+            !items.is_empty(),
         Value::Dict(pairs) => !pairs.is_empty(),
         Value::None => false,
     }
@@ -2129,7 +2623,8 @@ fn py_truthy(v: &Value) -> bool {
 /// 可迭代值展开：列表原样、文本拆字符
 fn py_iter_items(v: Value) -> Result<Vec<Value>, String> {
     match v {
-        Value::List(items) => Ok(items),
+        Value::List(items) | Value::Tuple(items) | Value::Set(items) =>
+            Ok(items),
         Value::Str(t) => Ok(t.chars()
             .map(|c| Value::Str(c.to_string())).collect()),
         Value::Dict(pairs) => Ok(pairs.into_iter().map(|(k, _)| k).collect()),
@@ -2222,6 +2717,9 @@ fn py_slice_value(base: Value, start: Option<i64>, stop: Option<i64>,
         Value::List(items) => Ok(Value::List(
             py_slice_indices(items.len(), start, stop, step)
                 .into_iter().map(|i| items[i].clone()).collect())),
+        Value::Tuple(items) => Ok(Value::Tuple(
+            py_slice_indices(items.len(), start, stop, step)
+                .into_iter().map(|i| items[i].clone()).collect())),
         Value::Str(t) => {
             let chars: Vec<char> = t.chars().collect();
             Ok(Value::Str(py_slice_indices(chars.len(), start, stop, step)
@@ -2229,6 +2727,231 @@ fn py_slice_value(base: Value, start: Option<i64>, stop: Option<i64>,
         }
         _ => Err("空值：切片对象不是列表或文本".into()),
     }
+}
+
+/// Python format 规格子集：[[fill]align][sign][0][width][,.prec][f/e/g/%/d/s/x/o/b]
+fn py_format_value(v: &Value, spec: &str) -> Result<String, String> {
+    let spec = spec.trim();
+    if spec.is_empty() { return Ok(v.display()); }
+    let chars: Vec<char> = spec.chars().collect();
+    let mut i = 0usize;
+    let (mut fill, mut align) = (' ', None::<char>);
+    if chars.len() >= 2 && matches!(chars[1], '<' | '>' | '^' | '=') {
+        fill = chars[0]; align = Some(chars[1]); i = 2;
+    } else if !chars.is_empty() && matches!(chars[0], '<' | '>' | '^' | '=') {
+        align = Some(chars[0]); i = 1;
+    }
+    let mut sign = "";
+    if i < chars.len() && matches!(chars[i], '+' | '-' | ' ') {
+        if chars[i] == '+' { sign = "+"; }
+        i += 1;
+    }
+    let mut zero = false;
+    if i < chars.len() && chars[i] == '0' { zero = true; i += 1; }
+    let mut width = String::new();
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        width.push(chars[i]); i += 1;
+    }
+    let width: usize = width.parse().unwrap_or(0);
+    if i < chars.len() && chars[i] == ',' { i += 1; }
+    let mut prec: Option<usize> = None;
+    if i < chars.len() && chars[i] == '.' {
+        i += 1;
+        let mut p = String::new();
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            p.push(chars[i]); i += 1;
+        }
+        prec = p.parse().ok();
+    }
+    let ty = if i < chars.len() { chars[i] } else { ' ' };
+    let num = v.as_num();
+    let mut body = match ty {
+        'f' | 'F' => format!("{:.*}", prec.unwrap_or(6),
+            num.ok_or("格式化对象不是数值")?),
+        'e' | 'E' => format!("{:.*e}", prec.unwrap_or(6),
+            num.ok_or("格式化对象不是数值")?),
+        '%' => format!("{:.*}%", prec.unwrap_or(6),
+            num.ok_or("格式化对象不是数值")? * 100.0),
+        'd' | 'i' => format!("{}", num.ok_or("格式化对象不是数值")? as i64),
+        'x' => format!("{:x}", num.ok_or("格式化对象不是数值")? as i64),
+        'X' => format!("{:X}", num.ok_or("格式化对象不是数值")? as i64),
+        'o' => format!("{:o}", num.ok_or("格式化对象不是数值")? as i64),
+        'b' => format!("{:b}", num.ok_or("格式化对象不是数值")? as i64),
+        's' => {
+            let t = v.display();
+            match prec {
+                Some(p) => t.chars().take(p).collect(),
+                None => t,
+            }
+        }
+        'g' | 'G' | ' ' => match (num, prec) {
+            (Some(n), Some(p)) => {
+                let t = format!("{:.*}", p, n);
+                t.trim_end_matches('0').trim_end_matches('.').to_string()
+            }
+            _ => v.display(),
+        },
+        _ => return Err(format!("format 规格「{spec}」暂不支持")),
+    };
+    if !sign.is_empty() && !body.starts_with('-') && num.is_some() {
+        body = format!("{sign}{body}");
+    }
+    if body.chars().count() >= width { return Ok(body); }
+    let pad = width - body.chars().count();
+    let align = align.unwrap_or(if num.is_some() { '>' } else { '<' });
+    Ok(match align {
+        '<' => format!("{body}{}", fill.to_string().repeat(pad)),
+        '^' => format!("{}{body}{}",
+            fill.to_string().repeat(pad / 2),
+            fill.to_string().repeat(pad - pad / 2)),
+        '=' if zero || fill == '0' => {
+            if let Some(rest) = body.strip_prefix('-') {
+                format!("-{}{rest}", "0".repeat(pad))
+            } else { format!("{}{body}", "0".repeat(pad)) }
+        }
+        _ if zero && num.is_some() => {
+            if let Some(rest) = body.strip_prefix('-') {
+                format!("-{}{rest}", "0".repeat(pad))
+            } else { format!("{}{body}", "0".repeat(pad)) }
+        }
+        _ => format!("{}{body}", fill.to_string().repeat(pad)),
+    })
+}
+/// 字符串 % 格式化："%s=%d %.2f" % (name, n, x) / % 单值 / %% 转义
+fn py_percent_format(fmt: &str, arg: &Value) -> Result<Value, String> {
+    let args: Vec<Value> = match arg {
+        Value::Tuple(items) => items.clone(),
+        other => vec![other.clone()],
+    };
+    let mut out = String::new();
+    let mut ai = 0usize;
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '%' { out.push(chars[i]); i += 1; continue; }
+        if i + 1 < chars.len() && chars[i + 1] == '%' {
+            out.push('%'); i += 2; continue;
+        }
+        // 收集 % 后规格直到转换字符
+        let mut j = i + 1;
+        let mut spec = String::new();
+        while j < chars.len()
+            && !matches!(chars[j], 'd'|'i'|'s'|'f'|'e'|'g'|'x'|'X'|'o'|'c'|'r') {
+            spec.push(chars[j]); j += 1;
+        }
+        if j >= chars.len() {
+            return Err("字符串 % 格式化规格不完整".into());
+        }
+        let ty = chars[j];
+        let v = args.get(ai)
+            .ok_or("字符串 % 格式化参数不够")?.clone();
+        ai += 1;
+        let spec2 = format!("{spec}{}", if ty == 'r' { 's' } else { ty });
+        out += &py_format_value(&v, &spec2)?;
+        i = j + 1;
+    }
+    Ok(Value::Str(out))
+}
+
+fn py_json_dumps(v: &Value) -> String {
+    match v {
+        Value::Str(t) => format!("{:?}", t),
+        Value::Bool(b) => if *b { "true".into() } else { "false".into() },
+        Value::None => "null".into(),
+        Value::List(items) | Value::Tuple(items) | Value::Set(items) =>
+            format!("[{}]", items.iter().map(py_json_dumps)
+                .collect::<Vec<_>>().join(", ")),
+        Value::Dict(pairs) => format!("{{{}}}", pairs.iter()
+            .map(|(k, x)| format!("{:?}: {}",
+                k.display().trim_matches('\''), py_json_dumps(x)))
+            .collect::<Vec<_>>().join(", ")),
+        other => other.display(),
+    }
+}
+/// str.format 占位：{} {0} {name}，可带 :规格（走 py_format_value）
+fn py_str_format(fmt: &str, positional: &[Value],
+                 named: &[(String, Value)]) -> Result<String, String> {
+    let mut out = String::new();
+    let mut auto = 0usize;
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '{' if i + 1 < chars.len() && chars[i + 1] == '{' => {
+                out.push('{'); i += 2;
+            }
+            '}' if i + 1 < chars.len() && chars[i + 1] == '}' => {
+                out.push('}'); i += 2;
+            }
+            '{' => {
+                let mut j = i + 1;
+                let mut inner = String::new();
+                while j < chars.len() && chars[j] != '}' {
+                    inner.push(chars[j]); j += 1;
+                }
+                if j >= chars.len() {
+                    return Err("format 花括号不配对".into());
+                }
+                let (key, spec) = match inner.split_once(':') {
+                    Some((k, sp)) => (k.trim(), sp),
+                    None => (inner.trim(), ""),
+                };
+                let key = key.trim_end_matches("!r").trim_end_matches("!s");
+                let v = if key.is_empty() {
+                    let v = positional.get(auto)
+                        .ok_or("format 参数不够")?.clone();
+                    auto += 1; v
+                } else if let Ok(idx) = key.parse::<usize>() {
+                    positional.get(idx)
+                        .ok_or("format 下标越界")?.clone()
+                } else {
+                    named.iter().find(|(n, _)| n == key)
+                        .map(|(_, v)| v.clone())
+                        .ok_or_else(|| format!("format 缺少参数 {key}"))?
+                };
+                out += &py_format_value(&v, spec)?;
+                i = j + 1;
+            }
+            c => { out.push(c); i += 1; }
+        }
+    }
+    Ok(out)
+}
+
+// 试运行虚拟文件系统：open/with/read/write 在应用内内存文件上真执行，
+// 不写用户真实磁盘；生成代码仍是标准 Python 文件操作。
+thread_local! {
+    static VIRTUAL_FILES: std::cell::RefCell<
+        std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+fn py_file_path(v: &Value) -> Option<String> {
+    if let Value::Dict(pairs) = v {
+        pairs.iter().find(|(k, _)| *k == Value::Str("__file__".into()))
+            .and_then(|(_, x)| if let Value::Str(t) = x {
+                Some(t.clone())
+            } else { None })
+    } else { None }
+}
+fn py_open_virtual(path: &str, mode: &str) -> Result<Value, String> {
+    VIRTUAL_FILES.with(|fs| {
+        let mut fs = fs.borrow_mut();
+        if mode.contains('w') {
+            fs.insert(path.to_string(), String::new());
+        } else if mode.contains('a') {
+            fs.entry(path.to_string()).or_default();
+        } else if !fs.contains_key(path) {
+            return Err(format!("文件不存在：{path}（试运行虚拟文件）"));
+        }
+        Ok(Value::Dict(vec![
+            (Value::Str("__file__".into()), Value::Str(path.to_string())),
+            (Value::Str("__mode__".into()), Value::Str(mode.to_string())),
+        ]))
+    })
+}
+fn py_file_content(path: &str) -> String {
+    VIRTUAL_FILES.with(|fs| fs.borrow().get(path).cloned()
+        .unwrap_or_default())
 }
 /// 常见方法试运行：列表/文本/字典方法
 fn py_method_eval(name: &str, base: Value, args: Vec<Value>)
@@ -2337,6 +3060,122 @@ fn py_method_eval(name: &str, base: Value, args: Vec<Value>)
             }
             Ok(Value::Str(out))
         }
+        // 集合方法（集合以 Value::Set 表示）
+        ("union", Value::Set(items)) => {
+            let mut v = items.clone();
+            for x in py_iter_items(arg.ok_or("union 需要参数")?)? {
+                if !v.contains(&x) { v.push(x); }
+            }
+            Ok(Value::Set(v))
+        }
+        ("intersection", Value::Set(items)) => {
+            let other = py_iter_items(arg.ok_or("intersection 需要参数")?)?;
+            Ok(Value::Set(items.iter()
+                .filter(|x| other.contains(x)).cloned().collect()))
+        }
+        ("difference", Value::Set(items)) => {
+            let other = py_iter_items(arg.ok_or("difference 需要参数")?)?;
+            Ok(Value::Set(items.iter()
+                .filter(|x| !other.contains(x)).cloned().collect()))
+        }
+        ("symmetric_difference", Value::Set(items)) => {
+            let other = py_iter_items(
+                arg.ok_or("symmetric_difference 需要参数")?)?;
+            let mut v: Vec<Value> = items.iter()
+                .filter(|x| !other.contains(x)).cloned().collect();
+            v.extend(other.iter().filter(|x| !items.contains(x)).cloned());
+            Ok(Value::Set(v))
+        }
+        ("issubset", Value::Set(items)) => {
+            let other = py_iter_items(arg.ok_or("issubset 需要参数")?)?;
+            Ok(Value::Bool(items.iter().all(|x| other.contains(x))))
+        }
+        ("issuperset", Value::Set(items)) => {
+            let other = py_iter_items(arg.ok_or("issuperset 需要参数")?)?;
+            Ok(Value::Bool(other.iter().all(|x| items.contains(x))))
+        }
+        ("isdisjoint", Value::Set(items)) => {
+            let other = py_iter_items(arg.ok_or("isdisjoint 需要参数")?)?;
+            Ok(Value::Bool(!items.iter().any(|x| other.contains(x))))
+        }
+        ("copy", _) => Ok(base.clone()),
+        ("setdefault", Value::Dict(pairs)) => {
+            let k = arg.ok_or("setdefault 需要键")?;
+            Ok(pairs.iter().find(|(ek, _)| *ek == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| args.get(1).cloned()
+                    .unwrap_or(Value::None)))
+        }
+        // 字符串补充方法
+        ("removeprefix", Value::Str(t)) => {
+            let a = arg.ok_or("removeprefix 需要参数")?.display();
+            Ok(Value::Str(t.strip_prefix(&a).unwrap_or(t).to_string()))
+        }
+        ("removesuffix", Value::Str(t)) => {
+            let a = arg.ok_or("removesuffix 需要参数")?.display();
+            Ok(Value::Str(t.strip_suffix(&a).unwrap_or(t).to_string()))
+        }
+        ("zfill", Value::Str(t)) => {
+            let w = arg.and_then(|a| a.as_num()).unwrap_or(0.0) as usize;
+            if t.chars().count() >= w { Ok(Value::Str(t.clone())) }
+            else if let Some(rest) = t.strip_prefix('-') {
+                Ok(Value::Str(format!("-{}{rest}",
+                    "0".repeat(w - t.chars().count()))))
+            } else {
+                Ok(Value::Str(format!("{}{t}",
+                    "0".repeat(w - t.chars().count()))))
+            }
+        }
+        ("center" | "ljust" | "rjust", Value::Str(t)) => {
+            let w = arg.and_then(|a| a.as_num()).unwrap_or(0.0) as usize;
+            let fill = args.get(1).map(|a| a.display())
+                .and_then(|f| f.chars().next()).unwrap_or(' ');
+            py_format_value(&Value::Str(t.clone()),
+                &format!("{fill}{}{w}", match name.trim() {
+                    "center" => '^', "ljust" => '<', _ => '>',
+                })).map(Value::Str)
+        }
+        ("isupper", Value::Str(t)) =>
+            Ok(Value::Bool(t.chars().any(|c| c.is_alphabetic())
+                && t == &t.to_uppercase())),
+        ("islower", Value::Str(t)) =>
+            Ok(Value::Bool(t.chars().any(|c| c.is_alphabetic())
+                && t == &t.to_lowercase())),
+        ("isspace", Value::Str(t)) =>
+            Ok(Value::Bool(!t.is_empty()
+                && t.chars().all(|c| c.is_whitespace()))),
+        ("swapcase", Value::Str(t)) => Ok(Value::Str(t.chars().map(|c|
+            if c.is_uppercase() { c.to_lowercase().collect::<String>() }
+            else { c.to_uppercase().collect::<String>() })
+            .collect())),
+        ("splitlines", Value::Str(t)) => Ok(Value::List(
+            t.lines().map(|x| Value::Str(x.to_string())).collect())),
+        ("partition" | "rpartition", Value::Str(t)) => {
+            let sep = arg.ok_or("partition 需要参数")?.display();
+            let found = if name.trim() == "partition" {
+                t.find(&sep)
+            } else { t.rfind(&sep) };
+            Ok(Value::Tuple(match found {
+                Some(i) => vec![
+                    Value::Str(t[..i].to_string()),
+                    Value::Str(sep.clone()),
+                    Value::Str(t[i + sep.len()..].to_string())],
+                None => vec![Value::Str(t.clone()),
+                             Value::Str(String::new()),
+                             Value::Str(String::new())],
+            }))
+        }
+        ("read" | "readlines" | "readline", Value::Dict(_))
+            if py_file_path(&base).is_some() => {
+            let content = py_file_content(&py_file_path(&base).unwrap());
+            Ok(match name.trim() {
+                "read" => Value::Str(content),
+                "readlines" => Value::List(content.lines()
+                    .map(|l| Value::Str(format!("{l}\n"))).collect()),
+                _ => Value::Str(content.lines().next()
+                    .map(|l| format!("{l}\n")).unwrap_or_default()),
+            })
+        }
         ("pop", Value::List(_)) =>
             Err("pop() 会改列表，请单独写一行语句".into()),
         _ => Err(format!("方法 .{}() 暂不支持试运行", name.trim())),
@@ -2374,8 +3213,8 @@ fn split_args(s: &str) -> Vec<String> {
             }
             None => match c {
                 '"' | '\'' => { quote = Some(c); cur.push(c); }
-                '(' | '[' => { depth += 1; cur.push(c); }
-                ')' | ']' => { depth -= 1; cur.push(c); }
+                '(' | '[' | '{' => { depth += 1; cur.push(c); }
+                ')' | ']' | '}' => { depth -= 1; cur.push(c); }
                 ',' if depth == 0 => {
                     parts.push(cur.trim().to_string());
                     cur = String::new();
@@ -3328,8 +4167,8 @@ fn py_strip_parens(s: &str) -> &str {
                 Some(q) => if c == q { quote = None; },
                 None => match c {
                     '"' | '\'' => quote = Some(c),
-                    '(' | '[' => depth += 1,
-                    ')' | ']' => {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => {
                         depth -= 1;
                         if depth == 0 && i != s.len() - 1 { return s; }
                     }
@@ -3349,15 +4188,19 @@ fn py_find_top_op(s: &str, ops: &[&str], from_right: bool)
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
     let mut found: Option<(usize, &str)> = None;
+    // 已匹配多字符运算符（//、**、<= 等）的后续字符不再参与匹配：
+    // 否则 (lo+hi)//2 的第二个 / 会被当单 / 覆盖，左半截成 "(lo+hi)/"，
+    // 右操作数为空报「表达式为空」；** 同理。
+    let mut skip_until = 0usize;
     for (i, c) in &bytes {
         let i = *i;
         match quote {
             Some(q) => if *c == q { quote = None; },
             None => match c {
                 '"' | '\'' => quote = Some(*c),
-                '(' | '[' => depth += 1,
-                ')' | ']' => depth -= 1,
-                _ if depth == 0 => {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ if depth == 0 && i >= skip_until => {
                     for op in ops {
                         if s[i..].starts_with(op) {
                             // 一元正负号不算二元：左侧为空或运算符/左括号时跳过
@@ -3370,16 +4213,19 @@ fn py_find_top_op(s: &str, ops: &[&str], from_right: bool)
                                     continue;
                                 }
                             }
-                            // ** 与 // 不在基础版内，避免误拆成 * /
+                            // ** 与 // 是更高优先级整组：本组不拆，
+                            // 且整组跳过，第二个 * / 不再误匹配
                             if matches!(*op, "*" | "/")
                                 && (s[i..].starts_with("**")
                                     || s[i..].starts_with("//")) {
-                                continue;
+                                skip_until = i + 2;
+                                break;
                             }
                             if !from_right {
                                 return Some((i, leak_op(op)));
                             }
                             found = Some((i, op));
+                            skip_until = i + op.len();
                             break;
                         }
                     }
@@ -3409,8 +4255,8 @@ fn py_find_top_keyword(s: &str, kw: &str) -> Option<usize> {
             Some(q) => if c == q { quote = None; },
             None => match c {
                 '"' | '\'' => quote = Some(c),
-                '(' | '[' => depth += 1,
-                ')' | ']' => depth -= 1,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
                 _ if depth == 0 && s[i..].starts_with(kw) => {
                     let before_ok = i == 0 || !s[..i].chars().last()
                         .map(|c| c.is_alphanumeric() || c == '_')
@@ -3446,13 +4292,16 @@ fn py_find_top_char(s: &str, target: char) -> Option<usize> {
     for (i, c) in s.char_indices() {
         match quote {
             Some(q) => if c == q { quote = None; },
-            None => match c {
-                '"' | '\'' => quote = Some(c),
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => depth -= 1,
-                _ if depth == 0 && c == target => return Some(i),
-                _ => {}
-            },
+            None => {
+                // 目标本身是括号（如找 '['）时必须先判，否则被深度分支吞掉
+                if depth == 0 && c == target { return Some(i); }
+                match c {
+                    '"' | '\'' => quote = Some(c),
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    _ => {}
+                }
+            }
         }
     }
     None
@@ -3460,26 +4309,40 @@ fn py_find_top_char(s: &str, target: char) -> Option<usize> {
 /// 下标/切片拆分：base[inside] 且右括号在末尾，返回 (base, inside)
 fn py_bracket_parts(s: &str) -> Option<(&str, &str)> {
     if !s.ends_with(']') { return None; }
-    let open = py_find_top_char(s, '[')?;
-    if open == 0 { return None; }
-    // 确认这个 [ 的配对 ] 在末尾
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    for (i, c) in s[open..].char_indices() {
-        match quote {
-            Some(q) => if c == q { quote = None; },
-            None => match c {
-                '"' | '\'' => quote = Some(c),
-                '[' | '(' => depth += 1,
-                ']' | ')' => {
-                    depth -= 1;
-                    if depth == 0 && open + i != s.len() - 1 { return None; }
-                }
-                _ => {}
-            },
+    // 逐个候选 '['：配对 ']' 恰在末尾的才是下标起点。
+    // arr[0] 命中第一个；arr[i][j] 第一个配对在中间、第二个才命中，
+    // base=arr[i] 递归解析；f(x)[0]、[1,2][0] 同理。
+    for (open, c) in s.char_indices() {
+        if c != '[' || open == 0 { continue; }
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        let mut matched_at_end = false;
+        for (i, c2) in s[open..].char_indices() {
+            match quote {
+                Some(q) => if c2 == q { quote = None; },
+                None => match c2 {
+                    '"' | '\'' => quote = Some(c2),
+                    '[' | '(' | '{' => depth += 1,
+                    ']' | ')' | '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            matched_at_end = open + i == s.len() - 1;
+                            break;
+                        }
+                        if depth < 0 { break; }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        if matched_at_end {
+            let base = s[..open].trim();
+            if !base.is_empty() {
+                return Some((base, s[open + 1..s.len() - 1].trim()));
+            }
         }
     }
-    Some((s[..open].trim(), s[open + 1..s.len() - 1].trim()))
+    None
 }
 /// 列表推导解析：elem for vars in iter [if cond]（单层 for）
 fn py_list_comp(inner: &str, line: usize) -> Result<Block, String> {
@@ -3555,13 +4418,28 @@ fn py_fstring(s: &str, line: usize) -> Result<Option<Block>, String> {
                 if depth != 0 {
                     return Err(py_err(line, "f-string 花括号不配对"));
                 }
-                // 格式规格 {x:.2f} 暂不支持，明确降级
-                let expr = match py_find_top_char(&expr, ':') {
-                    Some(_) => return Err(py_err(line,
-                        "f-string 格式规格（如 {x:.2f}）暂不支持")),
-                    None => expr.trim().trim_end_matches('=').to_string(),
+                // 格式规格 {x:.2f} / {x:>8} / {x!r}
+                let (expr, spec) = match py_find_top_char(&expr, ':') {
+                    Some(ci) => (expr[..ci].trim()
+                        .trim_end_matches("!r").trim_end_matches("!s")
+                        .trim_end_matches('=').to_string(),
+                        Some(expr[ci + 1..].trim().to_string())),
+                    None => (expr.trim().trim_end_matches("!r")
+                        .trim_end_matches("!s")
+                        .trim_end_matches('=').to_string(), None),
                 };
-                parts.push(py_expr(&expr, line)?);
+                let inner_b = py_expr(&expr, line)?;
+                parts.push(match spec {
+                    Some(spec) if !spec.is_empty() => {
+                        let mut b = Block::new("py_convert", "format",
+                                               [175,82,222], "format");
+                        b.left_text = expr.clone();
+                        b.right_text = format!("\"{spec}\"");
+                        b.input = Some(Box::new(inner_b));
+                        b
+                    }
+                    _ => inner_b,
+                });
             }
             _ => cur.push(c),
         }
@@ -3583,6 +4461,21 @@ fn py_fstring(s: &str, line: usize) -> Result<Option<Block>, String> {
 }
 /// 解析表达式为可嵌入的表达式积木；不支持的写法报错（带行号）
 fn py_expr(src: &str, line: usize) -> Result<Block, String> {
+    // 元组字面量 (1, 2) / (1,) / ()：外层括号包住整段且内含顶层逗号
+    let raw = src.trim();
+    if raw.starts_with('(') && raw.ends_with(')') && raw.len() >= 2 {
+        let inner = py_strip_parens(&raw[1..raw.len() - 1]);
+        let whole = py_strip_parens(raw) != raw
+            || inner.trim().is_empty();
+        if whole && (inner.trim().is_empty()
+            || py_find_top_char(inner, ',').is_some()) {
+            for part in split_args(inner) {
+                py_expr(&part, line)?;
+            }
+            return Ok(Block::new("tuple_create", "元组",
+                                 [175,82,222], inner.trim()));
+        }
+    }
     let s = py_strip_parens(src);
     if s.is_empty() { return Err(py_err(line, "表达式为空")); }
     if s.parse::<f64>().is_ok() {
@@ -3730,10 +4623,10 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
             return py_list_comp(inner, line);
         }
         for part in split_args(inner) {
-            if part.trim().starts_with('*') {
-                return Err(py_err(line, "列表星号展开暂不支持"));
-            }
-            py_expr(&part, line)?; // 元素可为任意表达式/嵌套列表
+            let part = part.trim().strip_prefix('*')
+                .map(|x| x.trim().to_string())
+                .unwrap_or_else(|| part.trim().to_string());
+            py_expr(&part, line)?; // 元素可为任意表达式/嵌套列表/星号展开
         }
         return Ok(Block::new("list_create", "列表", [175,82,222], inner.trim()));
     }
@@ -3801,10 +4694,20 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
                 }
                 return Ok(b);
             }
-            return py_list_comp(inner, line);
+            // 集合推导 {x for ...}：列表推导后去重成集合
+            let comp = py_list_comp(inner, line)?;
+            let mut b = Block::new("py_convert", "set", [175,82,222], "set");
+            b.left_text = format!("[{inner}]");
+            b.input = Some(Box::new(comp));
+            return Ok(b);
         }
-        if py_find_top_char(inner, ':').is_some() {
+        if py_find_top_char(inner, ':').is_some()
+            || inner.trim_start().starts_with("**") {
             for part in split_args(inner) {
+                if let Some(star) = part.trim().strip_prefix("**") {
+                    py_expr(star.trim(), line)?;
+                    continue;
+                }
                 let colon = py_find_top_char(&part, ':')
                     .ok_or_else(|| py_err(line, "字典项缺少冒号"))?;
                 py_expr(part[..colon].trim(), line)?;
@@ -3926,8 +4829,51 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
         return Ok(Block::new("py_zip", "zip", [175,82,222],
                              &args.join(", ")));
     }
-    // 类型转换 int/float/str/bool/list/tuple/set
+    // 类型转换 int/float/str/bool/list/tuple/set（含零参默认值）
     for fname in ["int", "float", "str", "bool", "list", "tuple", "set"] {
+        if let Some(args) = py_call_args(s, fname) {
+            if args.len() > 1 {
+                return Err(py_err(line, &format!("{fname} 只支持单参数")));
+            }
+            let arg = if args.is_empty() {
+                match fname {
+                    "int" => "0", "float" => "0.0", "str" => "\"\"",
+                    "bool" => "False", "tuple" => "()", _ => "[]",
+                }.to_string()
+            } else { args[0].clone() };
+            let mut b = Block::new("py_convert", fname, [175,82,222], fname);
+            b.left_text = arg.trim().to_string();
+            b.input = Some(Box::new(py_expr(&arg, line)?));
+            return Ok(b);
+        }
+    }
+    // dict() / dict(a=1) / dict(键值对列表)
+    if let Some(args) = py_call_args(s, "dict") {
+        if args.is_empty() {
+            return Ok(Block::new("dict_create", "字典", [175,82,222], ""));
+        }
+        if args.iter().all(|a| py_find_assign(a, "=")
+            .map(|i| py_is_ident(a[..i].trim())).unwrap_or(false)) {
+            let inner = args.iter().map(|a| {
+                let i = py_find_assign(a, "=").unwrap();
+                format!("\"{}\": {}", a[..i].trim(), a[i + 1..].trim())
+            }).collect::<Vec<_>>().join(", ");
+            for a in &args {
+                let i = py_find_assign(a, "=").unwrap();
+                py_expr(a[i + 1..].trim(), line)?;
+            }
+            return Ok(Block::new("dict_create", "字典", [175,82,222], &inner));
+        }
+        if args.len() == 1 {
+            let mut b = Block::new("py_convert", "dict", [175,82,222], "dict");
+            b.left_text = args[0].trim().to_string();
+            b.input = Some(Box::new(py_expr(&args[0], line)?));
+            return Ok(b);
+        }
+        return Err(py_err(line, "dict 参数写法暂不支持"));
+    }
+    // chr/ord/bin/hex/oct/type/repr 单参内置
+    for fname in ["chr", "ord", "bin", "hex", "oct", "type", "repr"] {
         if let Some(args) = py_call_args(s, fname) {
             if args.len() != 1 {
                 return Err(py_err(line, &format!("{fname} 只支持单参数")));
@@ -3938,22 +4884,63 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
             return Ok(b);
         }
     }
+    // isinstance(x, int) / format(x, ".2f")
+    if let Some(args) = py_call_args(s, "isinstance") {
+        if args.len() != 2 {
+            return Err(py_err(line, "isinstance 需要 2 个参数"));
+        }
+        let mut b = Block::new("py_convert", "isinstance", [175,82,222],
+                               &format!("isinstance:{}", args[1].trim()));
+        b.left_text = args[0].trim().to_string();
+        b.input = Some(Box::new(py_expr(&args[0], line)?));
+        return Ok(b);
+    }
+    if let Some(args) = py_call_args(s, "format") {
+        if args.is_empty() || args.len() > 2 {
+            return Err(py_err(line, "format 需要 1~2 个参数"));
+        }
+        let mut b = Block::new("py_convert", "format", [175,82,222], "format");
+        b.left_text = args[0].trim().to_string();
+        b.right_text = args.get(1).map(|a| a.trim().to_string())
+            .unwrap_or_default();
+        b.input = Some(Box::new(py_expr(&args[0], line)?));
+        return Ok(b);
+    }
     // 内置聚合 sum/min/max/sorted/reversed/any/all
     for fname in ["sum", "min", "max", "sorted", "reversed", "any", "all"] {
         if let Some(args) = py_call_args(s, fname) {
-            if args.iter().any(|a| a.contains('=') && !a.contains("==")) {
-                return Err(py_err(line, &format!(
-                    "{fname} 关键字参数（如 key=）暂不支持")));
+            // sorted(x, reverse=True) / sum(x, start) 特殊支持
+            let mut value = fname.to_string();
+            let mut positional: Vec<String> = Vec::new();
+            for a in &args {
+                let a = a.trim();
+                if fname == "sorted" && a.starts_with("reverse=") {
+                    if a["reverse=".len()..].trim() == "True" {
+                        value = "sorted:rev".into();
+                    }
+                } else if a.contains('=') && !a.contains("==")
+                    && py_find_assign(a, "=")
+                        .map(|i| py_is_ident(a[..i].trim()))
+                        .unwrap_or(false) {
+                    return Err(py_err(line, &format!(
+                        "{fname} 关键字参数（如 key=）暂不支持")));
+                } else {
+                    positional.push(a.to_string());
+                }
             }
-            let arg = if args.len() == 1 {
-                args[0].clone()
-            } else if matches!(fname, "min" | "max") && !args.is_empty() {
-                format!("[{}]", args.join(", "))
+            let (arg, extra) = if positional.len() == 1 {
+                (positional[0].clone(), String::new())
+            } else if fname == "sum" && positional.len() == 2 {
+                (positional[0].clone(), positional[1].clone())
+            } else if matches!(fname, "min" | "max")
+                && !positional.is_empty() {
+                (format!("[{}]", positional.join(", ")), String::new())
             } else {
-                return Err(py_err(line, &format!("{fname} 只支持单参数")));
+                return Err(py_err(line, &format!("{fname} 参数个数不对")));
             };
-            let mut b = Block::new("py_builtin", fname, [175,82,222], fname);
+            let mut b = Block::new("py_builtin", fname, [175,82,222], &value);
             b.left_text = arg.trim().to_string();
+            b.right_text = extra;
             b.input = Some(Box::new(py_expr(&arg, line)?));
             return Ok(b);
         }
@@ -3978,6 +4965,46 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
         }
         return py_binary("random", "随机", [48,209,88], "",
                          &args[0], &args[1], line);
+    }
+    // math 常量 / json / os / sys / random 常用
+    for (name, val) in [("math.pi", "3.141592653589793"),
+                        ("math.e", "2.718281828459045")] {
+        if s == name {
+            return Ok(Block::new("math_number", "数字", [48,209,88], val));
+        }
+    }
+    if s == "sys.argv" {
+        return Ok(Block::new("list_create", "列表", [175,82,222], ""));
+    }
+    for (call, kind_val) in [("json.dumps", "json_dumps"),
+                             ("json.loads", "json_loads"),
+                             ("os.path.exists", "os_exists"),
+                             ("random.choice", "random_choice"),
+                             ("Counter", "counter")] {
+        if let Some(args) = py_call_args(s, call) {
+            if args.len() != 1 {
+                return Err(py_err(line, &format!("{call} 只支持单参数")));
+            }
+            let mut b = Block::new("py_convert", call, [175,82,222],
+                                   kind_val);
+            b.left_text = args[0].trim().to_string();
+            b.input = Some(Box::new(py_expr(&args[0], line)?));
+            return Ok(b);
+        }
+    }
+    if s == "random.random()" || s == "time.time()" {
+        let mut b = Block::new("random", "随机", [48,209,88], "");
+        b.left_text = "0".into();
+        b.right_text = "1".into();
+        b.input = Some(Box::new(py_expr("0", line)?));
+        b.input2 = Some(Box::new(py_expr("1", line)?));
+        return Ok(b);
+    }
+    if s == "os.listdir()" || s == "os.getcwd()" {
+        return Ok(Block::new("py_convert", s, [175,82,222],
+                             if s.starts_with("os.listdir") {
+                                 "os_listdir"
+                             } else { "os_getcwd" }));
     }
     // 方法调用 base.method(args)：列表/文本/字典常见方法，支持链式
     if s.ends_with(')') {
@@ -4004,7 +5031,14 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
             let method = rest[..open].trim();
             if !py_is_ident(method) { continue; }
             if let Some(args) = py_call_args(rest, method) {
-                for a in &args { py_expr(a, line)?; }
+                for a in &args {
+                    let a = match py_find_assign(a, "=") {
+                        Some(i) if py_is_ident(a[..i].trim()) =>
+                            a[i + 1..].trim(),
+                        _ => a.trim(),
+                    };
+                    py_expr(a, line)?;
+                }
                 let mut b = Block::new("py_method", method,
                                        [175,82,222], method);
                 b.left_text = base.to_string();
@@ -4013,6 +5047,15 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
                 return Ok(b);
             }
         }
+    }
+    // open(path[, mode]) 文件（试运行虚拟文件）
+    if let Some(args) = py_call_args(s, "open") {
+        if args.is_empty() || args.len() > 2 {
+            return Err(py_err(line, "open 需要文件名和可选模式"));
+        }
+        for a in &args { py_expr(a, line)?; }
+        return Ok(Block::new("py_open", "打开文件", [175,82,222],
+                             &args.join(", ")));
     }
     // 普通函数调用 -> 模块调用表达式（未定义时试运行真报错）
     if s.ends_with(')') {
@@ -4110,7 +5153,7 @@ fn py_make_assign(target: &str, rhs: &str, no: usize,
         return Ok(b);
     }
     if let Some((base, inside)) = py_bracket_parts(target) {
-        if inside.contains(':') {
+        if py_find_top_char(inside, ':').is_some() {
             for part in inside.split(':') {
                 if !part.trim().is_empty() { py_expr(part, no)?; }
             }
@@ -4167,12 +5210,16 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
                                   &format!("装饰器 {t}（已忽略）"))));
     }
     if matches!(t, "import math" | "import time" | "import random"
+        | "import os" | "import sys" | "import json" | "import re"
+        | "import collections" | "import datetime"
         | "from math import *" | "from time import sleep"
-        | "from random import randint")
+        | "from random import randint"
+        | "from collections import Counter"
+        | "from collections import defaultdict")
         || t.starts_with("global ") || t.starts_with("nonlocal ") {
         return Ok(Some(Block::new("comment", "注释", [255,159,10], t)));
     }
-    for kw in ["import ", "from ", "class ", "with ", "yield",
+    for kw in ["import ", "from ", "class ", "yield",
                "async ", "await "] {
         if t.starts_with(kw) {
             return Err(py_err(no, &format!("「{}」暂不支持",
@@ -4182,29 +5229,51 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
     if t == "try:" {
         let body = py_parse_body(lines, idx, indent, vars, modules)?;
         let mut except_body: Option<Block> = None;
+        let mut else_body: Option<Block> = None;
         let mut finally_body: Option<Block> = None;
         let mut exc = String::new();
         let mut exc_var = String::new();
+        // 额外 except 子句以代码文本保存在 right_text（生成时原样输出；
+        // 试运行按第一个 except 处理，不区分异常类型）
+        let mut extra_except = String::new();
         loop {
             let Some(next) = lines.get(*idx) else { break };
             if next.indent != indent { break; }
             let nt = next.text.trim().to_string();
             if nt.starts_with("except") && nt.ends_with(':') {
-                let spec = nt["except".len()..nt.len() - 1].trim();
-                if let Some((ty, var)) = spec.split_once(" as ") {
-                    exc = ty.trim().to_string();
-                    exc_var = var.trim().to_string();
-                    if !vars.contains(&exc_var) { vars.push(exc_var.clone()); }
-                } else {
-                    exc = spec.to_string();
+                let spec = nt["except".len()..nt.len() - 1].trim().to_string();
+                let (ty, var) = match spec.split_once(" as ") {
+                    Some((ty, var)) => (ty.trim().to_string(),
+                                        var.trim().to_string()),
+                    None => (spec.clone(), String::new()),
+                };
+                if !var.is_empty() && !vars.contains(&var) {
+                    vars.push(var.clone());
                 }
                 *idx += 1;
-                except_body = py_parse_body(lines, idx, indent, vars, modules)?;
+                let clause_body =
+                    py_parse_body(lines, idx, indent, vars, modules)?;
+                if except_body.is_none() && extra_except.is_empty() {
+                    exc = ty;
+                    exc_var = var;
+                    except_body = clause_body;
+                } else {
+                    let head = if var.is_empty() {
+                        format!("except {ty}:")
+                    } else {
+                        format!("except {ty} as {var}:")
+                    };
+                    extra_except += &format!("{head}\n{}",
+                        clause_body.as_ref()
+                            .map(|b| b.code(1))
+                            .unwrap_or_else(|| "  pass\n".into()));
+                }
             } else if nt == "finally:" {
                 *idx += 1;
                 finally_body = py_parse_body(lines, idx, indent, vars, modules)?;
             } else if nt == "else:" {
-                return Err(py_err(next.no, "try-else 暂不支持"));
+                *idx += 1;
+                else_body = py_parse_body(lines, idx, indent, vars, modules)?;
             } else { break; }
         }
         if except_body.is_none() && finally_body.is_none() {
@@ -4212,17 +5281,24 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
         }
         let mut b = Block::new("py_try", "尝试", [255,159,10], &exc);
         b.left_text = exc_var;
+        b.right_text = extra_except;
         b.body = body.map(Box::new);
         b.body2 = except_body.map(Box::new);
         b.input = finally_body.map(Box::new);
+        b.input2 = else_body.map(Box::new);
         return Ok(Some(b));
     }
     if t.starts_with("except") || t == "finally:" {
         return Err(py_err(no, "except/finally 必须跟在 try 代码块之后"));
     }
     if let Some(rest) = t.strip_prefix("assert ") {
-        let cond = split_args(rest).into_iter().next().unwrap_or_default();
+        let parts = split_args(rest);
+        let cond = parts.first().cloned().unwrap_or_default();
         let mut b = Block::new("py_assert", "断言", [255,159,10], "");
+        if parts.len() > 1 {
+            b.right_text = parts[1].trim().to_string();
+            py_expr(&parts[1], no)?;
+        }
         py_set_param(&mut b, &cond, no)?;
         return Ok(Some(b));
     }
@@ -4231,15 +5307,48 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
         b.left_text = rest.trim().to_string();
         return Ok(Some(b));
     }
-    if let Some(rest) = t.strip_prefix("raise ") {
-        let msg = rest.trim();
-        let inner = if msg.starts_with("Exception(") && msg.ends_with(')') {
-            &msg["Exception(".len()..msg.len() - 1]
-        } else if msg.starts_with("ValueError(") && msg.ends_with(')') {
-            &msg["ValueError(".len()..msg.len() - 1]
-        } else { msg };
+    if t == "raise" || t.starts_with("raise ") {
+        let msg = t["raise".len()..].trim();
+        let (ty, inner) = if msg.is_empty() {
+            ("Exception".to_string(), "\"重新抛出\"".to_string())
+        } else if let Some(open) = msg.find('(') {
+            let name = msg[..open].trim();
+            if py_is_ident(name) && msg.ends_with(')') {
+                (name.to_string(),
+                 msg[open + 1..msg.len() - 1].trim().to_string())
+            } else {
+                ("Exception".to_string(), msg.to_string())
+            }
+        } else if py_is_ident(msg) {
+            (msg.to_string(), "\"\"".to_string())
+        } else {
+            ("Exception".to_string(), msg.to_string())
+        };
         let mut b = Block::new("py_raise", "抛出错误", [255,159,10], "");
-        py_set_param(&mut b, inner, no)?;
+        b.left_text = ty;
+        py_set_param(&mut b, if inner.is_empty() { "\"\"" } else { &inner },
+                     no)?;
+        return Ok(Some(b));
+    }
+    if let Some(rest) = t.strip_prefix("with ") {
+        let head = rest.strip_suffix(':')
+            .ok_or_else(|| py_err(no, "with 行末需要冒号"))?.trim();
+        let (expr, var) = match head.rsplit_once(" as ") {
+            Some((e, v)) => (e.trim(), v.trim()),
+            None => (head, ""),
+        };
+        if !var.is_empty() && !py_is_ident(var) {
+            return Err(py_err(no, &format!("with 变量「{var}」不合法")));
+        }
+        if !var.is_empty() && !vars.contains(&var.to_string()) {
+            vars.push(var.to_string());
+        }
+        let open_b = py_expr(expr, no)?;
+        let body = py_parse_body(lines, idx, indent, vars, modules)?;
+        let mut b = Block::new("py_with", "打开文件", [175,82,222], head);
+        b.left_text = var.to_string();
+        b.input = Some(Box::new(open_b));
+        b.body = body.map(Box::new);
         return Ok(Some(b));
     }
     // if / elif / else（elif/else 由 if 分支内部消费，单独出现报错）
@@ -4421,7 +5530,7 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
             b.input = Some(Box::new(py_expr("0", no)?));
         } else if split_args(expr).len() > 1 {
             // return a, b -> 返回列表（解包赋值可接）
-            py_set_param(&mut b, &format!("[{expr}]"), no)?;
+            py_set_param(&mut b, &format!("({expr})"), no)?;
         } else {
             py_set_param(&mut b, expr, no)?;
         }
@@ -4523,13 +5632,18 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
     }
     // 列表方法语句 name.sort()/reverse()/extend(x)/remove(x)/pop()/clear()
     for method in ["sort", "reverse", "clear", "pop", "extend", "remove",
-                   "insert", "update"] {
+                   "insert", "update", "add", "discard", "write",
+                   "writelines", "close", "setdefault",
+                   "intersection_update", "difference_update",
+                   "symmetric_difference_update"] {
         if let Some(dot) = t.find(&format!(".{method}(")) {
             if t.ends_with(')') {
                 let name = t[..dot].trim();
                 let arg = t[dot + method.len() + 2..t.len() - 1].trim();
                 if py_is_ident(name) {
-                    if arg.contains('=') && !arg.contains("==") {
+                    if arg.contains('=') && !arg.contains("==")
+                        && !(method == "sort"
+                             && arg.trim().starts_with("reverse=")) {
                         return Err(py_err(no, &format!(
                             ".{method}() 关键字参数暂不支持")));
                     }
@@ -4543,9 +5657,17 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
                             py_expr(&parts[0], no)?;
                             b.right_text = parts[0].trim().to_string();
                             py_set_param(&mut b, &parts[1], no)?;
+                        } else if method == "setdefault"
+                            && parts.len() == 2 {
+                            py_expr(&parts[0], no)?;
+                            b.right_text = parts[0].trim().to_string();
+                            py_set_param(&mut b, &parts[1], no)?;
                         } else if parts.len() != 1 {
                             return Err(py_err(no, &format!(
                                 ".{method}() 参数个数不对")));
+                        } else if method == "sort"
+                            && arg.trim().starts_with("reverse=") {
+                            b.right_text = arg.trim().to_string();
                         } else {
                             py_set_param(&mut b, arg, no)?;
                         }
@@ -4603,9 +5725,12 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
     }
     // 赋值：普通/下标/切片/解包交换/链式/复合赋值
     for (op, aug) in [("**=", Some("**")), ("//=", Some("//")),
+                      ("<<=", Some("<<")), (">>=", Some(">>")),
                       ("+=", Some("+")), ("-=", Some("-")),
                       ("*=", Some("*")), ("/=", Some("/")),
-                      ("%=", Some("%")), ("=", None)] {
+                      ("%=", Some("%")), ("|=", Some("|")),
+                      ("&=", Some("&")), ("^=", Some("^")),
+                      ("=", None)] {
         if let Some(i) = py_find_assign(t, op) {
             let (target, expr) = (t[..i].trim(), t[i + op.len()..].trim());
             if expr.is_empty() {
@@ -4673,7 +5798,7 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
             }
             // 元组右侧 x = 1, 2 -> 列表
             let rhs = if split_args(expr).len() > 1 {
-                format!("[{expr}]")
+                format!("({expr})")
             } else { expr.to_string() };
             return Ok(Some(make_assign(target, &rhs, vars)?));
         }
@@ -4722,8 +5847,8 @@ fn py_call_args(t: &str, fname: &str) -> Option<Vec<String>> {
                 Some(q) => if c == q { quote = None; },
                 None => match c {
                     '"' | '\'' => quote = Some(c),
-                    '(' | '[' => depth += 1,
-                    ')' | ']' => {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => {
                         depth -= 1;
                         if depth == 0 && i != rest.len() - 1 {
                             return None;
@@ -4748,8 +5873,8 @@ fn py_find_assign(t: &str, op: &str) -> Option<usize> {
             Some(q) => if c == q { quote = None; },
             None => match c {
                 '"' | '\'' => quote = Some(c),
-                '(' | '[' => depth += 1,
-                ')' | ']' => depth -= 1,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
                 _ if depth == 0 && t[i..].starts_with(op) => {
                     if op == "=" && (t[i..].starts_with("==")
                         || t[..i].ends_with(|c| matches!(c,
@@ -4918,9 +6043,9 @@ fn ai_blocks_messages(prompt: &str, context: &str)
 
 // ---------- 吸附目标收集 ----------
 #[derive(Clone, Copy, PartialEq)]
-enum SnapKind { Next, Body, Body2, Input, Input2, Before }
+enum SnapKind { Next, Body, Body2, Input, Input2, Before, HeaderInput, AdoptInput, HatNext }
 #[derive(Clone)]
-struct SnapTarget { head: usize, path: Vec<u8>, kind: SnapKind, rect: egui::Rect, bool_slot: bool }
+struct SnapTarget { head: usize, path: Vec<u8>, kind: SnapKind, rect: egui::Rect, bool_slot: bool, capture: egui::Rect, flex: bool }
 
 /// 收集一个链上所有可吸附位置（画布坐标，未缩放）
 fn collect_targets(block: &Block, origin: egui::Pos2, head: usize,
@@ -4938,13 +6063,35 @@ fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: usize,
         origin + (rect.min - origin) * scale, rect.size() * scale);
     // 插入到本块上方（自上往下拖到积木顶部吸附）：此前只有链尾/C腔/槽位，
     // 从上方接近积木顶部没有任何目标，只能自下往上接链尾，故方向不对称。
-    // 帽子/模块定义上方不可插入；表达式不走语句插入。
+    // 帽子上方不可插入（帽子下方走 HatNext）；表达式不走语句插入。
+    // 模块定义同属帽子类型：上方不生成插入目标，独立成链。
     if block.shape() != Shape::Expr && !block.is_hat()
         && block.kind != "module_def" {
         let top = egui::Rect::from_min_size(origin,
             egui::vec2(block.width(), BLOCK_H) * scale);
         out.push(SnapTarget { head, path: path.clone(),
-            kind: SnapKind::Before, rect: top, bool_slot: false });
+            kind: SnapKind::Before, rect: top, bool_slot: false , capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
+    }
+    // 帽子下方宽捕获：语句自上而下压到「程序开始」上即接帽子下方，
+    // 不必精确停在帽子底边下方；帽子已有链时由链头 Before 插入。
+    if block.is_hat() && block.next.is_none() {
+        let tail = egui::Rect::from_min_size(
+            origin + egui::vec2(0.0, BLOCK_H - 8.0) * scale,
+            egui::vec2(block.width(), 32.0) * scale);
+        out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::HatNext,
+            rect: tail, bool_slot: false,
+            capture: sr(egui::Rect::from_min_size(origin,
+                egui::vec2(block.width(), BLOCK_H))),
+            flex: false });
+    }
+    // 独立表达式链头：语句自上而下压过来时把表达式收进语句参数槽，
+    // 数学/数据/变量/模块调用表达式/传感器等表达式块也有吸附反应。
+    if block.shape() == Shape::Expr && path.is_empty() && block.next.is_none() {
+        let r = sr(egui::Rect::from_min_size(origin,
+            egui::vec2(block.width(), block.height())));
+        out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::AdoptInput,
+            rect: r, bool_slot: block.is_bool_expr(), capture: r,
+            flex: matches!(block.kind.as_str(), "var_get" | "module_call_expr") });
     }
     // 双槽表达式左右值槽（比较/逻辑/四则/取项/范围/随机）
     if block.is_binary_expr() {
@@ -4952,31 +6099,57 @@ fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: usize,
         let bool_slot = matches!(block.kind.as_str(),
             "logic_and" | "logic_or" | "logic_op");
         out.push(SnapTarget { head, path: lp, kind: SnapKind::Input,
-            rect: sr(block.cmp_left_rect(origin)), bool_slot });
+            rect: sr(block.cmp_left_rect(origin)), bool_slot, capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
         let mut rp = path.clone(); rp.push(3);
         out.push(SnapTarget { head, path: rp, kind: SnapKind::Input2,
-            rect: sr(block.cmp_right_rect(origin)), bool_slot });
+            rect: sr(block.cmp_right_rect(origin)), bool_slot, capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
+        // 自上而下：表达式压到双槽块头部上方即入最近的槽，
+        // 不必前端小点精确对准槽中心（数学/数据表达式此前无反应主因）
+        let header = sr(egui::Rect::from_min_size(origin,
+            egui::vec2(block.width(), EXPR_H)));
+        let mut lp2 = path.clone(); lp2.push(2);
+        out.push(SnapTarget { head, path: lp2, kind: SnapKind::HeaderInput,
+            rect: sr(block.cmp_left_rect(origin)), bool_slot,
+            capture: header, flex: false });
+        let mut rp2 = path.clone(); rp2.push(3);
+        out.push(SnapTarget { head, path: rp2, kind: SnapKind::HeaderInput,
+            rect: sr(block.cmp_right_rect(origin)), bool_slot,
+            capture: header, flex: false });
     }
     // 单槽表达式槽（非/长度/绝对值/取整/调用表达式）
     if block.is_unary_expr() {
         let mut lp = path.clone(); lp.push(2);
         out.push(SnapTarget { head, path: lp, kind: SnapKind::Input,
             rect: sr(block.not_slot_rect(origin)),
-            bool_slot: block.kind == "logic_not" });
+            bool_slot: block.kind == "logic_not" , capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
+        let mut lp2 = path.clone(); lp2.push(2);
+        out.push(SnapTarget { head, path: lp2, kind: SnapKind::HeaderInput,
+            rect: sr(block.not_slot_rect(origin)),
+            bool_slot: block.kind == "logic_not",
+            capture: sr(egui::Rect::from_min_size(origin,
+                egui::vec2(block.width(), EXPR_H))),
+            flex: false });
     }
     // 参数槽（语句/C形头部右侧；模块定义参数名槽不吸附表达式）
     if block.shape() != Shape::Expr && block.has_param()
         && block.kind != "module_def" {
         out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Input,
             rect: sr(block.slot_rect(origin)),
-            bool_slot: block.is_condition_slot() });
+            bool_slot: block.is_condition_slot() , capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
+        // 自上而下压到语句/C形头部上方即入参数槽（变量/模块/扩展语句同理）
+        out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::HeaderInput,
+            rect: sr(block.slot_rect(origin)),
+            bool_slot: block.is_condition_slot(),
+            capture: sr(egui::Rect::from_min_size(origin,
+                egui::vec2(block.width(), BLOCK_H))),
+            flex: false });
     }
     // C形内部
     if block.shape() == Shape::CBlock {
         let inner = egui::Rect::from_min_size(
             origin + egui::vec2(INDENT, BLOCK_H) * scale,
             egui::vec2(block.width() - INDENT, block.body_h()) * scale);
-        out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Body, rect: inner, bool_slot: false });
+        out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Body, rect: inner, bool_slot: false , capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
         if let Some(body) = &block.body {
             path.push(1);
             collect_targets_scaled(body,
@@ -4990,7 +6163,7 @@ fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: usize,
                 origin + block.body2_offset() * scale,
                 egui::vec2(block.width() - INDENT, block.body2_h()) * scale);
             out.push(SnapTarget { head, path: path.clone(),
-                kind: SnapKind::Body2, rect: inner2, bool_slot: false });
+                kind: SnapKind::Body2, rect: inner2, bool_slot: false , capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
             if let Some(body2) = &block.body2 {
                 path.push(4);
                 collect_targets_scaled(body2, origin + block.body2_offset() * scale,
@@ -5021,11 +6194,12 @@ fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: usize,
             path.pop();
         }
         None => {
-            if block.shape() != Shape::Expr {
+            // 模块定义底栏无凸口：下方不生成链尾目标，不能往定义下接链
+            if block.shape() != Shape::Expr && block.kind != "module_def" {
                 let tail = egui::Rect::from_min_size(
                     origin + egui::vec2(0.0, block.height() - 8.0) * scale,
                     egui::vec2(block.width(), 32.0) * scale);
-                out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Next, rect: tail, bool_slot: false });
+                out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Next, rect: tail, bool_slot: false , capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
             }
         }
     }
@@ -5069,6 +6243,9 @@ struct SnapHint {
 fn snap_candidate(targets: &[SnapTarget], drag: &Block,
              drag_pos: egui::Pos2, zoom: f32,
              radius_factor: f32) -> Option<SnapHint> {
+    // 模块定义与「程序开始」同属帽子类型，独立成链、不参与普通吸附：
+    // 拖定义到帽子下方/链头/中间/链尾/C腔都不吸附（腔内装积木是
+    // 别人吸进定义 body，不受此限）；定义上方/下方目标 collect 已不生成。
     if drag.kind == "module_def" { return None; }
     // 帽子块此前被整体排除：拖「程序开始」到链上方永远不建链，
     // 视觉堆叠成假连接。帽子只允许插入链头上方（其底边接链头），
@@ -5079,21 +6256,72 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
     let drag_flex = matches!(drag.kind.as_str(), "var_get" | "module_call_expr");
     let mut best: Option<(f32, SnapTarget, f32, f32)> = None;
     for t in targets {
-        let (limit, penalty, ideal) = match t.kind {
+        // 宽捕获区距离：锚点在区内为 0，区外为切比雪夫超出量
+        let zone_dist = |zone: egui::Rect| {
+            let dx = (zone.left() - anchor.x).max(anchor.x - zone.right()).max(0.0);
+            let dy = (zone.top() - anchor.y).max(anchor.y - zone.bottom()).max(0.0);
+            dx.max(dy)
+        };
+        let (limit, penalty, ideal, zone) = match t.kind {
             SnapKind::Input | SnapKind::Input2 => {
                 if !is_expr { continue; }
+                // 形状互斥：布尔槽只收布尔/灵活块，数值槽不收布尔块
                 if t.bool_slot && !drag_bool && !drag_flex { continue; }
-                (28.0, 0.0, t.rect.center())
+                if !t.bool_slot && drag_bool && !drag_flex { continue; }
+                (28.0, 0.0, t.rect.center(), None)
+            }
+            SnapKind::HeaderInput => {
+                // 表达式自上而下压到头部上方即入槽：捕获区为头部上方
+                // 一带（锚点略压入头部 10px 内仍算），不靠槽中心精确对准。
+                // 数学/数据/变量/模块表达式/传感器此前只有 28px 精确判定，
+                // 左对齐拖下来毫无反应，与逻辑语句块的宽判定不对称。
+                if !is_expr { continue; }
+                if t.bool_slot && !drag_bool && !drag_flex { continue; }
+                if !t.bool_slot && drag_bool && !drag_flex { continue; }
+                let zone = egui::Rect::from_min_max(
+                    egui::pos2(t.capture.left() - 64.0,
+                               t.capture.top() - EXPR_H - 32.0),
+                    egui::pos2(t.capture.right() + 16.0,
+                               t.capture.top()));
+                // 双槽时离哪个槽中心近选哪个
+                let near = ((anchor.x - t.rect.center().x).abs() / 16.0).min(8.0);
+                (8.0, 6.0 + near, t.rect.center(), Some(zone_dist(zone)))
+            }
+            SnapKind::HatNext => {
+                // 所有语句/C形块（含模块调用、扩展语句；定义除外）自上而下
+                // 压到帽子上即真接帽子下方，不必停在帽子底边下方窄区
+                if is_expr || drag.is_hat() { continue; }
+                let zone = egui::Rect::from_min_max(
+                    egui::pos2(t.capture.left() - 64.0, t.capture.top() - 48.0),
+                    egui::pos2(t.capture.right() + 16.0,
+                               t.capture.bottom() + 10.0));
+                (16.0, 2.0, t.rect.center(), Some(zone_dist(zone)))
+            }
+            SnapKind::AdoptInput => {
+                // 语句自上而下压到独立表达式上：表达式收进语句参数槽
+                if is_expr || drag.is_hat() || drag.kind == "module_def"
+                    || !drag.has_param() { continue; }
+                if drag.is_condition_slot() && !t.bool_slot && !t.flex {
+                    continue;
+                }
+                if !drag.is_condition_slot() && t.bool_slot && !t.flex {
+                    continue;
+                }
+                let zone = egui::Rect::from_min_max(
+                    egui::pos2(t.capture.left() - 64.0,
+                               t.capture.top() - drag.chain_height() - 42.0),
+                    egui::pos2(t.capture.right() + 16.0, t.capture.bottom()));
+                (16.0, 6.0, t.rect.center(), Some(zone_dist(zone)))
             }
             SnapKind::Body | SnapKind::Body2 => {
                 if is_expr || drag.is_hat() { continue; }
-                (48.0, 4.0, t.rect.min + egui::vec2(2.0, BLOCK_H / 2.0))
+                (48.0, 4.0, t.rect.min + egui::vec2(2.0, BLOCK_H / 2.0), None)
             }
             SnapKind::Next => {
                 if is_expr || drag.is_hat() { continue; }
                 (48.0, 8.0,
                  egui::pos2(t.rect.min.x + 2.0,
-                            t.rect.min.y + 8.0 + BLOCK_H / 2.0))
+                            t.rect.min.y + 8.0 + BLOCK_H / 2.0), None)
             }
             SnapKind::Before => {
                 if is_expr { continue; }
@@ -5105,14 +6333,14 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
                 (64.0, 2.0,
                  egui::pos2(t.rect.min.x + 2.0,
                             t.rect.min.y - drag.chain_height()
-                                + BLOCK_H / 2.0))
+                                + BLOCK_H / 2.0), None)
             }
         };
         let limit = limit / zoom.max(0.1);
         // 切比雪夫距离（方形容差）：四方向及斜向接近同等容差，
         // 欧氏圆形容差在斜向（自上往下常带横向偏移）时提前失效
         let d = anchor - ideal;
-        let dist = d.x.abs().max(d.y.abs());
+        let dist = zone.unwrap_or_else(|| d.x.abs().max(d.y.abs()));
         if dist > limit * radius_factor { continue; }
         let score = dist + penalty;
         if best.as_ref().map(|(bs, _, _, _)| score < *bs).unwrap_or(true) {
@@ -5130,7 +6358,7 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
 fn snap_landing_rect(hint: &SnapHint, drag: &Block) -> egui::Rect {
     let t = &hint.target;
     match t.kind {
-        SnapKind::Input | SnapKind::Input2 => {
+        SnapKind::Input | SnapKind::Input2 | SnapKind::HeaderInput => {
             // 嵌入后按槽高缩放并在槽内居中，与 draw_slot 一致
             let scale = t.rect.height() / drag.height().max(1.0);
             let size = egui::vec2(drag.width(), drag.height()) * scale;
@@ -5138,8 +6366,12 @@ fn snap_landing_rect(hint: &SnapHint, drag: &Block) -> egui::Rect {
         }
         SnapKind::Body | SnapKind::Body2 => egui::Rect::from_min_size(
             t.rect.min, egui::vec2(drag.chain_width(), drag.chain_height())),
-        SnapKind::Next => egui::Rect::from_min_size(
+        SnapKind::Next | SnapKind::HatNext => egui::Rect::from_min_size(
             t.rect.min + egui::vec2(0.0, 8.0),
+            egui::vec2(drag.chain_width(), drag.chain_height())),
+        SnapKind::AdoptInput => egui::Rect::from_min_size(
+            egui::pos2(t.capture.min.x,
+                       t.capture.min.y - drag.chain_height()),
             egui::vec2(drag.chain_width(), drag.chain_height())),
         SnapKind::Before => egui::Rect::from_min_size(
             egui::pos2(t.rect.min.x,
@@ -5194,7 +6426,7 @@ fn draw_snap_hint(painter: &egui::Painter, hint: &SnapHint, drag: &Block,
         SnapKind::Body | SnapKind::Body2 => egui::Rect::from_min_size(
             slot.min, egui::vec2(slot.width(),
                 slot.height().min(BLOCK_H * 0.55 * zoom))),
-        SnapKind::Before => egui::Rect::from_min_size(
+        SnapKind::Before | SnapKind::HatNext => egui::Rect::from_min_size(
             slot.min, egui::vec2(slot.width(), 10.0 * zoom)),
         _ => slot,
     };
@@ -5248,6 +6480,31 @@ fn apply_snap(canvas: &mut Vec<Block>, drag: usize,
     if drag >= canvas.len() || target.head >= canvas.len() || drag == target.head {
         return None;
     }
+    if target.kind == SnapKind::AdoptInput {
+        let mut dragged = canvas.remove(drag);
+        let t = if drag < target.head { target.head - 1 } else { target.head };
+        if t >= canvas.len() || canvas[t].next.is_some() {
+            canvas.push(dragged);
+            return None;
+        }
+        let expr = canvas.remove(t);
+        let mut evicted = dragged.input.take().map(|b| *b);
+        if evicted.is_none() {
+            let old_text = std::mem::take(&mut dragged.value);
+            evicted = evicted_text_block(&old_text);
+        } else {
+            dragged.value.clear();
+        }
+        dragged.input = Some(Box::new(expr));
+        let at = drag.min(t).min(canvas.len());
+        let (ex, ey) = (dragged.x + dragged.width() + 24.0, dragged.y);
+        canvas.insert(at, dragged);
+        if let Some(mut old) = evicted {
+            old.x = ex; old.y = ey;
+            canvas.push(old);
+        }
+        return Some(at);
+    }
     let dragged = canvas.remove(drag);
     let t = if drag < target.head { target.head - 1 } else { target.head };
     // 插入到目标块上方：拖拽链尾接目标块，原位置由拖拽链占据
@@ -5287,6 +6544,12 @@ fn apply_snap(canvas: &mut Vec<Block>, drag: usize,
     // 比较块左右槽的 target.path 末尾带 2/3，host 应为比较块本身
     let host_path: Vec<u8> = match target.kind {
         SnapKind::Input2 => target.path[..target.path.len() - 1].to_vec(),
+        SnapKind::HeaderInput
+            if matches!(target.path.last(), Some(&2) | Some(&3))
+                && canvas[t].get_path(&target.path[..target.path.len() - 1])
+                    .map(|b| b.is_binary_expr() || b.is_unary_expr())
+                    .unwrap_or(false) =>
+            target.path[..target.path.len() - 1].to_vec(),
         SnapKind::Input
             if target.path.last() == Some(&2)
                 && canvas[t].get_path(&target.path[..target.path.len() - 1])
@@ -5297,8 +6560,8 @@ fn apply_snap(canvas: &mut Vec<Block>, drag: usize,
     };
     if let Some(host) = canvas[t].get_mut_path(&host_path) {
         match target.kind {
-            SnapKind::Before => unreachable!(), // 上方已处理
-            SnapKind::Next => append_next(host, dragged),
+            SnapKind::Before | SnapKind::AdoptInput => unreachable!(), // 上方已处理
+            SnapKind::Next | SnapKind::HatNext => append_next(host, dragged),
             SnapKind::Body => match &mut host.body {
                 Some(body) => append_next(body, dragged),
                 None => host.body = Some(Box::new(dragged)),
@@ -5307,7 +6570,21 @@ fn apply_snap(canvas: &mut Vec<Block>, drag: usize,
                 Some(body2) => append_next(body2, dragged),
                 None => host.body2 = Some(Box::new(dragged)),
             },
-            SnapKind::Input => {
+            SnapKind::Input | SnapKind::HeaderInput
+                if target.kind == SnapKind::HeaderInput
+                    && target.path.last() == Some(&3)
+                    && (host.is_binary_expr()) => {
+                // 头部捕获入双槽右框
+                evicted = host.input2.take().map(|b| *b);
+                if evicted.is_none() {
+                    let old_text = std::mem::take(&mut host.right_text);
+                    evicted = evicted_text_block(&old_text);
+                } else {
+                    host.right_text.clear();
+                }
+                host.input2 = Some(Box::new(dragged));
+            }
+            SnapKind::Input | SnapKind::HeaderInput => {
                 evicted = host.input.take().map(|b| *b);
                 if evicted.is_none() {
                     // 比较/单槽左值或语句参数槽已有手填值（如 10）：
@@ -5592,7 +6869,20 @@ fn block_svg(block: &Block, depth: usize) -> (String, f32, f32) {
             let inner = block.body_h();
             let total = block.height();
             let y1 = BLOCK_H; let y2 = BLOCK_H + inner;
-            if block.has_else_branch() {
+            if block.kind == "module_def" {
+                // 定义帽子外型：与程序开始同款圆顶、无上凹口，保留 C 腔；
+                // 底栏无下凸口，独立成链不接普通链
+                format!("M 1 {hb} Q 1 2 {dome} 2 H {wr} Q {w1} 2 {w1} 12 \
+                         V {y1a} Q {w1} {y1} {wr} {y1} H {indr} \
+                         Q {ind} {y1} {ind} {y1b} V {y2a} Q {ind} {y2} {indr} {y2} \
+                         H {wr} Q {w1} {y2} {w1} {y2b} V {tb} \
+                         Q {w1} {t1} {wr} {t1} H 9 Q 1 {t1} 1 {tb} Z",
+                    dome = (w * 0.38).max(46.0), hb = BLOCK_H - 11.0,
+                    wr = w - 9.0, w1 = w - 1.0, y1a = y1 - 9.0,
+                    ind = INDENT + 2.0, indr = INDENT + 10.0,
+                    y1b = y1 + 8.0, y2a = y2 - 8.0, y2b = y2 + 9.0,
+                    tb = total - 9.0, t1 = total - 1.0)
+            } else if block.has_else_branch() {
                 // 双腔：头部 / 第一腔 / 否则横栏 / 第二腔 / 底栏
                 let y3 = y2 + ELSE_BAR;
                 let y4 = y3 + block.body2_h();
@@ -5624,7 +6914,8 @@ fn block_svg(block: &Block, depth: usize) -> (String, f32, f32) {
     let h = match block.shape() {
         Shape::Expr => EXPR_H,
         Shape::Statement => BLOCK_H + 6.0,
-        Shape::CBlock => block.height() + 6.0,
+        Shape::CBlock => block.height()
+            + if block.kind == "module_def" { 0.0 } else { 6.0 },
     };
     (format!("<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}' \
                viewBox='0 0 {w} {h}'><path d='{path}' fill='{fill}' \
@@ -5700,7 +6991,7 @@ fn draw_slot(ctx: &egui::Context, cache: &mut TexCache,
             let origin = slot.min + egui::vec2(
                 ((slot.width() - e.width() * scale) / 2.0).max(0.0), 0.0);
             draw_block_depth(ctx, cache, painter, e, origin, scale, depth + 1);
-        }
+        , capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false }
         None => {
             if bool_slot {
                 painter.add(egui::Shape::convex_polygon(hexagon_points(slot),
@@ -5790,7 +7081,7 @@ fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::P
             }
         }
         Shape::Statement | Shape::CBlock => {
-            let label_y = if block.is_hat() { BLOCK_H*zoom/2.0 + 4.0*zoom }
+            let label_y = if block.is_hat_shape() { BLOCK_H*zoom/2.0 + 4.0*zoom }
                 else { BLOCK_H*zoom/2.0 };
             bold_text(painter, origin + egui::vec2(14.0*zoom, label_y),
                 egui::Align2::LEFT_CENTER, &block.prefix_label(), 15.5, zoom);
@@ -5951,11 +7242,22 @@ fn block_outline_points(block: &Block) -> Vec<egui::Vec2> {
             let (ind, indr) = (INDENT + 2.0, INDENT + 10.0);
             let y1 = BLOCK_H;
             let y2 = BLOCK_H + block.body_h();
-            for (x, y) in [(9.0, 1.0), (18.0, 1.0), (23.0, 7.0),
-                           (39.0, 7.0), (44.0, 1.0), (wr, 1.0)] {
-                push(&mut pts, x, y);
+            if block.kind == "module_def" {
+                // 定义帽子圆顶（与程序开始同款），无上凹口
+                push(&mut pts, 1.0, BLOCK_H - 11.0);
+                outline_quad(&mut pts, egui::vec2(1.0, 2.0),
+                             egui::vec2((w * 0.38).max(46.0), 2.0));
+                push(&mut pts, wr, 2.0);
+                outline_quad(&mut pts, egui::vec2(w1, 2.0),
+                             egui::vec2(w1, 12.0));
+            } else {
+                for (x, y) in [(9.0, 1.0), (18.0, 1.0), (23.0, 7.0),
+                               (39.0, 7.0), (44.0, 1.0), (wr, 1.0)] {
+                    push(&mut pts, x, y);
+                }
+                outline_quad(&mut pts, egui::vec2(w1, 1.0),
+                             egui::vec2(w1, 9.0));
             }
-            outline_quad(&mut pts, egui::vec2(w1, 1.0), egui::vec2(w1, 9.0));
             push(&mut pts, w1, y1 - 9.0);
             outline_quad(&mut pts, egui::vec2(w1, y1), egui::vec2(wr, y1));
             push(&mut pts, indr, y1);
@@ -5982,15 +7284,23 @@ fn block_outline_points(block: &Block) -> Vec<egui::Vec2> {
             push(&mut pts, w1, total - 9.0);
             outline_quad(&mut pts, egui::vec2(w1, total - 1.0),
                          egui::vec2(wr, total - 1.0));
-            for (x, y) in [(44.0, total - 1.0), (39.0, total + 5.0),
-                           (23.0, total + 5.0), (18.0, total - 1.0),
-                           (9.0, total - 1.0)] {
-                push(&mut pts, x, y);
+            if block.kind == "module_def" {
+                // 定义底栏无下凸口，左侧直边回圆顶起点闭合
+                push(&mut pts, 9.0, total - 1.0);
+                outline_quad(&mut pts, egui::vec2(1.0, total - 1.0),
+                             egui::vec2(1.0, total - 9.0));
+            } else {
+                for (x, y) in [(44.0, total - 1.0), (39.0, total + 5.0),
+                               (23.0, total + 5.0), (18.0, total - 1.0),
+                               (9.0, total - 1.0)] {
+                    push(&mut pts, x, y);
+                }
+                outline_quad(&mut pts, egui::vec2(1.0, total - 1.0),
+                             egui::vec2(1.0, total - 9.0));
+                push(&mut pts, 1.0, 9.0);
+                outline_quad(&mut pts, egui::vec2(1.0, 1.0),
+                             egui::vec2(9.0, 1.0));
             }
-            outline_quad(&mut pts, egui::vec2(1.0, total - 1.0),
-                         egui::vec2(1.0, total - 9.0));
-            push(&mut pts, 1.0, 9.0);
-            outline_quad(&mut pts, egui::vec2(1.0, 1.0), egui::vec2(9.0, 1.0));
         }
     } }
     pts
@@ -6721,7 +8031,7 @@ const FAQ: &[Faq] = &[
         answer: "AI 生成代码功能暂时中断，入口已隐藏。代码反向生成仍可用：粘贴 Python 到模块面板代码反向框，点「解析并生成积木」。" },
     Faq { title: "代码反向生成", core: &["反向生成", "代码变积木", "粘贴代码"],
         keys: &["python", "解析"],
-        answer: "模块面板「代码反向生成」页签粘贴 Python 代码，点解析就生成积木链。支持基础语法（print/赋值/if/for/while/def 等），超出范围会报行号、整段不生成，改掉那行再试。" },
+        answer: "右侧「查看代码」旁点「反向生成」（或模块面板「代码反向生成」页签）粘贴 Python 代码，点解析就生成积木链。支持基础语法（print/赋值/if/for/while/def 等），超出范围会报行号、整段不生成，改掉那行再试。" },
     Faq { title: "目标语言", core: &["micropython", "python区别", "目标语言"],
         keys: &["代码", "区别"],
         answer: "设置里可以切换生成 Python 还是 MicroPython，点右侧「查看代码」打开独立面板会跟着变。积木逻辑一样，区别主要在导入库的写法，MicroPython 是给开发板用的精简版。" },
@@ -6790,7 +8100,7 @@ const FAQ: &[Faq] = &[
         answer: "「输入」积木运行时让用户打字输入。试运行没有交互输入，会明确报错；它主要给真机/终端运行用，练习时先用变量赋值代替。" },
     Faq { title: "模块与返回", core: &["模块", "函数", "自定义积木", "返回", "调用"],
         keys: &["定义", "打包", "参数"],
-        answer: "把一组积木打包成模块：先在「模块」分类建模块，用「定义」腔装积木，之后「调用」就能重复用。定义里放「返回」积木，调用表达式就能拿到结果值。" },
+        answer: "把一组积木打包成模块：先在「模块」分类建模块，用「定义」腔装积木，之后「调用」就能重复用。定义和「程序开始」同属帽子类型、独立放画布，不用接进主链；调用接在程序开始下方。定义里放「返回」积木，调用表达式就能拿到结果值。" },
     Faq { title: "随机数", core: &["随机", "random"],
         keys: &["抽奖", "任意"],
         answer: "「随机」积木在最小到最大之间随机取一个数（含两端），每次运行可能不同。做抽奖、随机方向都用它。" },
@@ -7553,8 +8863,10 @@ struct App {
     copy_msg: String,
     right_collapsed: bool,   // 右侧栏收缩到边栏（只留窄边，点开恢复）
     show_code_panel: bool,   // 代码预览独立展开面板
+    show_reverse_panel: bool, // 代码反向生成快速面板（查看代码旁入口）
     show_output_panel: bool, // 输出独立展开面板
     code_panel_rect: Option<egui::Rect>,
+    reverse_panel_rect: Option<egui::Rect>,
     output_panel_rect: Option<egui::Rect>,
     modules: Vec<String>,
     new_module_input: String,
@@ -7683,7 +8995,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.75 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.76 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -7698,8 +9010,10 @@ impl Default for App {
                press_springs: HashMap::new(), trash_spring: Spring::new(1.0),
                variables: variables0, new_var_input: String::new(),
                var_msg: String::new(), theme_manual: false, copy_msg: String::new(),
-               right_collapsed: false, show_code_panel: false, show_output_panel: false,
-               code_panel_rect: None, output_panel_rect: None,
+               right_collapsed: false, show_code_panel: false,
+               show_reverse_panel: false, show_output_panel: false,
+               code_panel_rect: None, reverse_panel_rect: None,
+               output_panel_rect: None,
                modules: modules0, new_module_input: String::new(),
                module_msg: String::new(), flyout_drag: None, canvas_rect: None,
                detach_drag: None, detach_grab: egui::Vec2::ZERO, context_menu: None, context_menu_just_opened: false, context_menu_pre: None,
@@ -8550,6 +9864,44 @@ impl App {
         self.show_extension_manager = true;
         self.ext_panel_just_opened = true;
     }
+    /// 代码反向解析并生成积木：模块面板页签与右侧快速面板共用。
+    /// 成功返回 true（调用方关闭所在面板看画布）；失败报行号留面板改。
+    fn apply_code_reverse(&mut self) -> bool {
+        match parse_python_to_blocks(&self.code_reverse_input.clone()) {
+            Ok((mut chain, new_vars, new_modules)) => {
+                self.snapshot();
+                let slot = self.canvas.len();
+                chain.x = 80.0 + (slot % 4) as f32 * 48.0;
+                chain.y = 80.0 + (slot % 3) as f32 * 40.0;
+                for v in &new_vars {
+                    if !self.variables.contains(v) {
+                        self.variables.push(v.clone());
+                    }
+                }
+                for m in &new_modules {
+                    if !self.modules.contains(m) {
+                        self.modules.push(m.clone());
+                    }
+                }
+                let has_hat = self.canvas.iter().any(|b| b.is_hat());
+                self.canvas.push(chain);
+                self.selected = Some(self.canvas.len() - 1);
+                self.code_reverse_msg = format!(
+                    "已生成积木链（新变量 {} 个、新模块 {} 个）{}",
+                    new_vars.len(), new_modules.len(),
+                    if has_hat {
+                        "；画布已有程序开始帽子，试运行只跑帽子链，请把新链拼到帽子下方"
+                    } else { "" });
+                self.output.push(self.code_reverse_msg.clone());
+                true
+            }
+            Err(e) => {
+                self.code_reverse_msg = format!("错误：{e}");
+                self.output.push(self.code_reverse_msg.clone());
+                false
+            }
+        }
+    }
     fn snapshot(&mut self) {
         self.undo_stack.push((self.canvas.clone(),
                               self.variables.clone(), self.modules.clone()));
@@ -8887,6 +10239,9 @@ impl eframe::App for App {
             } else if self.show_output_panel {
                 self.show_output_panel = false;
                 self.output_panel_rect = None;
+            } else if self.show_reverse_panel {
+                self.show_reverse_panel = false;
+                self.reverse_panel_rect = None;
             } else if self.show_code_panel {
                 self.show_code_panel = false;
                 self.code_panel_rect = None;
@@ -9433,12 +10788,22 @@ impl eframe::App for App {
                 }
                 ui.separator();
             }
-            // 右侧不常驻代码预览框，想看点按钮打开独立代码面板
+            // 右侧不常驻代码预览框：查看代码与反向生成并排快速入口，
+            // 各开独立面板；反向面板与模块面板页签共用同一代码框。
             ui.horizontal(|ui| {
                 if ui.button(if self.show_code_panel {
                     "收起代码" } else { "查看代码" }).clicked() {
                     self.show_code_panel = !self.show_code_panel;
                     if !self.show_code_panel { self.code_panel_rect = None; }
+                }
+                if ui.button(if self.show_reverse_panel {
+                    "收起反向" } else { "反向生成" })
+                    .on_hover_text("粘贴 Python 代码，解析生成积木")
+                    .clicked() {
+                    self.show_reverse_panel = !self.show_reverse_panel;
+                    if !self.show_reverse_panel {
+                        self.reverse_panel_rect = None;
+                    }
                 }
                 ui.label(egui::RichText::new(self.target_lang.name())
                     .size(12.0).color(ui.visuals().weak_text_color()));
@@ -9548,15 +10913,6 @@ impl eframe::App for App {
                     }
                 }
             }
-            // AI 生成代码框已去掉（功能暂时中断）；代码反向框入口保留
-            if !self.code_reverse_input.is_empty() {
-                ui.separator();
-                if ui.button("打开代码反向框").clicked() {
-                    self.ext_tab = "code".into();
-                    self.show_extension_manager = true;
-                    self.ext_panel_just_opened = true;
-                }
-            }
           }
         });
 
@@ -9590,6 +10946,66 @@ impl eframe::App for App {
             if !open {
                 self.show_code_panel = false;
                 self.code_panel_rect = None;
+            }
+        }
+        // 代码反向生成快速面板：查看代码旁入口，代码框/示例/清空/解析
+        // 与模块面板「代码反向生成」页签共用 code_reverse_input/msg，
+        // 两处打开看到同一份代码，解析走同一 apply_code_reverse。
+        if self.show_reverse_panel {
+            let mut open = true;
+            let mut reverse_generate = false;
+            let resp = egui::Window::new("代码反向生成")
+                .id(egui::Id::new("code_reverse_panel"))
+                .open(&mut open)
+                .order(egui::Order::Foreground)
+                .default_size([640.0, 520.0])
+                .min_size([420.0, 320.0])
+                .resizable(true).movable(true)
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new(
+                        "粘贴 Python 代码，真解析生成积木链（全有或全无，超出范围报行号）。")
+                        .size(12.0).color(ui.visuals().weak_text_color()));
+                    ui.add(egui::TextEdit::multiline(
+                        &mut self.code_reverse_input)
+                        .hint_text("粘贴 Python 代码，如 print(1 + 2)")
+                        .font(egui::TextStyle::Monospace)
+                        .desired_rows(((ui.available_height() - 110.0)
+                            / 18.0).clamp(6.0, 60.0) as usize)
+                        .desired_width(f32::INFINITY));
+                    ui.horizontal(|ui| {
+                        if ui.button("填入示例").clicked() {
+                            self.code_reverse_input =
+                                CODE_REVERSE_EXAMPLE.into();
+                            self.code_reverse_msg.clear();
+                        }
+                        if ui.button("清空").clicked() {
+                            self.code_reverse_input.clear();
+                            self.code_reverse_msg.clear();
+                        }
+                        if ui.button("解析并生成积木").clicked() {
+                            reverse_generate = true;
+                        }
+                    });
+                    if !self.code_reverse_msg.is_empty() {
+                        let is_err =
+                            self.code_reverse_msg.starts_with("错误");
+                        ui.label(egui::RichText::new(&self.code_reverse_msg)
+                            .size(12.0)
+                            .color(if is_err {
+                                egui::Color32::from_rgb(255, 59, 48)
+                            } else { ui.visuals().weak_text_color() }));
+                    }
+                });
+            if let Some(resp) = resp {
+                self.reverse_panel_rect = Some(resp.response.rect);
+            }
+            if reverse_generate && self.apply_code_reverse() {
+                // 成功关面板看画布新链；失败留在面板改代码
+                open = false;
+            }
+            if !open {
+                self.show_reverse_panel = false;
+                self.reverse_panel_rect = None;
             }
         }
         // 输出独立展开面板：可拖动缩放，完整内容双向滚动，右键复制行
@@ -10214,7 +11630,7 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             if ui.button("填入示例").clicked() {
                                 self.code_reverse_input =
-                                    "total = 0\nfor i in range(5):\n    total += i\nif total >= 10:\n    print(total)\nelse:\n    print(\"small\")\n".into();
+                                    CODE_REVERSE_EXAMPLE.into();
                                 self.code_reverse_msg.clear();
                             }
                             if ui.button("清空").clicked() {
@@ -10408,40 +11824,8 @@ impl eframe::App for App {
                 self.ext_panel_rect = None;
                 self.ext_panel_blank.clear();
             }
-            if code_reverse_generate {
-                match parse_python_to_blocks(&self.code_reverse_input.clone()) {
-                    Ok((mut chain, new_vars, new_modules)) => {
-                        self.snapshot();
-                        let slot = self.canvas.len();
-                        chain.x = 80.0 + (slot % 4) as f32 * 48.0;
-                        chain.y = 80.0 + (slot % 3) as f32 * 40.0;
-                        for v in &new_vars {
-                            if !self.variables.contains(v) {
-                                self.variables.push(v.clone());
-                            }
-                        }
-                        for m in &new_modules {
-                            if !self.modules.contains(m) {
-                                self.modules.push(m.clone());
-                            }
-                        }
-                        let has_hat = self.canvas.iter().any(|b| b.is_hat());
-                        self.canvas.push(chain);
-                        self.selected = Some(self.canvas.len() - 1);
-                        self.code_reverse_msg = format!(
-                            "已生成积木链（新变量 {} 个、新模块 {} 个）{}",
-                            new_vars.len(), new_modules.len(),
-                            if has_hat {
-                                "；画布已有程序开始帽子，试运行只跑帽子链，请把新链拼到帽子下方"
-                            } else { "" });
-                        self.output.push(self.code_reverse_msg.clone());
-                        self.show_extension_manager = false;
-                    }
-                    Err(e) => {
-                        self.code_reverse_msg = format!("错误：{e}");
-                        self.output.push(self.code_reverse_msg.clone());
-                    }
-                }
+            if code_reverse_generate && self.apply_code_reverse() {
+                self.show_extension_manager = false;
             }
             for id in fav_toggles {
                 if self.favorite_extensions.contains(&id) {
@@ -10473,6 +11857,8 @@ impl eframe::App for App {
                     self.ai_assistant_rect.map(|r| r.contains(pointer))
                         .unwrap_or(false)
                     || self.code_panel_rect.map(|r| r.contains(pointer))
+                        .unwrap_or(false)
+                    || self.reverse_panel_rect.map(|r| r.contains(pointer))
                         .unwrap_or(false)
                     || self.output_panel_rect.map(|r| r.contains(pointer))
                         .unwrap_or(false)).unwrap_or(false);
@@ -12586,6 +13972,61 @@ mod tests {
         let mut out_b = Vec::new();
         chain_b.run(&mut HashMap::new(), &mut out_b, &map_b, 0, 0, 0);
         assert_eq!(out_b, vec!["[1, 2, 5, 7, 9]".to_string()]);
+        // 快速排序：arr[0] 赋值/arr[1:] 切片推导/递归调用/列表拼接 return
+        let quick_code = "def quick_sort(arr):\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[0]\n    left = [x for x in arr[1:] if x < pivot]\n    right = [x for x in arr[1:] if x >= pivot]\n    return quick_sort(left) + [pivot] + quick_sort(right)\n\ndata = [38, 27, 43, 3, 9, 82, 10]\nprint(quick_sort(data))\n";
+        let (chain_q, _, _) = parse_python_to_blocks(quick_code).unwrap();
+        let mut map_q = HashMap::new();
+        collect_modules(&chain_q, &mut map_q);
+        let mut out_q = Vec::new();
+        chain_q.run(&mut HashMap::new(), &mut out_q, &map_q, 0, 0, 0);
+        assert_eq!(out_q, vec!["[3, 9, 10, 27, 38, 43, 82]".to_string()]);
+        // 下标读取全面位置：嵌套下标/负下标/return 下标/推导内下标
+        let (chain_i, _, _) = parse_python_to_blocks(
+            "grid = [[1, 2], [3, 4]]\nprint(grid[1][0] + grid[-1][-1])\nprint([grid[i][1] for i in range(2)])\n")
+            .unwrap();
+        let mut out_i = Vec::new();
+        chain_i.run(&mut HashMap::new(), &mut out_i, &HashMap::new(), 0, 0, 0);
+        assert_eq!(out_i, vec!["7".to_string(), "[2, 4]".to_string()]);
+        // 二分查找：括号表达式 + 整除 mid = (lo + hi) // 2、arr[mid] 比较
+        let bin_code = "def binary_search(arr, target):\n    lo = 0\n    hi = len(arr) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if arr[mid] == target:\n            return mid\n        elif arr[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n\nprint(binary_search([1, 3, 5, 7, 9, 11], 7))\nprint(binary_search([1, 3, 5, 7, 9, 11], 4))\nprint((2 + 3) ** 2)\n";
+        let (chain_bin, _, _) = parse_python_to_blocks(bin_code).unwrap();
+        let mut map_bin = HashMap::new();
+        collect_modules(&chain_bin, &mut map_bin);
+        let mut out_bin = Vec::new();
+        chain_bin.run(&mut HashMap::new(), &mut out_bin, &map_bin, 0, 0, 0);
+        assert_eq!(out_bin, vec!["3".to_string(), "-1".to_string(),
+                                  "25".to_string()]);
+        // Dijkstra：字典推导/嵌套字典/items 解包/not in/while
+        let dijkstra_code = "def dijkstra(graph, start):\n    dist = {node: 9999 for node in graph}\n    dist[start] = 0\n    visited = []\n    while len(visited) < len(graph):\n        u = None\n        best = 9999\n        for node in graph:\n            if node not in visited and dist[node] < best:\n                best = dist[node]\n                u = node\n        visited.append(u)\n        for v, w in graph[u].items():\n            if dist[u] + w < dist[v]:\n                dist[v] = dist[u] + w\n    return dist\n\ngraph = {\n    \"A\": {\"B\": 1, \"C\": 4},\n    \"B\": {\"C\": 2, \"D\": 5},\n    \"C\": {\"D\": 1},\n    \"D\": {}\n}\nprint(dijkstra(graph, \"A\"))\n";
+        let (chain_dj, _, _) = parse_python_to_blocks(dijkstra_code).unwrap();
+        let mut map_dj = HashMap::new();
+        collect_modules(&chain_dj, &mut map_dj);
+        let mut out_dj = Vec::new();
+        chain_dj.run(&mut HashMap::new(), &mut out_dj, &map_dj, 0, 0, 0);
+        assert_eq!(out_dj, vec![
+            "{'A': 0, 'B': 1, 'C': 3, 'D': 4}".to_string()]);
+        // 集合/元组/格式化/异常/文件/常用内置
+        let gaps_code = "s = {1, 2, 2, 3}\ns.add(4)\nprint(sorted(s))\nprint(s & {2, 4, 9})\nt = (1, 2)\nprint(t + (3,))\nprint(f\"{3.14159:.2f} {42:05d}\")\nprint(\"%s=%d\" % (\"x\", 7))\nprint(\"{0:.1f}-{name}\".format(2.25, name=\"ok\"))\ntry:\n    x = 1 / 0\nexcept ZeroDivisionError:\n    print(\"caught\")\nelse:\n    print(\"no\")\nfinally:\n    print(\"done\")\nwith open(\"a.txt\", \"w\") as f:\n    f.write(\"hello\\nworld\\n\")\nwith open(\"a.txt\") as f:\n    print(f.read())\nprint(chr(65) + str(ord(\"B\")))\nprint(sorted([\"b\", \"a\"], reverse=True))\nprint(sum([1, 2], 10))\nprint({**{\"a\": 1}, \"b\": 2})\nprint([*[1, 2], 3])\n";
+        let (chain_g, _, _) = parse_python_to_blocks(gaps_code).unwrap();
+        let mut out_g = Vec::new();
+        chain_g.run(&mut HashMap::new(), &mut out_g, &HashMap::new(),
+                    0, 0, 0);
+        assert_eq!(out_g, vec![
+            "[1, 2, 3, 4]".to_string(),
+            "{2, 4}".to_string(),
+            "(1, 2, 3)".to_string(),
+            "3.14 00042".to_string(),
+            "x=7".to_string(),
+            "2.2-ok".to_string(),
+            "caught".to_string(),
+            "done".to_string(),
+            "hello\nworld\n".to_string(),
+            "A66".to_string(),
+            "[b, a]".to_string(),
+            "13".to_string(),
+            "{'a': 1, 'b': 2}".to_string(),
+            "[1, 2, 3]".to_string()]);
+
         // AI 生成代码：围栏提取 + 受限提示词 + 块数 + 解析失败带行号
         assert_eq!(extract_python_code(
             "好的\n```python\nprint(1)\n```\n完成"), "print(1)");
@@ -12970,15 +14411,18 @@ mod tests {
         assert_eq!(replace_token("A + A1", "A", "speed"), "speed + A1");
         assert_eq!(replace_token("变量 A", "A", "B"), "变量 B");
         assert_eq!(replace_token("", "A", "B"), "");
-        // 模块定义/帽子不可吸附进腔或链尾，只能顶层
+        // 模块定义与程序开始同属帽子类型：不参与普通吸附（不进腔/
+        // 链尾/帽子下方）；帽子同样不可进腔或链中间
         let host = Block::new("if", "如果", [255,159,10], "真");
         let mut targets = Vec::new();
         collect_targets(&host, egui::pos2(0.0, 0.0), 0,
                         &mut Vec::new(), &mut targets);
         let def = Block::var_block("module_def", "定义 f".into(),
                                    [0,168,150], "", "f");
+        assert!(def.is_hat_shape() && !def.is_hat());
         assert!(find_snap(&targets, &def,
-                          egui::pos2(INDENT - 2.0, BLOCK_H)).is_none());
+                          egui::pos2(INDENT - 2.0, BLOCK_H)).is_none(),
+                "模块定义不应吸附进 C 腔");
         let hat = Block::new("program_start", "程序开始", [255,159,10], "");
         assert!(find_snap(&targets, &hat,
                           egui::pos2(INDENT - 2.0, BLOCK_H)).is_none());
@@ -13124,6 +14568,149 @@ mod tests {
         assert!(find_snap(&ts3, &hat2,
                           egui::pos2(INDENT, BLOCK_H)).is_none(),
                 "帽子不应进 C腔");
+    }
+
+    #[test]
+    fn snap_top_down_all_categories_and_hat() {
+        // 所有语句/C形块自上而下压到「程序开始」上：真接帽子下方
+        // （含模块调用、变量、数据、循环、扩展硬件语句；定义是帽子
+        // 类型独立成链，不在此列，见下方单独断言）
+        let stmt_kinds: Vec<Block> = vec![
+            Block::new("text_print", "输出", [255,159,10], "1"),
+            Block::new("time_wait", "等待", [255,159,10], "100"),
+            Block::new("if", "如果", [255,159,10], "真"),
+            Block::new("repeat", "重复执行", [94,92,230], "3"),
+            Block::new("while", "重复执行直到", [94,92,230], "真"),
+            Block::new("for_each", "遍历", [94,92,230], ""),
+            Block::new("break", "跳出循环", [94,92,230], ""),
+            Block::new("continue", "继续", [94,92,230], ""),
+            Block::new("list_append", "向", [175,82,222], ""),
+            Block::var_block("var_set", "设 A 为".into(), [255,55,95], "0", "A"),
+            Block::var_block("var_change", "A 增加".into(), [255,55,95], "1", "A"),
+            Block::var_block("module_call", "调用 f".into(), [0,168,150], "", "f"),
+            Block::new("ext_car_forward", "小车前进 速度", [231,76,60], "50"),
+            Block::new("ext_car_stop", "小车停止", [231,76,60], ""),
+            Block::new("ext_led_on", "点亮LED 亮度", [255,193,7], "80"),
+            Block::new("ext_servo_angle", "舵机转到 角度", [63,81,181], "90"),
+        ];
+        for drag0 in &stmt_kinds {
+            let mut hat = Block::new("program_start", "程序开始", [255,191,0], "");
+            hat.x = 200.0; hat.y = 200.0;
+            let mut ts = Vec::new();
+            collect_targets(&hat, egui::pos2(200.0, 200.0), 0,
+                            &mut Vec::new(), &mut ts);
+            // 自上而下压到帽子头部（底边未到帽子底边下方）
+            let t = find_snap(&ts, drag0, egui::pos2(200.0, 180.0))
+                .unwrap_or_else(|| panic!("{} 应吸附到帽子下方", drag0.kind));
+            assert!(t.kind == SnapKind::HatNext, "{} 应走帽子下方捕获", drag0.kind);
+            let mut drag = drag0.clone(); drag.x = 200.0; drag.y = 180.0;
+            let mut canvas = vec![hat, drag];
+            let idx = apply_snap(&mut canvas, 1, &t)
+                .unwrap_or_else(|| panic!("{} 应真连接帽子", drag0.kind));
+            assert_eq!(canvas.len(), 1);
+            assert_eq!(canvas[idx].kind, "program_start");
+            assert_eq!(canvas[idx].next.as_ref().map(|b| b.kind.as_str()),
+                       Some(drag0.kind.as_str()),
+                       "{} 应接在帽子下方", drag0.kind);
+        }
+        // 定义不参与普通吸附：压到帽子（已有链）上不插入，
+        // 语句也不能插入定义上方/接定义下方；但积木可吸进定义腔打包
+        let mut hat = Block::new("program_start", "程序开始", [255,191,0], "");
+        hat.x = 200.0; hat.y = 200.0;
+        hat.next = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "1")));
+        let mut ts = Vec::new();
+        collect_targets(&hat, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts);
+        let def = Block::var_block("module_def", "定义 f".into(),
+                                   [0,168,150], "", "f");
+        assert!(find_snap(&ts, &def, egui::pos2(200.0, 180.0)).is_none(),
+                "定义不应插入帽子下方");
+        let mut def2 = Block::var_block("module_def", "定义 g".into(),
+                                        [0,168,150], "", "g");
+        def2.x = 200.0; def2.y = 244.0;
+        let mut ts = Vec::new();
+        collect_targets(&def2, egui::pos2(200.0, 244.0), 0,
+                        &mut Vec::new(), &mut ts);
+        assert!(!ts.iter().any(|t| t.kind == SnapKind::Before
+                                 || t.kind == SnapKind::Next),
+                "定义上方/下方不应生成普通吸附目标");
+        let stmt = Block::new("text_print", "输出", [255,159,10], "1");
+        assert!(find_snap(&ts, &stmt, egui::pos2(200.0, 200.0)).is_none(),
+                "语句不应插入定义上方");
+        assert!(find_snap(&ts, &stmt,
+                          egui::pos2(200.0, 244.0 + def2.height())).is_none(),
+                "语句不应接定义下方");
+        // 腔内打包照常：语句吸进定义 body 并真连接
+        let t = find_snap(&ts, &stmt,
+                          egui::pos2(200.0 + INDENT, 244.0 + BLOCK_H))
+            .expect("语句应吸进定义腔");
+        assert!(t.kind == SnapKind::Body);
+        let mut canvas = vec![def2, stmt];
+        let idx = apply_snap(&mut canvas, 1, &t).expect("应真连接定义腔");
+        assert_eq!(canvas[idx].body.as_ref().map(|b| b.kind.as_str()),
+                   Some("text_print"));
+        // 表达式自上而下压到头部上方即入槽（数学/数据/变量/模块/传感器）
+        let expr_cases: Vec<(Block, Block)> = vec![
+            (Block::new("text_print", "输出", [255,159,10], ""),
+             Block::new("math_number", "数字", [48,209,88], "50")),
+            (Block::new("if", "如果", [255,159,10], ""),
+             Block::new("compare", "比较", [48,209,88], "<")),
+            (Block::new("repeat", "重复执行", [94,92,230], ""),
+             Block::var_block("var_get", "变量 A".into(), [255,55,95], "", "A")),
+            (Block::var_block("var_set", "设 A 为".into(), [255,55,95], "", "A"),
+             Block::new("ext_sensor_ultrasonic", "超声波距离", [0,172,193], "")),
+            (Block::var_block("module_call", "调用 f".into(), [0,168,150], "", "f"),
+             Block::var_block("module_call_expr", "调用 f".into(), [0,168,150], "", "f")),
+            (Block::new("ext_car_forward", "小车前进 速度", [231,76,60], ""),
+             Block::new("list_len", "长度", [175,82,222], "")),
+            (Block::new("while", "重复执行直到", [94,92,230], ""),
+             Block::new("ext_sensor_button", "按键按下", [0,172,193], "")),
+        ];
+        for (host0, drag0) in &expr_cases {
+            let mut host = host0.clone(); host.x = 200.0; host.y = 200.0;
+            let mut ts = Vec::new();
+            collect_targets(&host, egui::pos2(200.0, 200.0), 0,
+                            &mut Vec::new(), &mut ts);
+            // 左对齐、底边贴头部顶边自上而下（前端远离槽中心）
+            let t = find_snap(&ts, drag0, egui::pos2(200.0, 200.0 - EXPR_H))
+                .unwrap_or_else(|| panic!("{} 应入 {} 槽", drag0.kind, host0.kind));
+            assert!(t.kind == SnapKind::HeaderInput);
+            let mut canvas = vec![host, drag0.clone()];
+            let idx = apply_snap(&mut canvas, 1, &t).expect("表达式应真入槽");
+            assert_eq!(canvas[idx].input.as_ref().map(|b| b.kind.as_str()),
+                       Some(drag0.kind.as_str()));
+        }
+        // 双槽头部捕获按横向位置选左/右槽
+        let cmp = Block::new("compare", "比较", [48,209,88], "<");
+        let mut ts = Vec::new();
+        collect_targets(&cmp, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts);
+        let var_a = Block::var_block("var_get", "变量 A".into(),
+                                     [255,55,95], "", "A");
+        let t = find_snap(&ts, &var_a, egui::pos2(200.0, 200.0 - EXPR_H))
+            .expect("应入比较左槽");
+        assert_eq!(t.path.last(), Some(&2));
+        let right = cmp.cmp_right_rect(egui::pos2(200.0, 200.0));
+        let t = find_snap(&ts, &var_a,
+                          egui::pos2(right.center().x - 2.0, 200.0 - EXPR_H))
+            .expect("应入比较右槽");
+        assert_eq!(t.path.last(), Some(&3));
+        // 语句自上而下压到独立表达式：表达式收进参数槽
+        let mut num = Block::new("math_number", "数字", [48,209,88], "50");
+        num.x = 200.0; num.y = 244.0;
+        let mut ts = Vec::new();
+        collect_targets(&num, egui::pos2(200.0, 244.0), 0,
+                        &mut Vec::new(), &mut ts);
+        let stmt = Block::new("text_print", "输出", [255,159,10], "");
+        let t = find_snap(&ts, &stmt, egui::pos2(200.0, 200.0))
+            .expect("语句应收独立数字块");
+        assert!(t.kind == SnapKind::AdoptInput);
+        let mut canvas = vec![num, stmt];
+        let idx = apply_snap(&mut canvas, 1, &t).expect("应真收进参数槽");
+        assert_eq!(canvas.len(), 1);
+        assert_eq!(canvas[idx].input.as_ref().map(|b| b.kind.as_str()),
+                   Some("math_number"));
     }
 
     #[test]
