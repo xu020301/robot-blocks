@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.53
+//! RobotBlocks 全 Rust 原生版 v0.56
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.53";
+const VERSION: &str = "0.56";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -47,7 +47,10 @@ impl Value {
 /// 试运行控制流信号：break/continue 穿透嵌套传到最近循环，
 /// return 穿透循环/条件传回模块调用处
 #[derive(Clone, PartialEq, Debug)]
-enum Flow { Normal, Break, Continue, Return(Value) }
+enum Flow { Normal, Break, Continue, Return(Value), Error }
+/// 试运行全局步数预算计数（trial_run 开始时清零）
+static RUN_STEPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Shape { Statement, CBlock, Expr }
@@ -585,7 +588,7 @@ impl Block {
                     "motor_turn_right" => format!("car.turn_right({p})"),
                     "motor_stop" => "car.stop()".into(),
                     "servo_angle" => format!("servo[0].angle({p})"),
-                    "time_wait" => format!("time.sleep_ms({p})"),
+                    "time_wait" => format!("time.sleep({p} / 1000)"),
                     "text_print" => format!("print({p})"),
                     "var_set" => format!("{} = {p}", self.var()),
                     "var_change" => format!("{} += {p}", self.var()),
@@ -726,7 +729,7 @@ impl Block {
                     "/" if b == 0.0 => Err("除零错误：除数不能为 0".into()),
                     "/" => Ok(Value::Num(a / b)),
                     "%" if b == 0.0 => Err("除零错误：取余的除数不能为 0".into()),
-                    _ => Ok(Value::Num(a % b)),
+                    _ => Ok(Value::Num(a.rem_euclid(b))),
                 }
             }
             "math_abs" | "math_floor" | "math_func" | "math_round" => {
@@ -794,11 +797,10 @@ impl Block {
                 if (r - l).abs() > 10000 {
                     return Err("范围过大：最多 10000 个数".into());
                 }
+                // 与生成代码 range(l, r+1) 一致：起点大于终点为空
                 let items: Vec<Value> = if l <= r {
                     (l..=r).map(|n| Value::Num(n as f64)).collect()
-                } else {
-                    (r..=l).rev().map(|n| Value::Num(n as f64)).collect()
-                };
+                } else { Vec::new() };
                 Ok(Value::List(items))
             }
             "list_create" => {
@@ -943,8 +945,23 @@ impl Block {
     fn run(&self, vars: &mut HashMap<String, Value>, out: &mut Vec<String>,
            modules: &HashMap<String, Block>, depth: usize,
            loop_depth: usize, fn_depth: usize) -> Flow {
+        // 全局步数预算：嵌套循环/递归再深也不会卡死界面
+        let steps = RUN_STEPS.fetch_add(1,
+            std::sync::atomic::Ordering::Relaxed);
+        if steps > 200_000 {
+            if steps == 200_001 {
+                out.push("错误：试运行步数超过 200000，已停止（可能死循环）".into());
+            }
+            return Flow::Error;
+        }
+        let out_before = out.len();
         let flow = match self.kind.as_str() {
             "repeat" => match self.eval_param_num(vars, out, modules, depth) {
+                Ok(v) if !v.is_finite() || v.fract() != 0.0 || v > 1000.0 => {
+                    out.push(format!(
+                        "错误：重复次数须为 0 到 1000 的整数，实际 {v}"));
+                    Flow::Error
+                }
                 Ok(v) => {
                     let mut flow = Flow::Normal;
                     for _ in 0..(v as i64).max(0) {
@@ -953,7 +970,7 @@ impl Block {
                                         loop_depth + 1, fn_depth) {
                                 Flow::Break => break,
                                 Flow::Continue | Flow::Normal => {}
-                                ret @ Flow::Return(_) => { flow = ret; break; }
+                                ret @ (Flow::Return(_) | Flow::Error) => { flow = ret; break; }
                             }
                         }
                     }
@@ -978,7 +995,7 @@ impl Block {
                                             loop_depth + 1, fn_depth) {
                                     Flow::Break => break,
                                     Flow::Continue | Flow::Normal => {}
-                                    ret @ Flow::Return(_) => { flow = ret; break; }
+                                    ret @ (Flow::Return(_) | Flow::Error) => { flow = ret; break; }
                                 }
                             }
                         }
@@ -1010,7 +1027,7 @@ impl Block {
                                                 loop_depth + 1, fn_depth) {
                                         Flow::Break => break,
                                         Flow::Continue | Flow::Normal => {}
-                                        ret @ Flow::Return(_) => {
+                                        ret @ (Flow::Return(_) | Flow::Error) => {
                                             flow = ret; break;
                                         }
                                     }
@@ -1028,7 +1045,7 @@ impl Block {
                                                 loop_depth + 1, fn_depth) {
                                         Flow::Break => break,
                                         Flow::Continue | Flow::Normal => {}
-                                        ret @ Flow::Return(_) => {
+                                        ret @ (Flow::Return(_) | Flow::Error) => {
                                             flow = ret; break;
                                         }
                                     }
@@ -1141,7 +1158,7 @@ impl Block {
                 }
                 Flow::Normal
             }
-            "motor_stop" | "comment" => Flow::Normal,
+            "motor_stop" | "comment" | "program_start" => Flow::Normal,
             _ if ext_block_def(&self.kind).is_some() => {
                 // 扩展语句试运行为模拟执行：只校验参数真报错，不装样子输出动作
                 if self.has_param() {
@@ -1190,9 +1207,18 @@ impl Block {
                 }
                 Flow::Normal
             }
-            _ => Flow::Normal,
+            _ => {
+                out.push(format!("错误：未知积木「{}」（{}），无法试运行",
+                                 self.label, self.kind));
+                Flow::Error
+            }
         };
-        // break/continue/return 信号穿透：不再执行下方拼接的语句
+        // 出错即停：本块新增错误行则不再执行后续积木，循环内不刷屏
+        let flow = if flow == Flow::Normal
+            && out[out_before..].iter().any(|l| l.starts_with("错误")) {
+            Flow::Error
+        } else { flow };
+        // break/continue/return/错误信号穿透：不再执行下方拼接的语句
         if flow != Flow::Normal {
             return flow;
         }
@@ -1398,6 +1424,12 @@ fn call_module(name: &str, args: Vec<Value>, vars: &mut HashMap<String, Value>,
         return Err(format!("模块 {name} 需要 {} 个参数，实际传入 {} 个",
                            params.len(), args.len()));
     }
+    {
+        let mut seen = std::collections::HashSet::new();
+        if params.iter().any(|p| !seen.insert(p.clone())) {
+            return Err(format!("模块 {name} 参数名重复"));
+        }
+    }
     let mut saved: Vec<(String, Option<Value>)> = Vec::new();
     for (param, arg) in params.iter().zip(args) {
         saved.push((param.clone(), vars.get(param).cloned()));
@@ -1406,7 +1438,7 @@ fn call_module(name: &str, args: Vec<Value>, vars: &mut HashMap<String, Value>,
     let flow = def.body.as_ref()
         .map(|b| b.run(vars, out, modules, depth + 1, 0, 1))
         .unwrap_or(Flow::Normal);
-    for (param, old) in saved {
+    for (param, old) in saved.into_iter().rev() {
         match old {
             Some(v) => { vars.insert(param, v); }
             None => { vars.remove(&param); }
@@ -1414,6 +1446,7 @@ fn call_module(name: &str, args: Vec<Value>, vars: &mut HashMap<String, Value>,
     }
     match flow {
         Flow::Return(v) => Ok(v),
+        Flow::Error => Err(format!("模块 {name} 执行已停止")),
         _ => Ok(Value::Num(0.0)),
     }
 }
@@ -2830,43 +2863,53 @@ fn snap_anchor(drag: &Block, drag_pos: egui::Pos2) -> egui::Pos2 {
     }
 }
 
-/// 在候选目标中选最近的一个吸附：前端小点进入目标小范围才吸，
-/// 不再用整块中心判定（变量块前端对准比较块 10 时中心已偏出判定圈）。
-/// 合格候选按锚点到目标参考点距离取最近；同距优先参数槽 > C腔 > 链尾。
+/// 在候选目标中选最近的一个吸附：前端小点到「理想对齐点」的距离判定，
+/// 四方向对称（上/下/左/右接近同等容差）。
+/// 旧版用小点到目标 rect 的距离：rect 与理想对齐点不对称
+/// （链尾 rect 下缘只比理想点低 2px、上缘高 30px；C腔下缘只低 6px），
+/// 自下往上松手时小点刚进 rect 就吸，自上往下则容易冲过下缘判定失效。
+/// 改为小点与理想对齐点的欧氏距离，容差内最近优先；
+/// 同距优先参数槽 > C腔 > 链尾。判定仍小范围，不吸到别处。
 fn find_snap(targets: &[SnapTarget], drag: &Block,
              drag_pos: egui::Pos2) -> Option<SnapTarget> {
-    if drag.is_hat() { return None; } // 帽子只能作入口
+    find_snap_zoom(targets, drag, drag_pos, 1.0)
+}
+/// zoom 版：容差保持屏幕像素恒定（画布容差 = 屏幕容差 / zoom），
+/// 缩小视图时不至于吸不上、放大时不误吸
+fn find_snap_zoom(targets: &[SnapTarget], drag: &Block,
+             drag_pos: egui::Pos2, zoom: f32) -> Option<SnapTarget> {
+    if drag.is_hat() || drag.kind == "module_def" { return None; } // 帽子/模块定义只能作顶层入口
     let is_expr = drag.shape() == Shape::Expr;
     let anchor = snap_anchor(drag, drag_pos);
     let drag_bool = drag.is_bool_expr();
     let drag_flex = matches!(drag.kind.as_str(), "var_get" | "module_call_expr");
     let mut best: Option<(f32, SnapTarget)> = None;
     for t in targets {
-        // limit：前端小点允许离目标 rect 的最大像素（小范围）
-        // reference：最近优先的参考点；penalty：同距类型优先
-        let (limit, penalty, reference) = match t.kind {
+        // ideal：拖拽块前端小点与目标对齐时的理想位置
+        // limit：四方向对称容差半径；penalty：同距类型优先
+        let (limit, penalty, ideal) = match t.kind {
             SnapKind::Input | SnapKind::Input2 => {
                 if !is_expr { continue; }
-                if !drag_flex && drag_bool != t.bool_slot { continue; }
-                (8.0, 0.0, t.rect.center())
+                // 布尔可进普通值槽（输出/赋值），数值不可进条件槽
+                if t.bool_slot && !drag_bool && !drag_flex { continue; }
+                (28.0, 0.0, t.rect.center())
             }
             SnapKind::Body | SnapKind::Body2 => {
                 if is_expr { continue; }
-                (10.0, 4.0,
-                 t.rect.min + egui::vec2(2.0, BLOCK_H / 2.0))
+                // 腔内首块原点 = 腔 rect 左上，前端小点在其左缘中间
+                (30.0, 4.0, t.rect.min + egui::vec2(2.0, BLOCK_H / 2.0))
             }
             SnapKind::Next => {
                 if is_expr { continue; }
-                (8.0, 8.0,
-                 egui::pos2(t.rect.min.x + 2.0, t.rect.min.y + 8.0 + BLOCK_H / 2.0))
+                // 链尾 rect 上移了 8px，下方首块原点 = rect.min + (0, 8)
+                (30.0, 8.0,
+                 egui::pos2(t.rect.min.x + 2.0,
+                            t.rect.min.y + 8.0 + BLOCK_H / 2.0))
             }
         };
-        // 前端小点到目标 rect 的距离（点在 rect 内为 0）
-        let dx = (t.rect.min.x - anchor.x).max(anchor.x - t.rect.max.x).max(0.0);
-        let dy = (t.rect.min.y - anchor.y).max(anchor.y - t.rect.max.y).max(0.0);
-        let dist = (dx * dx + dy * dy).sqrt();
-        if dist > limit { continue; }
-        let score = anchor.distance(reference) + penalty;
+        let dist = anchor.distance(ideal);
+        if dist > limit / zoom.max(0.1) { continue; }
+        let score = dist + penalty;
         if best.as_ref().map(|(bs, _)| score < *bs).unwrap_or(true) {
             best = Some((score, t.clone()));
         }
@@ -2973,29 +3016,52 @@ fn append_next(block: &mut Block, new: Block) {
     }
 }
 
-/// 递归命中测试：返回被按下的具体子积木路径（0=next, 1=body, 2=input），
-/// 深层优先（参数槽表达式 > C形内部 > 下方链 > 本体）。
+/// 嵌入槽矩形（code=2 为 input，code=3 为 input2），与绘制 draw_slot 一致：
+/// 双槽表达式左右框 / 单槽表达式槽 / 语句·C形头部参数槽，其余无嵌入槽
+fn embedded_slot_rect(block: &Block, origin: egui::Pos2, code: u8)
+    -> Option<egui::Rect> {
+    match code {
+        3 if block.is_binary_expr() => Some(block.cmp_right_rect(origin)),
+        2 if block.is_binary_expr() => Some(block.cmp_left_rect(origin)),
+        2 if block.is_unary_expr() => Some(block.not_slot_rect(origin)),
+        2 if block.shape() != Shape::Expr && block.has_param() =>
+            Some(block.slot_rect(origin)),
+        _ => None,
+    }
+}
+
+/// 递归命中测试：返回被按下的具体子积木路径（0=next, 1=body, 2=input,
+/// 3=input2, 4=body2），统一最深层优先：
+/// 嵌入表达式（递归其内层槽）> C形内部/否则腔 > 下方链 > 本体。
+/// 拖拽拆卸、右键菜单、双击菜单、工作区空白判定共用此函数，
+/// 保证点在最内层积木上时命中的就是它本身，不被外层参数槽截胡
+/// （旧版父块先判 slot_rect 命中就返回整个嵌入块，如变量 A 嵌在
+/// 比较块里、比较块嵌在如果条件槽里时，拉变量却拉出整个判断）。
+/// 嵌入块按 EMBED_SCALE 缩放绘制，坐标逆变换回嵌入块坐标系再递归；
+/// 点在槽内但嵌入块空白/运算符区时递归落到嵌入块本体，
+/// 点在槽边距（嵌入块之外）时命中嵌入块整体。
 /// origin/point 均为画布坐标（未缩放）。
 fn hit_path(block: &Block, origin: egui::Pos2, point: egui::Pos2,
             path: &mut Vec<u8>) -> Option<Vec<u8>> {
-    if block.is_binary_expr() {
-        if block.input.is_some() && block.cmp_left_rect(origin).contains(point) {
-            let mut p = path.clone(); p.push(2); return Some(p);
+    // 1) 最深层：嵌入表达式及其内层槽
+    for code in [2u8, 3] {
+        let embedded = if code == 2 { &block.input } else { &block.input2 };
+        if let (Some(e), Some(slot)) =
+            (embedded, embedded_slot_rect(block, origin, code)) {
+            if slot.contains(point) {
+                let eo = if code == 2 { block.input_origin(origin) }
+                         else { block.input2_origin(origin) };
+                let scale = slot.height() / e.height();
+                let local = eo + (point - eo) / scale;
+                path.push(code);
+                let hit = hit_path(e, eo, local, path);
+                path.pop();
+                if hit.is_some() { return hit; }
+                let mut p = path.clone(); p.push(code); return Some(p);
+            }
         }
-        if block.input2.is_some() && block.cmp_right_rect(origin).contains(point) {
-            let mut p = path.clone(); p.push(3); return Some(p);
-        }
     }
-    if block.is_unary_expr() && block.input.is_some()
-        && block.not_slot_rect(origin).contains(point) {
-        let mut p = path.clone(); p.push(2); return Some(p);
-    }
-    if block.shape() != Shape::Expr && block.has_param() && block.input.is_some()
-        && block.slot_rect(origin).contains(point) {
-        let mut p = path.clone();
-        p.push(2);
-        return Some(p);
-    }
+    // 2) C形内部 / 否则腔
     if block.shape() == Shape::CBlock {
         if let Some(body) = &block.body {
             path.push(1);
@@ -3010,12 +3076,14 @@ fn hit_path(block: &Block, origin: egui::Pos2, point: egui::Pos2,
             if hit.is_some() { return hit; }
         }
     }
+    // 3) 下方拼接链
     if let Some(next) = &block.next {
         path.push(0);
         let hit = hit_path(next, origin + egui::vec2(0.0, block.height()), point, path);
         path.pop();
         if hit.is_some() { return hit; }
     }
+    // 4) 本体
     if egui::Rect::from_min_size(origin, egui::vec2(block.width(), block.height()))
         .contains(point) {
         return Some(path.clone());
@@ -3026,27 +3094,28 @@ fn hit_path(block: &Block, origin: egui::Pos2, point: egui::Pos2,
 /// 递归查找被点击的可填参数槽：返回 (子积木路径, 字段)。
 /// 语句/C形参数槽、比较块左右框、数字块本体都可直接点击填值；
 /// 已嵌入表达式的槽不编辑文本（改去编辑嵌入块自身的槽）。
+/// 层级顺序与 hit_path 一致：嵌入内层 > C腔 > 下方链 > 本体槽。
 fn find_slot(block: &Block, origin: egui::Pos2, point: egui::Pos2,
              path: &mut Vec<u8>) -> Option<(Vec<u8>, EditField)> {
-    // 先查子级（深层优先）；嵌入块按 EMBED_SCALE 缩放绘制，
-    // 点击坐标逆变换回嵌入块坐标系，子槽可直接点填
-    if let Some(e) = &block.input {
-        let eo = block.input_origin(origin);
-        let local = eo + (point - eo) / EMBED_SCALE;
-        path.push(2);
-        let hit = find_slot(e, eo, local, path);
-        path.pop();
-        if hit.is_some() { return hit; }
-    }
-    if let Some(e) = &block.input2 {
-        let rect = block.cmp_right_rect(origin);
-        let eo = rect.min + egui::vec2(
-            ((rect.width() - e.width() * EMBED_SCALE) / 2.0).max(0.0), 0.0);
-        let local = eo + (point - eo) / EMBED_SCALE;
-        path.push(3);
-        let hit = find_slot(e, eo, local, path);
-        path.pop();
-        if hit.is_some() { return hit; }
+    // 与 hit_path 同一最深层优先原则：先查嵌入表达式的内层槽。
+    // 必须以槽矩形为门控再做缩放逆变换，否则点在标签/body/next 时
+    // 逆变换坐标可能误落进内层槽；点在已嵌入槽内而内层无可填槽时
+    // 直接返回 None（该槽已被嵌入元素占用，不填文本、不穿透外层）。
+    for code in [2u8, 3] {
+        let embedded = if code == 2 { &block.input } else { &block.input2 };
+        if let (Some(e), Some(slot)) =
+            (embedded, embedded_slot_rect(block, origin, code)) {
+            if slot.contains(point) {
+                let eo = if code == 2 { block.input_origin(origin) }
+                         else { block.input2_origin(origin) };
+                let scale = slot.height() / e.height();
+                let local = eo + (point - eo) / scale;
+                path.push(code);
+                let hit = find_slot(e, eo, local, path);
+                path.pop();
+                return hit;
+            }
+        }
     }
     if block.shape() == Shape::CBlock {
         if let Some(body) = &block.body {
@@ -3096,7 +3165,9 @@ fn find_slot(block: &Block, origin: egui::Pos2, point: egui::Pos2,
     None
 }
 
-/// 沿路径计算子积木相对链头原点的偏移（画布坐标）
+/// 沿路径计算子积木相对链头原点的偏移（画布坐标）。
+/// 嵌入路径（2/3）下子积木按 EMBED_SCALE 缩放绘制，其内部偏移
+/// 必须同步缩放，否则拆卸抓取点/内联编辑浮层与画面错位、积木跳位。
 fn path_origin(block: &Block, path: &[u8]) -> egui::Pos2 {
     if path.is_empty() { return egui::Pos2::ZERO; }
     match path[0] {
@@ -3115,14 +3186,14 @@ fn path_origin(block: &Block, path: &[u8]) -> egui::Pos2 {
                 + path_origin(body2, &path[1..]).to_vec2(),
             None => egui::Pos2::ZERO,
         },
-        3 => block.cmp_right_rect(egui::Pos2::ZERO).min
+        3 => block.input2_origin(egui::Pos2::ZERO)
             + match &block.input2 {
-                Some(e) => path_origin(e, &path[1..]).to_vec2(),
+                Some(e) => path_origin(e, &path[1..]).to_vec2() * EMBED_SCALE,
                 None => egui::Vec2::ZERO,
             },
         _ => block.input_origin(egui::Pos2::ZERO)
             + match &block.input {
-                Some(e) => path_origin(e, &path[1..]).to_vec2(),
+                Some(e) => path_origin(e, &path[1..]).to_vec2() * EMBED_SCALE,
                 None => egui::Vec2::ZERO,
             },
     }
@@ -3253,6 +3324,7 @@ fn block_texture(ctx: &egui::Context, cache: &mut TexCache, block: &Block,
     let image = egui::ColorImage::from_rgba_unmultiplied([pw as usize, ph as usize], &rgba);
     let tex = ctx.load_texture(key.clone(), image, egui::TextureOptions::LINEAR);
     let size = tex.size_vec2() / scale;
+    if cache.len() > 512 { cache.clear(); } // 防长期会话纹理只增不减
     cache.insert(key, tex.clone());
     Some((tex, size))
 }
@@ -3303,7 +3375,8 @@ fn draw_slot(ctx: &egui::Context, cache: &mut TexCache,
                     egui::Stroke::new(1.0_f32,
                         egui::Color32::from_rgba_unmultiplied(0, 0, 0, 55)));
             }
-            painter.text(slot.center(), egui::Align2::CENTER_CENTER, text,
+            painter.with_clip_rect(slot).text(
+                slot.center(), egui::Align2::CENTER_CENTER, text,
                 egui::FontId::proportional(14.0 * zoom),
                 egui::Color32::from_rgb(51, 51, 51));
         }
@@ -3605,7 +3678,8 @@ fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut TexCache,
     ui.add_space(8.0);
     if resp.drag_started() {
         // 抓取点在积木坐标系中的偏移，拖影/落点换算用
-        let pointer = ctx.pointer_latest_pos().unwrap_or(rect.min);
+        let pointer = ctx.input(|i| i.pointer.press_origin())
+            .or_else(|| ctx.pointer_latest_pos()).unwrap_or(rect.min);
         FlyoutAction::DragStarted((pointer - rect.min) / scale)
     } else if resp.clicked() {
         FlyoutAction::Clicked
@@ -3670,12 +3744,23 @@ fn block_matches_search(query: &str, cat: &str, section: &str, b: &Block) -> boo
 /// 存档文件格式（JSON）
 #[derive(Clone, Serialize, Deserialize)]
 struct Project {
+    #[serde(default)]
     version: String,
+    #[serde(default)]
     canvas: Vec<Block>,
+    #[serde(default)]
     variables: Vec<String>,
+    #[serde(default)]
     modules: Vec<String>,
     #[serde(default)]
     extensions: Vec<String>, // 项目用到的已启用扩展 id
+}
+
+/// 原子写文件：先写临时文件再重命名，崩溃/断电不截断原存档
+fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
 }
 
 /// 代码生成目标语言
@@ -3769,13 +3854,48 @@ fn check_latest_version() -> String {
 }
 
 /// 递归重命名变量/模块引用
+/// 整词替换标识符：A 改名不误伤 A1，文本内容不替换
+/// 标识符校验：字母/下划线开头、字母数字下划线、非 Python 关键字
+fn valid_ident(name: &str) -> bool {
+    const KW: &[&str] = &["False", "None", "True", "and", "as", "assert",
+        "async", "await", "break", "class", "continue", "def", "del",
+        "elif", "else", "except", "finally", "for", "from", "global",
+        "if", "import", "in", "is", "lambda", "nonlocal", "not", "or",
+        "pass", "raise", "return", "try", "while", "with", "yield"];
+    !name.is_empty() && !KW.contains(&name)
+        && name.chars().next().map(|c| c.is_alphabetic() || c == '_')
+            .unwrap_or(false)
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+fn replace_token(text: &str, old: &str, new: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in text.chars() {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+        } else {
+            if word == old { out.push_str(new); } else { out.push_str(&word); }
+            word.clear();
+            out.push(c);
+        }
+    }
+    if word == old { out.push_str(new); } else { out.push_str(&word); }
+    out
+}
 fn rename_in_block(b: &mut Block, old: &str, new: &str, is_module: bool) {
     if b.var_name == old {
         let is_mod_block = b.kind.starts_with("module_");
         if is_mod_block == is_module {
             b.var_name = new.to_string();
-            b.label = b.label.replace(old, new);
+            b.label = replace_token(&b.label, old, new);
         }
+    }
+    // 变量改名同步手填引用（输出 A、比较左值 A 等），
+    // 否则试运行报旧变量未赋值；文本/注释/输入提示不替换
+    if !is_module && !matches!(b.kind.as_str(), "text" | "comment" | "input") {
+        b.value = replace_token(&b.value, old, new);
+        b.left_text = replace_token(&b.left_text, old, new);
+        b.right_text = replace_token(&b.right_text, old, new);
     }
     for child in [&mut b.next, &mut b.body, &mut b.body2, &mut b.input, &mut b.input2] {
         if let Some(c) = child { rename_in_block(c, old, new, is_module); }
@@ -3832,8 +3952,9 @@ struct App {
     canvas: Vec<Block>,
     output: Vec<String>,
     dark: bool,
-    undo_stack: Vec<Vec<Block>>,
-    redo_stack: Vec<Vec<Block>>,
+    // 快照含画布+变量+模块：只存画布时撤销恢复不了删掉的变量/模块
+    undo_stack: Vec<(Vec<Block>, Vec<String>, Vec<String>)>,
+    redo_stack: Vec<(Vec<Block>, Vec<String>, Vec<String>)>,
     term_input: String,
     search_query: String, // 右侧积木搜索关键词
     tex_cache: TexCache,
@@ -3867,6 +3988,9 @@ struct App {
     workspace_menu_just_opened: bool,
     confirm_delete_all: bool, // 删除全部二次确认
     context_menu_just_opened: bool, // 打开当帧跳过关闭判定，防右键/双击同帧误关
+    // 属性菜单打开前状态：菜单内直接改参数不经 snapshot，
+    // 首次变更时把前置状态入撤销栈，改参数可撤销
+    context_menu_pre: Option<((Vec<Block>, Vec<String>, Vec<String>), String)>,
     canvas_rect: Option<egui::Rect>,
     drag_chain: Option<usize>, // 正在拖拽的链（松手判定删除/吸附，不依赖 drag_stopped）
     drag_last_pos: Option<egui::Pos2>, // 拖拽速度跟踪：上一帧指针位置
@@ -3877,6 +4001,8 @@ struct App {
     last_hash: u64,
     last_autosave: f64,
     pending_new: bool,
+    pending_open: bool,
+    pending_hash: u64,
     target_lang: TargetLang,
     rename_input: String,
     serial_ports: Vec<String>,
@@ -3926,9 +4052,11 @@ impl Default for App {
             .and_then(|t| serde_json::from_str::<Project>(&t).ok());
         let (canvas0, variables0, modules0, project_ext0, restored_msg) =
             match restored {
-            Some(pr) if !pr.canvas.is_empty() => {
+            Some(pr) => {
                 let n = pr.canvas.len();
-                (pr.canvas, pr.variables, pr.modules, pr.extensions,
+                let vars = if pr.variables.is_empty() {
+                    vec!["A".into()] } else { pr.variables };
+                (pr.canvas, vars, pr.modules, pr.extensions,
                  format!("已恢复自动保存（{n} 条积木链）"))
             }
             _ => (vec![], vec!["A".into()], vec![], vec![], String::new()),
@@ -3937,7 +4065,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.53 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.56 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -3953,13 +4081,13 @@ impl Default for App {
                var_msg: String::new(), theme_manual: false, copy_msg: String::new(),
                modules: modules0, new_module_input: String::new(),
                module_msg: String::new(), flyout_drag: None, canvas_rect: None,
-               detach_drag: None, detach_grab: egui::Vec2::ZERO, context_menu: None, context_menu_just_opened: false,
+               detach_drag: None, detach_grab: egui::Vec2::ZERO, context_menu: None, context_menu_just_opened: false, context_menu_pre: None,
                workspace_menu: None, workspace_menu_just_opened: false,
                confirm_delete_all: false,
                drag_chain: None, drag_last_pos: None,
                drag_velocity: egui::Vec2::ZERO, inline_edit: None,
                project_path: None, dirty: false, last_hash: 0, last_autosave: 0.0,
-               pending_new: false, target_lang: TargetLang::Python,
+               pending_new: false, pending_open: false, pending_hash: 0, target_lang: TargetLang::Python,
                rename_input: String::new(),
                serial_ports: vec![], serial_selected: String::new(),
                serial_baud: 115200, serial_conn: None, serial_log: vec![],
@@ -4001,33 +4129,70 @@ impl App {
         });
     }
     fn snapshot(&mut self) {
-        self.undo_stack.push(self.canvas.clone());
+        self.undo_stack.push((self.canvas.clone(),
+                              self.variables.clone(), self.modules.clone()));
         if self.undo_stack.len() > 100 { self.undo_stack.remove(0); }
         self.redo_stack.clear(); // 新操作后重做栈失效
     }
     fn undo(&mut self) {
-        if let Some(prev) = self.undo_stack.pop() {
-            self.redo_stack.push(self.canvas.clone());
-            self.canvas = prev;
+        if let Some((canvas, vars, mods)) = self.undo_stack.pop() {
+            self.redo_stack.push((self.canvas.clone(),
+                                  self.variables.clone(), self.modules.clone()));
+            self.canvas = canvas;
+            self.variables = vars;
+            self.modules = mods;
             self.selected = None;
+            self.context_menu = None;
+            self.context_menu_pre = None;
+            self.inline_edit = None;
+            self.snap_chain = None;
+            self.drag_chain = None;
+            self.detach_drag = None;
         }
     }
     fn redo(&mut self) {
-        if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.canvas.clone());
-            self.canvas = next;
+        if let Some((canvas, vars, mods)) = self.redo_stack.pop() {
+            self.undo_stack.push((self.canvas.clone(),
+                                  self.variables.clone(), self.modules.clone()));
+            self.canvas = canvas;
+            self.variables = vars;
+            self.modules = mods;
             self.selected = None;
+            self.context_menu = None;
+            self.context_menu_pre = None;
+            self.inline_edit = None;
+            self.snap_chain = None;
+            self.drag_chain = None;
+            self.detach_drag = None;
+        }
+    }
+    /// 点击生成的落点：当前画布可见区左上附近级联，避免平移/缩放后
+    /// 新积木生成到屏幕外、或链数多时 y 无限下移找不回来
+    fn spawn_pos(&self) -> (f32, f32) {
+        let cascade = (self.canvas.len() % 8) as f32 * 28.0;
+        match self.canvas_rect {
+            Some(rect) => {
+                let pos = (egui::vec2(70.0 + cascade, 70.0 + cascade)
+                           - self.pan) / self.zoom;
+                let _ = rect;
+                (pos.x, pos.y)
+            }
+            None => (60.0 + cascade, 60.0 + cascade),
         }
     }
     /// 整理积木：散落的链自动排成列，列满换下一列
     fn clean_up(&mut self) {
         self.snapshot();
-        let (mut x, mut y, mut col_w) = (60.0f32, 60.0f32, 0.0f32);
+        // 按当前可见区排布（平移/缩放/窗口大小都算），不写死坐标
+        let (ox, oy) = self.spawn_pos();
+        let view_h = self.canvas_rect
+            .map(|r| r.height() / self.zoom).unwrap_or(820.0);
+        let (mut x, mut y, mut col_w) = (ox, oy, 0.0f32);
         for b in &mut self.canvas {
             let (w, h) = (b.chain_width(), b.chain_height());
-            if y > 60.0 && y + h > 820.0 {
+            if y > oy && y + h > oy + view_h - 90.0 {
                 x += col_w + 48.0;
-                y = 60.0;
+                y = oy;
                 col_w = 0.0;
             }
             b.x = x;
@@ -4103,6 +4268,16 @@ impl App {
         self.save_all_settings();
         self.rebuild_cats();
         self.selected = None;
+        self.context_menu = None;
+        self.context_menu_pre = None;
+        self.inline_edit = None;
+        self.workspace_menu = None;
+        self.confirm_delete_all = false;
+        self.snap_chain = None;
+        self.drag_chain = None;
+        self.detach_drag = None;
+        self.flyout_drag = None;
+        self.rename_input.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.last_hash = self.state_hash();
@@ -4118,7 +4293,7 @@ impl App {
     }
     fn save_to(&mut self, path: std::path::PathBuf) {
         match serde_json::to_string_pretty(&self.project()) {
-            Ok(text) => match std::fs::write(&path, text) {
+            Ok(text) => match write_atomic(&path, &text) {
                 Ok(()) => {
                     self.output.push(format!("已保存：{}", path.display()));
                     self.project_path = Some(path);
@@ -4134,7 +4309,7 @@ impl App {
         let path = autosave_path();
         if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
         if let Ok(text) = serde_json::to_string(&self.project()) {
-            let _ = std::fs::write(&path, text);
+            let _ = write_atomic(&path, &text);
         }
     }
     fn refresh_serial_ports(&mut self) {
@@ -4158,7 +4333,7 @@ impl App {
             TargetLang::Python => String::from(
                 "# 目标：Python\nfrom robot import car, servo\nimport time\nimport math\nimport random\n\n"),
             TargetLang::MicroPython => String::from(
-                "# 目标：MicroPython（语法子集；random 用 urandom，input/列表方法需板端支持）\nimport time\nimport math\nimport urandom as random\n# from robot import car, servo  # 按板端驱动启用\n\n"),
+                "# 目标：MicroPython（语法子集；input/列表方法需板端支持）\nimport time\nimport math\nimport urandom\ndef _randint(a, b):\n    return a + urandom.getrandbits(16) % (b - a + 1)\n# from robot import car, servo  # 按板端驱动启用\n\n"),
         };
         // 停用扩展的残留积木：代码照常生成但加警告注释
         let disabled_ext: Vec<String> = ext_kinds_in_canvas(&self.canvas)
@@ -4171,20 +4346,37 @@ impl App {
             code += &format!("# 警告：扩展「{}」已停用，画布上仍有其积木\n\n",
                              names.join("、"));
         }
-        // 模块定义先生成，保证调用在定义之后
+        // 模块定义先生成，保证调用在定义之后；定义后面挂的语句链
+        // 不随定义提升，按原顺序在主流程生成（与试运行一致）
         for b in &self.canvas {
-            if b.kind == "module_def" { code += &b.code(0); code += "\n"; }
+            if b.kind == "module_def" {
+                let mut def = b.clone();
+                def.next = None;
+                code += &def.code(0);
+                code += "\n";
+            }
         }
         let has_hat = self.canvas.iter().any(|b| b.is_hat());
         for b in &self.canvas {
-            if b.shape() != Shape::Expr && b.kind != "module_def"
-                && (!has_hat || b.is_hat()) {
-                code += &b.code(0);
+            if b.shape() != Shape::Expr && (!has_hat || b.is_hat()) {
+                if b.kind == "module_def" {
+                    if let Some(next) = &b.next { code += &next.code(0); }
+                } else {
+                    code += &b.code(0);
+                }
             }
+        }
+        if self.target_lang == TargetLang::MicroPython {
+            code = code.replace("random.randint(", "_randint(");
         }
         code
     }
     fn trial_run(&mut self) {
+        if self.canvas.is_empty() {
+            self.output.push("提示：画布上还没有积木，先拖一块进来再试运行".into());
+            return;
+        }
+        RUN_STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
         let blocks = self.canvas.clone();
         // 扩展残留检查：停用扩展的积木在画布上，报错说明不装样子跑
         let ext_kinds = ext_kinds_in_canvas(&blocks);
@@ -4276,6 +4468,12 @@ impl eframe::App for App {
         let hash = self.state_hash();
         if self.last_hash == 0 { self.last_hash = hash; }
         self.dirty = hash != self.last_hash;
+        // 警告后又编辑/保存：二次确认失效，下次重新警告
+        if (self.pending_new || self.pending_open)
+            && hash != self.pending_hash {
+            self.pending_new = false;
+            self.pending_open = false;
+        }
         if self.dirty && now - self.last_autosave > 5.0 {
             self.last_autosave = now;
             self.write_autosave();
@@ -4298,11 +4496,35 @@ impl eframe::App for App {
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
+        // 快捷键避开文本输入：填值/终端/搜索里 Ctrl+Z、Delete 是编辑文本，
+        // 不能误撤画布或删积木
+        // 窗外松手事件丢失兜底：指针已抬起且无 released 事件时清拖拽状态，
+        // 防积木跟随悬停、下一次松手凭空删除/生成
+        if !ctx.input(|i| i.pointer.primary_down())
+            && !ctx.input(|i| i.pointer.primary_released()) {
+            self.flyout_drag = None;
+            self.detach_drag = None;
+            self.drag_chain = None;
+        }
+        let typing = ctx.text_edit_focused()
+            || self.inline_edit.is_some();
+        if !typing && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
             if ctx.input(|i| i.modifiers.shift) { self.redo(); } else { self.undo(); }
         }
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Y)) {
+        if !typing && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Y)) {
             self.redo();
+        }
+        if !typing && self.context_menu.is_none()
+            && ctx.input(|i| i.key_pressed(egui::Key::Delete)
+                             || i.key_pressed(egui::Key::Backspace)) {
+            if let Some(i) = self.selected {
+                if i < self.canvas.len() {
+                    self.snapshot();
+                    self.canvas.remove(i);
+                    self.selected = None;
+                    self.output.push("已删除选中积木（Delete）".into());
+                }
+            }
         }
 
         // 顶栏：文件 / 设置 / 串口（试运行/撤回已移到右侧终端区）
@@ -4320,6 +4542,7 @@ impl eframe::App for App {
                     if ui.button("新建").clicked() {
                         if self.dirty && !self.pending_new {
                             self.pending_new = true;
+                            self.pending_hash = self.state_hash();
                             self.output.push("有未保存修改，再点一次新建将清空（自动保存仍保留）".into());
                         } else {
                             self.snapshot();
@@ -4328,12 +4551,17 @@ impl eframe::App for App {
                             self.modules.clear();
                             self.project_path = None;
                             self.pending_new = false;
+                            self.write_autosave();
                             self.output.push("已新建空白项目".into());
                         }
                         ui.close_menu();
                     }
                     if ui.button("打开...").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
+                        if self.dirty && !self.pending_open {
+                            self.pending_open = true;
+                            self.pending_hash = self.state_hash();
+                            self.output.push("有未保存修改，再点一次打开将覆盖当前项目".into());
+                        } else if let Some(path) = rfd::FileDialog::new()
                             .add_filter("RobotBlocks 项目", &["rblocks", "json"])
                             .pick_file() {
                             match std::fs::read_to_string(&path)
@@ -4342,8 +4570,10 @@ impl eframe::App for App {
                                     .map_err(|e| e.to_string())) {
                                 Ok(pr) => {
                                     self.apply_project(pr);
+                                    self.write_autosave();
                                     self.output.push(format!("已打开：{}", path.display()));
                                     self.project_path = Some(path);
+                                    self.pending_open = false;
                                 }
                                 Err(e) => self.output.push(format!("错误：打开失败 {e}")),
                             }
@@ -4698,8 +4928,9 @@ impl eframe::App for App {
         if let Some(b) = search_add {
             self.snapshot();
             let mut nb = b;
-            nb.x = 60.0;
-            nb.y = 60.0 + self.canvas.len() as f32 * 56.0;
+            let (sx, sy) = self.spawn_pos();
+            nb.x = sx;
+            nb.y = sy;
             self.canvas.push(nb);
             self.selected = Some(self.canvas.len() - 1);
         }
@@ -4815,7 +5046,10 @@ impl eframe::App for App {
             let mut create_module = false;
             let mut delete_module: Option<String> = None;
             let mut open_ext_manager = false;
+            let flyout_ready = self.flyout_spring.value > 0.9;
             egui::SidePanel::left("flyout").exact_width(panel_w).resizable(false).show(ctx, |ui| {
+                // 展开/收起动画期间面板不可交互，防截断积木误触生成
+                ui.set_enabled(flyout_ready);
                 let scroll_h = (ui.available_height() - 54.0).max(100.0);
                 egui::ScrollArea::vertical().id_salt("flyout_scroll")
                     .max_height(scroll_h).show(ui, |ui| {
@@ -4944,21 +5178,22 @@ impl eframe::App for App {
             if let Some(b) = add_block {
                 self.snapshot();
                 let mut nb = b;
-                nb.x = 60.0;
-                nb.y = 60.0 + self.canvas.len() as f32 * 56.0;
+                let (sx, sy) = self.spawn_pos();
+                nb.x = sx;
+                nb.y = sy;
                 self.canvas.push(nb);
                 self.selected = Some(self.canvas.len() - 1);
             }
             if create_var {
                 let name = self.new_var_input.trim().to_string();
-                let valid = !name.is_empty()
-                    && !name.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(true)
-                    && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+                let valid = valid_ident(&name)
+                    && !self.modules.contains(&name);
                 if !valid {
                     self.var_msg = "变量名不合法：不能以数字开头，只能用字母/数字/下划线".into();
                 } else if self.variables.contains(&name) {
                     self.var_msg = format!("变量 {name} 已存在");
                 } else {
+                    self.snapshot();
                     self.variables.push(name.clone());
                     self.new_var_input.clear();
                     self.var_msg = format!("已新建变量 {name}");
@@ -4966,27 +5201,28 @@ impl eframe::App for App {
             }
             if create_module {
                 let name = self.new_module_input.trim().to_string();
-                let valid = !name.is_empty()
-                    && !name.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(true)
-                    && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+                let valid = valid_ident(&name)
+                    && !self.variables.contains(&name);
                 if !valid {
                     self.module_msg = "模块名不合法：不能以数字开头，只能用字母/数字/下划线".into();
                 } else if self.modules.contains(&name) {
                     self.module_msg = format!("模块 {name} 已存在");
                 } else {
+                    self.snapshot();
                     self.modules.push(name.clone());
                     self.new_module_input.clear();
                     self.module_msg = format!("已创建模块 {name}，把积木拖进定义块打包");
                     // 自动把定义块放到画布，方便直接打包
-                    self.snapshot();
                     let mut def = module_blocks(&name).into_iter().next().unwrap();
-                    def.x = 60.0;
-                    def.y = 60.0 + self.canvas.len() as f32 * 56.0;
+                    let (sx, sy) = self.spawn_pos();
+                    def.x = sx;
+                    def.y = sy;
                     self.canvas.push(def);
                     self.selected = Some(self.canvas.len() - 1);
                 }
             }
             if let Some(name) = delete_module {
+                self.snapshot();
                 self.modules.retain(|m| m != &name);
                 self.module_msg = format!("已删除模块 {name}（画布上的定义/调用块需手动删除）");
             }
@@ -4994,6 +5230,7 @@ impl eframe::App for App {
                 if self.variables.len() <= 1 {
                     self.var_msg = "至少保留一个变量".into();
                 } else {
+                    self.snapshot();
                     self.variables.retain(|v| v != &name);
                     self.var_msg = format!("已删除变量 {name}（画布上引用它的积木试运行会报空值）");
                 }
@@ -5521,8 +5758,21 @@ impl eframe::App for App {
                 }
             }
             let scroll = ctx.input(|i| i.raw_scroll_delta.y);
+            let pinch = ctx.input(|i| i.zoom_delta());
+            if pinch != 1.0 && ui.rect_contains_pointer(canvas_rect) {
+                if let Some(pointer) = ctx.pointer_latest_pos() {
+                    let before = (pointer - canvas_rect.min - self.pan) / self.zoom;
+                    self.zoom = (self.zoom * pinch).clamp(0.4, 2.5);
+                    self.pan = pointer - canvas_rect.min - before * self.zoom;
+                }
+            }
             if scroll != 0.0 && ui.rect_contains_pointer(canvas_rect) {
-                self.zoom = (self.zoom * (1.0 + scroll * 0.001)).clamp(0.4, 2.5);
+                // 以鼠标为锚点缩放：指针下的画布点保持不动，不跳位
+                if let Some(pointer) = ctx.pointer_latest_pos() {
+                    let before = (pointer - canvas_rect.min - self.pan) / self.zoom;
+                    self.zoom = (self.zoom * (1.0 + scroll * 0.001)).clamp(0.4, 2.5);
+                    self.pan = pointer - canvas_rect.min - before * self.zoom;
+                }
             }
             let painter = ui.painter_at(canvas_rect);
             // 网格
@@ -5624,10 +5874,16 @@ impl eframe::App for App {
                 painter.text(rect.center(), egui::Align2::CENTER_CENTER, label,
                     egui::FontId::proportional(18.0), egui::Color32::WHITE);
                 if resp.clicked() {
+                    // +/- 以画布中心为锚点，内容不向左上角跳
+                    let center = canvas_rect.center();
+                    let before = (center - canvas_rect.min - self.pan) / self.zoom;
                     match label {
                         "+" => self.zoom = (self.zoom * 1.15).min(2.5),
                         "-" => self.zoom = (self.zoom / 1.15).max(0.4),
                         _ => { self.zoom = 1.0; self.pan = egui::Vec2::ZERO; }
+                    }
+                    if label != "复位" {
+                        self.pan = center - canvas_rect.min - before * self.zoom;
                     }
                 }
                 zb_x -= 62.0;
@@ -5646,6 +5902,18 @@ impl eframe::App for App {
                 any_block_dragged = true;
                 dragging = self.detach_drag;
             }
+            // 链包围盒不抢占：只有指针真正命中积木的最上层链才注册
+            // click_and_drag，其余链只 hover。否则上层链包围盒的空白区
+            // （C腔右侧/宽窄链错位处）会挡住下层积木的点击拖拽右键。
+            let hit_top: Option<usize> = ctx.input(|inp| inp.pointer.press_origin())
+                .or_else(|| ctx.pointer_latest_pos())
+                .and_then(|press| {
+                    let point = ((press - canvas_rect.min - pan) / zoom).to_pos2();
+                    self.canvas.iter().enumerate().rev()
+                        .find(|(_, b)| hit_path(b, egui::pos2(b.x, b.y),
+                                                point, &mut Vec::new()).is_some())
+                        .map(|(i, _)| i)
+                });
             for i in 0..self.canvas.len() {
                 let (bx, by, bw, bh) = {
                     let b = &self.canvas[i];
@@ -5653,8 +5921,11 @@ impl eframe::App for App {
                 };
                 let pos = canvas_rect.min + pan + egui::vec2(bx, by) * zoom;
                 let rect = egui::Rect::from_min_size(pos, egui::vec2(bw * zoom, bh * zoom));
-                let resp = ui.interact(rect, egui::Id::new(("block", i)),
-                    egui::Sense::click_and_drag());
+                let sense = if hit_top == Some(i)
+                    || dragging == Some(i) || self.drag_chain == Some(i) {
+                    egui::Sense::click_and_drag()
+                } else { egui::Sense::hover() };
+                let resp = ui.interact(rect, egui::Id::new(("block", i)), sense);
                 if self.detach_drag.is_none() && (resp.clicked() || resp.drag_started()) {
                     self.selected = Some(i);
                 }
@@ -5670,6 +5941,26 @@ impl eframe::App for App {
                                     EditField::Left => b.left_text.clone(),
                                     EditField::Right => b.right_text.clone(),
                                 };
+                                // 切换槽位先提交旧编辑，不静默丢弃
+                                if let Some(old) = self.inline_edit.take() {
+                                    if old.head != i || old.path != path
+                                        || old.field != field {
+                                        self.snapshot();
+                                        if old.head < self.canvas.len() {
+                                            if let Some(ob) = self.canvas[old.head]
+                                                .get_mut_path(&old.path) {
+                                                match old.field {
+                                                    EditField::Value =>
+                                                        ob.value = old.text.trim().to_string(),
+                                                    EditField::Left =>
+                                                        ob.left_text = old.text.trim().to_string(),
+                                                    EditField::Right =>
+                                                        ob.right_text = old.text.trim().to_string(),
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 self.inline_edit = Some(InlineEdit {
                                     head: i, path, field, text, focused: false });
                                 self.context_menu = None;
@@ -5694,6 +5985,11 @@ impl eframe::App for App {
                     }
                 }
                 if self.detach_drag.is_none() && detach_req.is_none()
+                    && resp.drag_started() {
+                    // 移动整链前快照：否则撤销会跳过移动、误撤上一步操作
+                    self.snapshot();
+                }
+                if self.detach_drag.is_none() && detach_req.is_none()
                     && (resp.drag_started() || resp.dragged()) {
                     dragging = Some(i);
                     self.drag_chain = Some(i);
@@ -5715,6 +6011,12 @@ impl eframe::App for App {
                         self.inline_edit = None;
                         self.context_menu = Some((i, path, press));
                         self.context_menu_just_opened = true;
+                        self.rename_input.clear();
+                        self.context_menu_pre = Some((
+                            (self.canvas.clone(), self.variables.clone(),
+                             self.modules.clone()),
+                            serde_json::to_string(&self.canvas)
+                                .unwrap_or_default()));
                     }
                 }
                 if resp.secondary_clicked() && self.detach_drag.is_none() {
@@ -5730,6 +6032,12 @@ impl eframe::App for App {
                         self.selected = Some(i);
                         self.context_menu = Some((i, path, press));
                         self.context_menu_just_opened = true;
+                        self.rename_input.clear();
+                        self.context_menu_pre = Some((
+                            (self.canvas.clone(), self.variables.clone(),
+                             self.modules.clone()),
+                            serde_json::to_string(&self.canvas)
+                                .unwrap_or_default()));
                     }
                 }
                 if self.detach_drag.is_none() && self.drag_chain == Some(i)
@@ -5748,8 +6056,8 @@ impl eframe::App for App {
                                 collect_targets(head, egui::pos2(head.x, head.y),
                                                 j, &mut Vec::new(), &mut targets);
                             }
-                            if let Some(t) = find_snap(&targets,
-                                &self.canvas[i], drag_pos) {
+                            if let Some(t) = find_snap_zoom(&targets,
+                                &self.canvas[i], drag_pos, zoom) {
                                 action = Some(Action::Snap(i, t));
                             }
                         }
@@ -5777,8 +6085,8 @@ impl eframe::App for App {
                                         egui::pos2(head.x, head.y),
                                         j, &mut Vec::new(), &mut targets);
                                 }
-                                if let Some(t) = find_snap(&targets,
-                                    &self.canvas[i], drag_pos) {
+                                if let Some(t) = find_snap_zoom(&targets,
+                                    &self.canvas[i], drag_pos, zoom) {
                                     action = Some(Action::Snap(i, t));
                                 }
                             }
@@ -5835,8 +6143,8 @@ impl eframe::App for App {
                                     collect_targets(head, egui::pos2(head.x, head.y),
                                                     j, &mut Vec::new(), &mut targets);
                                 }
-                                if let Some(t) = find_snap(&targets,
-                                    &self.canvas[idx], drag_pos) {
+                                if let Some(t) = find_snap_zoom(&targets,
+                                    &self.canvas[idx], drag_pos, zoom) {
                                     action = Some(Action::Snap(idx, t));
                                 }
                             }
@@ -5895,13 +6203,12 @@ impl eframe::App for App {
             }
             if !any_block_dragged && self.flyout_drag.is_none() { self.pan += bg_pan; }
             match action {
+                // 拖拽开始已快照，这里不再快照，删除/吸附一次撤销到位
                 Some(Action::Delete(i)) => {
-                    self.snapshot();
                     self.canvas.remove(i);
                     self.selected = None;
                 }
                 Some(Action::Snap(drag, target)) => {
-                    self.snapshot();
                     if let Some(t) = apply_snap(&mut self.canvas, drag, &target) {
                         self.selected = Some(t);
                         self.snap_chain = Some(t);
@@ -5911,7 +6218,30 @@ impl eframe::App for App {
                         self.snap_flash = 1.0;
                     }
                 }
-                None => {}
+                None => {
+                    // 松手在画布外（右侧/顶部面板）：把选中链钳回可见区，
+                    // 不让积木丢在面板底下
+                    if ctx.input(|i| i.pointer.primary_released()) {
+                        if let Some(p) = ctx.pointer_latest_pos() {
+                            if !canvas_rect.contains(p) {
+                                if let Some(i) = self.selected {
+                                    if i < self.canvas.len() {
+                                        let (w, h) = (self.canvas[i].chain_width(),
+                                                      self.canvas[i].chain_height());
+                                        let left = -pan.x / zoom;
+                                        let top = -pan.y / zoom;
+                                        let right = left + canvas_rect.width() / zoom;
+                                        let bottom = top + canvas_rect.height() / zoom;
+                                        self.canvas[i].x = self.canvas[i].x
+                                            .clamp(left - w + 48.0, right - 48.0);
+                                        self.canvas[i].y = self.canvas[i].y
+                                            .clamp(top - h + 48.0, bottom - 48.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
         });
@@ -5939,6 +6269,12 @@ impl eframe::App for App {
                             egui::vec2(b.width(), EXPR_H)),
                     EditField::Value => b.slot_rect(sub),
                 };
+                // 深层嵌入槽按 EMBED_SCALE^嵌入层数缩放绘制，浮层同步缩放，
+                // 否则盖不住槽位、位置偏右下
+                let escale = EMBED_SCALE.powi(
+                    edit.path.iter().filter(|&&c| c == 2 || c == 3).count() as i32);
+                let slot0 = egui::Rect::from_min_size(
+                    sub + (slot0.min - sub) * escale, slot0.size() * escale);
                 let screen = egui::Rect::from_min_size(
                     canvas_rect.min + self.pan + slot0.min.to_vec2() * self.zoom,
                     slot0.size() * self.zoom);
@@ -5968,13 +6304,23 @@ impl eframe::App for App {
                 if cancel {
                     // Esc 取消，不写回
                 } else if confirm {
-                    self.snapshot();
-                    if let Some(b) = self.canvas[edit.head]
-                        .get_mut_path(&edit.path) {
-                        match edit.field {
-                            EditField::Value => b.value = edit.text.trim().to_string(),
-                            EditField::Left => b.left_text = edit.text.trim().to_string(),
-                            EditField::Right => b.right_text = edit.text.trim().to_string(),
+                    // 无变化不入撤销栈、不清重做栈
+                    let new_text = edit.text.trim().to_string();
+                    let old_text = self.canvas[edit.head]
+                        .get_path(&edit.path).map(|b| match edit.field {
+                            EditField::Value => b.value.clone(),
+                            EditField::Left => b.left_text.clone(),
+                            EditField::Right => b.right_text.clone(),
+                        }).unwrap_or_default();
+                    if new_text != old_text {
+                        self.snapshot();
+                        if let Some(b) = self.canvas[edit.head]
+                            .get_mut_path(&edit.path) {
+                            match edit.field {
+                                EditField::Value => b.value = new_text,
+                                EditField::Left => b.left_text = new_text,
+                                EditField::Right => b.right_text = new_text,
+                            }
                         }
                     }
                 } else {
@@ -6063,7 +6409,9 @@ impl eframe::App for App {
                                 close = true;
                             }
                             let btn = ui.add_sized([menu_w, 26.0],
-                                egui::Button::new("删除积木"));
+                                egui::Button::new(if path.is_empty() {
+                                    "删除积木"
+                                } else { "删除此块及后续" }));
                             interactive.push(btn.rect);
                             if btn.clicked() {
                                 menu_action = Some(MenuAction::Delete);
@@ -6237,6 +6585,19 @@ impl eframe::App for App {
                             }
                         });
                     });
+                // 菜单内参数首次变更：前置状态入撤销栈（只入一次）
+                if let Some((pre, pre_json)) = self.context_menu_pre.take() {
+                    if serde_json::to_string(&self.canvas)
+                        .unwrap_or_default() != pre_json {
+                        self.undo_stack.push(pre);
+                        if self.undo_stack.len() > 100 {
+                            self.undo_stack.remove(0);
+                        }
+                        self.redo_stack.clear();
+                    } else {
+                        self.context_menu_pre = Some((pre, pre_json));
+                    }
+                }
                 // 空白区域拖动：按住属性框任意非控件区域（标题/标签/分隔/边距）
                 // 都可拖动，不只抬头；控件区域（按钮/输入框/下拉项）不触发
                 {
@@ -6346,6 +6707,12 @@ impl eframe::App for App {
                             self.canvas.push(*block);
                             self.selected = Some(self.canvas.len() - 1);
                         }
+                        // 菜单保持打开：前置状态重置为当前，防重复入撤销栈
+                        self.context_menu_pre = Some((
+                            (self.canvas.clone(), self.variables.clone(),
+                             self.modules.clone()),
+                            serde_json::to_string(&self.canvas)
+                                .unwrap_or_default()));
                     }
                     Some(MenuAction::Rename) => {
                         let new_name = self.rename_input.trim().to_string();
@@ -6357,7 +6724,18 @@ impl eframe::App for App {
                             } else { None }
                         });
                         if let Some((old_name, is_module)) = target {
-                            if !new_name.is_empty() && new_name != old_name {
+                            let list_now = if is_module { &self.modules }
+                                           else { &self.variables };
+                            let other = if is_module { &self.variables }
+                                        else { &self.modules };
+                            let valid = valid_ident(&new_name)
+                                && !list_now.contains(&new_name)
+                                && !other.contains(&new_name);
+                            if !valid && new_name != old_name {
+                                self.output.push(format!(
+                                    "错误：重命名不合法或已存在：{new_name}"));
+                            } else if !new_name.is_empty()
+                                && new_name != old_name {
                                 self.snapshot();
                                 for b in &mut self.canvas {
                                     rename_in_block(b, &old_name, &new_name, is_module);
@@ -6375,8 +6753,18 @@ impl eframe::App for App {
                     }
                     None => {}
                 }
+                // 属性框钳制在屏幕内：右键靠右/靠下时不溢出看不见
+                {
+                    let screen = ctx.screen_rect();
+                    let size = area.response.rect.size();
+                    menu_pos.x = menu_pos.x.clamp(screen.left(),
+                        (screen.right() - size.x).max(screen.left()));
+                    menu_pos.y = menu_pos.y.clamp(screen.top(),
+                        (screen.bottom() - size.y).max(screen.top()));
+                }
                 if close {
                     self.context_menu = None;
+                    self.context_menu_pre = None;
                 } else if menu_pos != pos {
                     // 拖动标题栏后更新属性框位置（下一帧生效）
                     self.context_menu = Some((head, path.clone(), menu_pos));
@@ -6471,7 +6859,11 @@ impl eframe::App for App {
             if released {
                 if let (Some((block, grab)), Some(p), Some(rect)) =
                     (self.flyout_drag.take(), pointer, self.canvas_rect) {
-                    if rect.contains(p) {
+                    // 松手在删除区 = 取消生成，不在垃圾桶上生成积木
+                    let trash = egui::Rect::from_min_size(
+                        egui::pos2(rect.right() - 77.0, rect.bottom() - 77.0),
+                        egui::vec2(72.0, 72.0));
+                    if rect.contains(p) && !trash.contains(p) {
                         let ghost_origin = p - grab * self.zoom;
                         let pos = (ghost_origin - rect.min - self.pan) / self.zoom;
                         self.snapshot();
@@ -6489,7 +6881,7 @@ impl eframe::App for App {
                         }
                         let drag_pos = egui::pos2(
                             self.canvas[idx].x, self.canvas[idx].y);
-                        match find_snap(&targets, &self.canvas[idx], drag_pos)
+                        match find_snap_zoom(&targets, &self.canvas[idx], drag_pos, self.zoom)
                             .and_then(|t| apply_snap(&mut self.canvas, idx, &t)) {
                             Some(t) => {
                                 self.selected = Some(t);
@@ -7141,5 +7533,241 @@ mod tests {
         let far_pos = left.center() - egui::vec2(60.0, EXPR_H/2.0);
         assert!(find_snap(&cts, &canvas[host_idx].input.clone().unwrap(),
                           far_pos).is_none());
+    }
+
+    #[test]
+    fn hit_and_slot_deepest_first() {
+        fn var_a() -> Block {
+            Block::var_block("var_get", "变量 A".into(), [255,55,95], "", "A")
+        }
+        // 目标积木绘制中心：path_origin 给出绘制原点，尺寸按嵌入层数缩放
+        fn center(root: &Block, path: &[u8], embed_depth: i32) -> egui::Pos2 {
+            let b = root.get_path(path).unwrap();
+            path_origin(root, path)
+                + egui::vec2(b.width(), b.height()) / 2.0
+                    * EMBED_SCALE.powi(embed_depth)
+        }
+        fn hit(root: &Block, point: egui::Pos2) -> Option<Vec<u8>> {
+            hit_path(root, egui::Pos2::ZERO, point, &mut Vec::new())
+        }
+
+        // 截图结构：重复执行直到 > 如果 > 比较(变量A >= 变量A)，腔内 A 增加
+        let build_shot = |right_var: bool| {
+            let mut cmp = Block::new("compare", "比较", [48,209,88], ">=");
+            cmp.input = Some(Box::new(var_a()));
+            if right_var { cmp.input2 = Some(Box::new(var_a())); }
+            else { cmp.right_text = "10".into(); }
+            let mut change = Block::var_block("var_change", "A 增加".into(),
+                                              [255,55,95], "1", "A");
+            change.next = None;
+            let mut ifb = Block::new("if", "如果", [255,159,10], "");
+            ifb.input = Some(Box::new(cmp));
+            ifb.body = Some(Box::new(change));
+            let mut outer_cmp = Block::new("compare", "比较", [48,209,88], "<=");
+            outer_cmp.left_text = "10".into();
+            outer_cmp.right_text = "10".into();
+            let mut wh = Block::new("while", "重复执行直到", [94,92,230], "");
+            wh.input = Some(Box::new(outer_cmp));
+            wh.body = Some(Box::new(ifb));
+            wh
+        };
+        let shot = build_shot(true);
+        // 拉变量只拆变量（左右各一），不拉整个判断
+        assert_eq!(hit(&shot, center(&shot, &[1,2,2], 2)), Some(vec![1,2,2]));
+        assert_eq!(hit(&shot, center(&shot, &[1,2,3], 2)), Some(vec![1,2,3]));
+        // 点比较运算符空白才拆比较
+        let cmp = shot.get_path(&[1,2]).unwrap();
+        let op_pt = path_origin(&shot, &[1,2]) + egui::vec2(
+            cmp.expr_pad() + cmp.cmp_left_w() + cmp.op_w() / 2.0,
+            EXPR_H / 2.0) * EMBED_SCALE;
+        assert_eq!(hit(&shot, op_pt), Some(vec![1,2]));
+        // 标签/腔内语句/外层各归其位
+        assert_eq!(hit(&shot, egui::pos2(INDENT + 7.0, BLOCK_H + 22.0)),
+                   Some(vec![1])); // 如果标签
+        assert_eq!(hit(&shot, egui::pos2(7.0, 22.0)), Some(vec![])); // 直到标签
+        assert_eq!(hit(&shot, path_origin(&shot, &[1,1]) + egui::vec2(7.0, 22.0)),
+                   Some(vec![1,1])); // A 增加
+        // path_origin 嵌入缩放：变量绘制原点与手工按槽位推导一致
+        let if_origin = egui::pos2(INDENT, BLOCK_H);
+        let ifb = shot.get_path(&[1]).unwrap();
+        let manual = ifb.input_origin(if_origin)
+            + cmp.cmp_left_rect(egui::Pos2::ZERO).min.to_vec2() * EMBED_SCALE;
+        let got = path_origin(&shot, &[1,2,2]);
+        assert!((got - manual).length() < 0.01, "{got:?} vs {manual:?}");
+        // 点击填值：变量处不填、不穿透；右值空框填比较右值；腔内填 A 增加
+        assert!(find_slot(&shot, egui::Pos2::ZERO,
+                          center(&shot, &[1,2,2], 2), &mut Vec::new()).is_none());
+        let shot2 = build_shot(false);
+        let cmp2 = shot2.get_path(&[1,2]).unwrap();
+        let right_pt = path_origin(&shot2, &[1,2])
+            + cmp2.cmp_right_rect(egui::Pos2::ZERO).center().to_vec2()
+                * EMBED_SCALE;
+        let (p, f) = find_slot(&shot2, egui::Pos2::ZERO, right_pt,
+                               &mut Vec::new()).unwrap();
+        assert_eq!(p, vec![1,2]); assert!(f == EditField::Right);
+        let change = shot.get_path(&[1,1]).unwrap();
+        let slot_pt = change.slot_rect(path_origin(&shot, &[1,1])).center();
+        let (p, f) = find_slot(&shot, egui::Pos2::ZERO, slot_pt,
+                               &mut Vec::new()).unwrap();
+        assert_eq!(p, vec![1,1]); assert!(f == EditField::Value);
+
+        // 运算嵌套：输出 > 外层运算 > 内层运算 > 变量/数字
+        let build_arith = |inner_left_var: bool| {
+            let mut inner = Block::new("math_arith", "运算", [48,209,88], "+");
+            if inner_left_var { inner.input = Some(Box::new(var_a())); }
+            else { inner.left_text = "3".into(); }
+            inner.input2 = Some(Box::new(
+                Block::new("math_number", "数字", [48,209,88], "5")));
+            let mut outer = Block::new("math_arith", "运算", [48,209,88], "*");
+            outer.input = Some(Box::new(inner));
+            outer.input2 = Some(Box::new(var_a()));
+            let mut print = Block::new("text_print", "输出", [255,159,10], "");
+            print.input = Some(Box::new(outer));
+            print
+        };
+        let arith = build_arith(true);
+        assert_eq!(hit(&arith, center(&arith, &[2,2,2], 3)), Some(vec![2,2,2]));
+        assert_eq!(hit(&arith, center(&arith, &[2,2,3], 3)), Some(vec![2,2,3]));
+        assert_eq!(hit(&arith, center(&arith, &[2,3], 2)), Some(vec![2,3]));
+        let inner = arith.get_path(&[2,2]).unwrap();
+        let inner_op = path_origin(&arith, &[2,2]) + egui::vec2(
+            inner.expr_pad() + inner.cmp_left_w() + inner.op_w() / 2.0,
+            EXPR_H / 2.0) * EMBED_SCALE.powi(2);
+        assert_eq!(hit(&arith, inner_op), Some(vec![2,2]));
+        assert_eq!(hit(&arith, egui::pos2(7.0, 22.0)), Some(vec![]));
+        // 点击填值最深层：内层左空框填内层、数字块本体填数字
+        let arith2 = build_arith(false);
+        let inner2 = arith2.get_path(&[2,2]).unwrap();
+        let left_pt = path_origin(&arith2, &[2,2])
+            + inner2.cmp_left_rect(egui::Pos2::ZERO).center().to_vec2()
+                * EMBED_SCALE.powi(2);
+        let (p, f) = find_slot(&arith2, egui::Pos2::ZERO, left_pt,
+                               &mut Vec::new()).unwrap();
+        assert_eq!(p, vec![2,2]); assert!(f == EditField::Left);
+        let (p, f) = find_slot(&arith, egui::Pos2::ZERO,
+                               center(&arith, &[2,2,3], 3),
+                               &mut Vec::new()).unwrap();
+        assert_eq!(p, vec![2,2,3]); assert!(f == EditField::Value);
+
+        // 条件嵌套：如果 > 与 > 比较>变量 / 非 > 比较>变量
+        let mut c1 = Block::new("compare", "比较", [48,209,88], ">=");
+        c1.input = Some(Box::new(var_a()));
+        c1.right_text = "10".into();
+        let mut c2 = Block::new("compare", "比较", [48,209,88], "<");
+        c2.input = Some(Box::new(var_a()));
+        c2.right_text = "5".into();
+        let mut not = Block::new("logic_not", "非", [255,159,10], "");
+        not.input = Some(Box::new(c2));
+        let mut and = Block::new("logic_op", "与", [255,159,10], "与");
+        and.input = Some(Box::new(c1));
+        and.input2 = Some(Box::new(not));
+        let mut ifc = Block::new("if", "如果", [255,159,10], "");
+        ifc.input = Some(Box::new(and));
+        ifc.body = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "1")));
+        assert_eq!(hit(&ifc, center(&ifc, &[2,2,2], 3)), Some(vec![2,2,2]));
+        assert_eq!(hit(&ifc, center(&ifc, &[2,3,2,2], 4)),
+                   Some(vec![2,3,2,2]));
+        // 非的标签处拆非本身，与的运算符处拆与本身
+        assert_eq!(hit(&ifc, path_origin(&ifc, &[2,3])
+                       + egui::vec2(9.0, EXPR_H / 2.0) * EMBED_SCALE.powi(2)),
+                   Some(vec![2,3]));
+        let andb = ifc.get_path(&[2]).unwrap();
+        let and_op = path_origin(&ifc, &[2]) + egui::vec2(
+            andb.expr_pad() + andb.cmp_left_w() + andb.op_w() / 2.0,
+            EXPR_H / 2.0) * EMBED_SCALE;
+        assert_eq!(hit(&ifc, and_op), Some(vec![2]));
+        assert!(find_slot(&ifc, egui::Pos2::ZERO,
+                          center(&ifc, &[2,2,2], 3), &mut Vec::new()).is_none());
+
+        // 下方链 + 否则腔：next/body2 内层优先于本体
+        let mut p2 = Block::new("text_print", "输出", [255,159,10], "");
+        p2.input = Some(Box::new(var_a()));
+        let mut p1 = Block::new("text_print", "输出", [255,159,10], "1");
+        p1.next = Some(Box::new(p2));
+        assert_eq!(hit(&p1, center(&p1, &[0,2], 1)), Some(vec![0,2]));
+        assert_eq!(hit(&p1, egui::pos2(7.0, BLOCK_H + 22.0)), Some(vec![0]));
+        let mut ie = Block::new("if_else", "如果否则", [255,159,10], "");
+        let mut cc = Block::new("compare", "比较", [48,209,88], ">");
+        cc.input = Some(Box::new(var_a()));
+        cc.right_text = "0".into();
+        ie.input = Some(Box::new(cc));
+        ie.body = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "1")));
+        ie.body2 = Some(Box::new(Block::var_block(
+            "var_change", "A 增加".into(), [255,55,95], "1", "A")));
+        assert_eq!(hit(&ie, center(&ie, &[2,2], 2)), Some(vec![2,2]));
+        assert_eq!(hit(&ie, path_origin(&ie, &[4]) + egui::vec2(7.0, 22.0)),
+                   Some(vec![4]));
+        assert_eq!(hit(&ie, path_origin(&ie, &[1]) + egui::vec2(7.0, 22.0)),
+                   Some(vec![1]));
+    }
+
+    #[test]
+    fn audit_low_level_fixes() {
+        // 重命名整词替换：A 不误伤 A1，运算符两侧都换
+        assert_eq!(replace_token("A + A1", "A", "speed"), "speed + A1");
+        assert_eq!(replace_token("变量 A", "A", "B"), "变量 B");
+        assert_eq!(replace_token("", "A", "B"), "");
+        // 模块定义/帽子不可吸附进腔或链尾，只能顶层
+        let host = Block::new("if", "如果", [255,159,10], "真");
+        let mut targets = Vec::new();
+        collect_targets(&host, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut targets);
+        let def = Block::var_block("module_def", "定义 f".into(),
+                                   [0,168,150], "", "f");
+        assert!(find_snap(&targets, &def,
+                          egui::pos2(INDENT - 2.0, BLOCK_H)).is_none());
+        let hat = Block::new("program_start", "程序开始", [255,159,10], "");
+        assert!(find_snap(&targets, &hat,
+                          egui::pos2(INDENT - 2.0, BLOCK_H)).is_none());
+    }
+
+    #[test]
+    fn snap_four_directions_symmetric() {
+        // 槽位：表达式从上/下/左/右接近理想点 20px 都吸，40px 都不吸
+        let host = Block::new("text_print", "输出", [255,159,10], "");
+        let mut ts = Vec::new();
+        collect_targets(&host, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts);
+        let slot = host.slot_rect(egui::pos2(200.0, 200.0));
+        let num = Block::new("math_number", "数字", [48,209,88], "50");
+        // 理想 drag_pos：前端小点对准槽中心
+        let ideal = slot.center() - egui::vec2(2.0, EXPR_H / 2.0);
+        for off in [egui::vec2(0.0, -20.0), egui::vec2(0.0, 20.0),
+                    egui::vec2(-20.0, 0.0), egui::vec2(20.0, 0.0)] {
+            assert!(find_snap(&ts, &num, ideal + off).is_some(),
+                    "槽位方向 {off:?} 应吸附");
+            assert!(find_snap(&ts, &num, ideal + off * 2.0).is_none(),
+                    "槽位方向 {off:?} 40px 不应吸附");
+        }
+        // 链尾 + C腔：语句四方向同理（自上往下与自下往上一致）
+        let ifb = Block::new("if", "如果", [255,159,10], "真");
+        let mut ts2 = Vec::new();
+        collect_targets(&ifb, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts2);
+        let stmt = Block::new("text_print", "输出", [255,159,10], "1");
+        // C腔理想原点 (200+INDENT, 200+BLOCK_H)
+        let body_ideal = egui::pos2(200.0 + INDENT, 200.0 + BLOCK_H);
+        // 链尾理想原点 (200, 200+ifb.height())
+        let next_ideal = egui::pos2(200.0, 200.0 + ifb.height());
+        for (name, ideal) in [("C腔", body_ideal), ("链尾", next_ideal)] {
+            for off in [egui::vec2(0.0, -20.0), egui::vec2(0.0, 20.0),
+                        egui::vec2(-20.0, 0.0), egui::vec2(20.0, 0.0)] {
+                assert!(find_snap(&ts2, &stmt, ideal + off).is_some(),
+                        "{name}方向 {off:?} 应吸附");
+            }
+            // 远离四方向都不吸（避开另一目标的容差圈，取对角远点）
+            assert!(find_snap(&ts2, &stmt,
+                              ideal + egui::vec2(90.0, 90.0)).is_none());
+        }
+        // 自上往下冲过链尾理想点 25px（旧版 rect 下缘外失效）仍吸链尾
+        let t = find_snap(&ts2, &stmt, next_ideal + egui::vec2(0.0, 25.0))
+            .expect("自上往下过冲 25px 应吸附");
+        assert!(t.kind == SnapKind::Next);
+        // 自下往上同距也吸链尾，方向对称
+        let t = find_snap(&ts2, &stmt, next_ideal + egui::vec2(0.0, -25.0))
+            .expect("自下往上 25px 应吸附");
+        assert!(t.kind == SnapKind::Next);
     }
 }
