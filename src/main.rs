@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.58
+//! RobotBlocks 全 Rust 原生版 v0.59
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.58";
+const VERSION: &str = "0.59";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -3632,6 +3632,151 @@ fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::P
 }
 
 
+
+// ---------- 选中描边：贴合积木真实轮廓 ----------
+// 不再用包围盒粗黄框（圆角与积木不一致、胶囊块显得笨重）：
+// 沿 block_svg 同一条轮廓路径描细金线 + 两层低透明微光，
+// 胶囊/六边形/C形凹腔/帽子/语句凸凹口都贴合。
+fn outline_quad(pts: &mut Vec<egui::Vec2>, ctrl: egui::Vec2, end: egui::Vec2) {
+    let start = *pts.last().unwrap();
+    for i in 1..=6 {
+        let t = i as f32 / 6.0;
+        let a = start.lerp(ctrl, t);
+        let b = ctrl.lerp(end, t);
+        pts.push(a.lerp(b, t));
+    }
+}
+/// 积木轮廓点列（本地坐标，与 block_svg 路径一致）
+fn block_outline_points(block: &Block) -> Vec<egui::Vec2> {
+    let w = block.width();
+    let mut pts: Vec<egui::Vec2> = Vec::new();
+    let mut push = |pts: &mut Vec<egui::Vec2>, x: f32, y: f32| {
+        pts.push(egui::vec2(x, y));
+    };
+    if block.is_bool_expr() {
+        // 布尔六边形尖角
+        let h = EXPR_H;
+        let tip = h / 2.0;
+        for (x, y) in [(tip, 1.0), (w - tip, 1.0), (w - 1.0, h / 2.0),
+                       (w - tip, h - 1.0), (tip, h - 1.0), (1.0, h / 2.0)] {
+            push(&mut pts, x, y);
+        }
+    } else if block.is_hat() {
+        let h = BLOCK_H;
+        let (wr, w1, hb, h1) = (w - 11.0, w - 1.0, h - 11.0, h - 1.0);
+        push(&mut pts, 1.0, hb);
+        outline_quad(&mut pts, egui::vec2(1.0, 2.0),
+                     egui::vec2((w * 0.38).max(46.0), 2.0));
+        push(&mut pts, wr, 2.0);
+        outline_quad(&mut pts, egui::vec2(w1, 2.0), egui::vec2(w1, 12.0));
+        push(&mut pts, w1, hb);
+        outline_quad(&mut pts, egui::vec2(w1, h1), egui::vec2(wr, h1));
+        for (x, y) in [(44.0, h1), (39.0, h + 5.0), (23.0, h + 5.0),
+                       (18.0, h1), (11.0, h1)] {
+            push(&mut pts, x, y);
+        }
+        outline_quad(&mut pts, egui::vec2(1.0, h1), egui::vec2(1.0, hb));
+    } else { match block.shape() {
+        Shape::Expr => {
+            // 胶囊：左右半圆弧，圆角半径 = 半高，与本体一致
+            let h = EXPR_H;
+            let rad = (h - 2.0) / 2.0;
+            let cy = h / 2.0;
+            for (cx, a0) in [(w - rad - 1.0, -std::f32::consts::FRAC_PI_2),
+                             (rad + 1.0, std::f32::consts::FRAC_PI_2)] {
+                for i in 0..=10 {
+                    let a = a0 + i as f32 / 10.0 * std::f32::consts::PI;
+                    push(&mut pts, cx + rad * a.cos(), cy + rad * a.sin());
+                }
+            }
+        }
+        Shape::Statement => {
+            let h = BLOCK_H;
+            let (wr, w1, hb, h1) = (w - 11.0, w - 1.0, h - 11.0, h - 1.0);
+            for (x, y) in [(11.0, 1.0), (18.0, 1.0), (23.0, 7.0),
+                           (39.0, 7.0), (44.0, 1.0), (wr, 1.0)] {
+                push(&mut pts, x, y);
+            }
+            outline_quad(&mut pts, egui::vec2(w1, 1.0), egui::vec2(w1, 11.0));
+            push(&mut pts, w1, hb);
+            outline_quad(&mut pts, egui::vec2(w1, h1), egui::vec2(wr, h1));
+            for (x, y) in [(44.0, h1), (39.0, h + 5.0), (23.0, h + 5.0),
+                           (18.0, h1), (11.0, h1)] {
+                push(&mut pts, x, y);
+            }
+            outline_quad(&mut pts, egui::vec2(1.0, h1), egui::vec2(1.0, hb));
+            push(&mut pts, 1.0, 11.0);
+            outline_quad(&mut pts, egui::vec2(1.0, 1.0), egui::vec2(11.0, 1.0));
+        }
+        Shape::CBlock => {
+            // C形：头部 -> 内凹腔（双腔含否则横栏）-> 底栏，凹口/凸口同本体
+            let total = block.height();
+            let (wr, w1) = (w - 9.0, w - 1.0);
+            let (ind, indr) = (INDENT + 2.0, INDENT + 10.0);
+            let y1 = BLOCK_H;
+            let y2 = BLOCK_H + block.body_h();
+            for (x, y) in [(9.0, 1.0), (18.0, 1.0), (23.0, 7.0),
+                           (39.0, 7.0), (44.0, 1.0), (wr, 1.0)] {
+                push(&mut pts, x, y);
+            }
+            outline_quad(&mut pts, egui::vec2(w1, 1.0), egui::vec2(w1, 9.0));
+            push(&mut pts, w1, y1 - 9.0);
+            outline_quad(&mut pts, egui::vec2(w1, y1), egui::vec2(wr, y1));
+            push(&mut pts, indr, y1);
+            outline_quad(&mut pts, egui::vec2(ind, y1), egui::vec2(ind, y1 + 8.0));
+            push(&mut pts, ind, y2 - 8.0);
+            outline_quad(&mut pts, egui::vec2(ind, y2), egui::vec2(indr, y2));
+            push(&mut pts, wr, y2);
+            outline_quad(&mut pts, egui::vec2(w1, y2), egui::vec2(w1, y2 + 9.0));
+            if block.has_else_branch() {
+                let y3 = y2 + ELSE_BAR;
+                let y4 = y3 + block.body2_h();
+                push(&mut pts, w1, y3 - 9.0);
+                outline_quad(&mut pts, egui::vec2(w1, y3), egui::vec2(wr, y3));
+                push(&mut pts, indr, y3);
+                outline_quad(&mut pts, egui::vec2(ind, y3),
+                             egui::vec2(ind, y3 + 8.0));
+                push(&mut pts, ind, y4 - 8.0);
+                outline_quad(&mut pts, egui::vec2(ind, y4),
+                             egui::vec2(indr, y4));
+                push(&mut pts, wr, y4);
+                outline_quad(&mut pts, egui::vec2(w1, y4),
+                             egui::vec2(w1, y4 + 9.0));
+            }
+            push(&mut pts, w1, total - 9.0);
+            outline_quad(&mut pts, egui::vec2(w1, total - 1.0),
+                         egui::vec2(wr, total - 1.0));
+            for (x, y) in [(44.0, total - 1.0), (39.0, total + 5.0),
+                           (23.0, total + 5.0), (18.0, total - 1.0),
+                           (9.0, total - 1.0)] {
+                push(&mut pts, x, y);
+            }
+            outline_quad(&mut pts, egui::vec2(1.0, total - 1.0),
+                         egui::vec2(1.0, total - 9.0));
+            push(&mut pts, 1.0, 9.0);
+            outline_quad(&mut pts, egui::vec2(1.0, 1.0), egui::vec2(9.0, 1.0));
+        }
+    } }
+    pts
+}
+/// 选中描边：整条链逐块贴轮廓，细金线 + 柔和微光（克制，不抢本体）
+fn draw_selection_outline(painter: &egui::Painter, block: &Block,
+                          origin: egui::Pos2, zoom: f32) {
+    if let Some(next) = &block.next {
+        draw_selection_outline(painter, next,
+            origin + egui::vec2(0.0, block.height() * zoom), zoom);
+    }
+    let mut pts: Vec<egui::Pos2> = block_outline_points(block).iter()
+        .map(|p| origin + *p * zoom).collect();
+    if let Some(first) = pts.first().copied() { pts.push(first); }
+    // 微光两层低透明宽描边垫底，核心细线收尾
+    for (width, alpha) in [(5.5_f32, 26_u8), (3.2, 52), (1.6, 235)] {
+        painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(
+            (width * zoom).max(1.0),
+            egui::Color32::from_rgba_unmultiplied(255, 201, 92, alpha))));
+    }
+}
+
 // ---------- 弹簧动效工具 ----------
 #[derive(Clone)]
 struct Spring { value: f32, velocity: f32, target: f32 }
@@ -3746,9 +3891,8 @@ fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut TexCache,
                 egui::FontId::proportional(18.0), egui::Color32::WHITE);
         }
     }
-    if resp.hovered() {
-        painter.rect_stroke(rect.expand(2.0), 10.0,
-            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255,179,64)));
+    if resp.hovered() && !truncated {
+        draw_selection_outline(&painter, b, rect.min + offset, scale);
         if truncated && !resp.dragged() {
             // 悬停浮层：置顶完整预览 + 名称提示；纯绘制不拦截操作，
             // 鼠标移开即消失（下帧不再绘制）
@@ -4169,7 +4313,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.58 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.59 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -6289,8 +6433,8 @@ impl eframe::App for App {
                             (self.snap_flash * 200.0) as u8)));
                 }
                 if self.selected == Some(i) {
-                    painter.rect_stroke(rect.expand(3.0), 12.0,
-                        egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(255, 179, 64)));
+                    draw_selection_outline(&painter, &block_clone,
+                        draw_pos, zoom * chain_scale);
                 }
             }
 
@@ -6351,10 +6495,7 @@ impl eframe::App for App {
                     let pos = canvas_rect.min + pan
                         + egui::vec2(b.x, b.y) * zoom;
                     draw_block(ctx, &mut self.tex_cache, &fg, &b, pos, zoom);
-                    let rect = egui::Rect::from_min_size(pos,
-                        egui::vec2(b.chain_width() * zoom, b.chain_height() * zoom));
-                    fg.rect_stroke(rect.expand(3.0), 12.0,
-                        egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(255, 179, 64)));
+                    draw_selection_outline(&fg, &b, pos, zoom);
                 }
             }
             if !any_block_dragged && self.flyout_drag.is_none() { self.pan += bg_pan; }
@@ -7721,6 +7862,30 @@ mod tests {
         let far_pos = left.center() - egui::vec2(60.0, EXPR_H/2.0);
         assert!(find_snap(&cts, &canvas[host_idx].input.clone().unwrap(),
                           far_pos).is_none());
+    }
+
+
+    #[test]
+    fn selection_outline_fits_shape() {
+        // 胶囊：轮廓贴合本体宽高（非包围盒外扩），左右为半圆弧
+        let num = Block::new("math_number", "数字", [48,209,88], "10");
+        let pts = block_outline_points(&num);
+        let max_x = pts.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+        let min_x = pts.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+        assert!((max_x - (num.width() - 1.0)).abs() < 0.01);
+        assert!((min_x - 1.0).abs() < 0.01);
+        assert!(pts.iter().all(|p| p.y >= 1.0 && p.y <= EXPR_H - 1.0));
+        // 六边形：两端尖角在垂直中点
+        let cmp = Block::new("compare", "比较", [48,209,88], "<");
+        let pts = block_outline_points(&cmp);
+        assert_eq!(pts.len(), 6);
+        assert!((pts[2].y - EXPR_H / 2.0).abs() < 0.01);
+        // C形：轮廓含内凹腔（有 x=INDENT+2 的竖脊点）与底部凸口
+        let wh = Block::new("while", "重复执行直到", [94,92,230], "");
+        let pts = block_outline_points(&wh);
+        assert!(pts.iter().any(|p| (p.x - (INDENT + 2.0)).abs() < 0.01));
+        let max_y = pts.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+        assert!((max_y - (wh.height() + 5.0)).abs() < 0.01);
     }
 
     #[test]
