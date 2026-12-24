@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.62
+//! RobotBlocks 全 Rust 原生版 v0.65
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.62";
+const VERSION: &str = "0.65";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -1504,6 +1504,19 @@ fn collect_modules(block: &Block, map: &mut HashMap<String, Block>) {
 struct Section { title: String, blocks: Vec<Block> }
 struct Category { name: String, colour: [u8; 3], sections: Vec<Section> }
 
+/// 分类按钮自适应宽度：贴合文字+信号灯，左右不留大片空白。
+/// 中文按 16px/字、ASCII 按 9px/字估宽；信号灯区 24 + 右内边距 14。
+fn cat_button_width(name: &str) -> f32 {
+    let text_w: f32 = name.chars().map(|c| if c.is_ascii() { 9.0 } else { 16.0 }).sum();
+    (24.0 + text_w + 14.0).clamp(68.0, 104.0)
+}
+
+/// 分类栏宽度 = 最宽分类按钮 + 左右边距，整体随内容收窄/放宽。
+fn cat_panel_width(names: &[String]) -> f32 {
+    let btn = names.iter().map(|n| cat_button_width(n)).fold(68.0_f32, f32::max);
+    btn + 16.0
+}
+
 fn categories() -> Vec<Category> {
     let m = [10,132,255]; let s = [100,210,255]; let l = [255,159,10];
     let r = [94,92,230]; let g = [48,209,88]; let d = [175,82,222];
@@ -1944,25 +1957,8 @@ fn ext_kinds_in_canvas(canvas: &[Block]) -> Vec<String> {
 }
 
 
-// ---------- 导入开发板轮盘 / AI 扩展接口 / 代码反向生成 ----------
-// 轮盘：开发板环绕中心排布，顶部为选中槽；点击某板将其转到顶部，
-// 拖动轮盘旋转、选中跟随顶部。中心显示选中板介绍与状态，
-// 下方按钮确认导入（未开通禁用）。搜索/筛选/收藏决定轮盘上出现哪些板。
-
-/// 轮盘上第 i 项的角度（-PI/2 为顶部选中槽）
-fn wheel_item_angle(index: usize, count: usize, rotation: f32) -> f32 {
-    if count == 0 { return -std::f32::consts::FRAC_PI_2; }
-    -std::f32::consts::FRAC_PI_2
-        + index as f32 * std::f32::consts::TAU / count as f32 + rotation
-}
-
-/// 当前旋转下最接近顶部选中槽的项下标
-fn wheel_selected_index(count: usize, rotation: f32) -> usize {
-    if count == 0 { return 0; }
-    let step = std::f32::consts::TAU / count as f32;
-    let turns = (-rotation / step).round() as i64;
-    turns.rem_euclid(count as i64) as usize
-}
+// ---------- 模块面板 / AI 扩展接口 / 代码反向生成 ----------
+// 模块面板：开发板/模块列表，搜索/筛选/收藏，未开通禁用启用。
 
 /// AI 生成扩展接口占位（未开通）：未来流程为
 /// 描述 -> AI 服务 -> Extension JSON -> 校验（kind 须 ext_ 前缀、
@@ -3917,6 +3913,52 @@ fn section_header(ui: &mut egui::Ui, title: &str) {
     ui.add_space(4.0);
 }
 
+/// 模块面板入口：底部无文字图标按钮（芯片图标 + 悬停提示），克制优雅
+fn module_panel_entry(ui: &mut egui::Ui) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(46.0, 46.0), egui::Sense::click());
+    let painter = ui.painter();
+    let center = rect.center();
+    let accent = egui::Color32::from_rgb(255, 179, 64);
+    let base = ui.visuals().weak_text_color();
+    let ink = if resp.hovered() || resp.is_pointer_button_down_on() {
+        ui.visuals().text_color()
+    } else { base };
+    // 悬停/按下：柔和圆形底 + 细环，默认完全静态无底
+    if resp.is_pointer_button_down_on() {
+        painter.circle_filled(center, 21.0,
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64, 42));
+    } else if resp.hovered() {
+        painter.circle_filled(center, 21.0,
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64, 26));
+        painter.circle_stroke(center, 21.0, egui::Stroke::new(1.0_f32,
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64, 110)));
+    }
+    // 芯片本体：圆角方框 + 内芯
+    let chip = egui::Rect::from_center_size(center, egui::vec2(21.0, 21.0));
+    painter.rect_stroke(chip, 5.0, egui::Stroke::new(1.6_f32, ink));
+    let core = egui::Rect::from_center_size(center, egui::vec2(9.0, 9.0));
+    painter.rect_filled(core, 2.5,
+        egui::Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 90));
+    // 引脚：四边各三根短线
+    let pin = egui::Stroke::new(1.6_f32, ink);
+    for off in [-6.0_f32, 0.0, 6.0] {
+        painter.line_segment([egui::pos2(center.x + off, chip.top() - 4.5),
+            egui::pos2(center.x + off, chip.top())], pin);
+        painter.line_segment([egui::pos2(center.x + off, chip.bottom()),
+            egui::pos2(center.x + off, chip.bottom() + 4.5)], pin);
+        painter.line_segment([egui::pos2(chip.left() - 4.5, center.y + off),
+            egui::pos2(chip.left(), center.y + off)], pin);
+        painter.line_segment([egui::pos2(chip.right(), center.y + off),
+            egui::pos2(chip.right() + 4.5, center.y + off)], pin);
+    }
+    // 右下小圆点：导入/添加的单强调色标记
+    painter.circle_filled(egui::pos2(chip.right() + 3.0, chip.bottom() + 3.0),
+        3.2, accent);
+    let resp = resp.on_hover_text("模块面板 · 导入开发板");
+    resp.clicked()
+}
+
 enum FlyoutAction { None, Clicked, DragStarted(egui::Vec2) }
 
 /// 面板内积木是否过长需截断（悬停浮层完整预览）
@@ -4252,12 +4294,49 @@ fn point_in_triangle(p: egui::Pos2, tri: [egui::Pos2; 3]) -> bool {
     !(neg && pos)
 }
 
-/// 松手删除判定：显示 54x54、默认判定适度扩大为 72x72，
-/// 或快速拖动时的三角扩展区（三角隐形，只判定不绘制）
-fn in_trash_zone(p: egui::Pos2, trash: egui::Rect, vel: egui::Vec2) -> bool {
-    trash.expand(9.0).contains(p)
-        || trash_triangle(p, trash, vel)
-            .map(|tri| point_in_triangle(p, tri)).unwrap_or(false)
+/// 拖拽链屏幕包围盒（删除判定以积木本体为准，不看鼠标）
+fn block_screen_rect(b: &Block, canvas_rect: egui::Rect,
+                     pan: egui::Vec2, zoom: f32) -> egui::Rect {
+    let pos = canvas_rect.min + pan + egui::vec2(b.x, b.y) * zoom;
+    egui::Rect::from_min_size(pos,
+        egui::vec2(b.chain_width() * zoom, b.chain_height() * zoom))
+}
+
+/// 松手删除判定（积木本体）：拖拽链包围盒与垃圾桶判定区（72x72）
+/// 重叠面积达到垃圾桶面积 18%，或积木中心进入判定区，即删除；
+/// 鼠标在桶上但积木没碰到不删，积木碰到但鼠标在别处也删。
+/// 快速拖动三角探测同样以积木中心/前端为准（三角隐形）。
+fn block_in_trash_zone(block: egui::Rect, trash: egui::Rect,
+                       vel: egui::Vec2) -> bool {
+    let zone = trash.expand(9.0);
+    let inter = block.intersect(zone);
+    let overlap = if inter.is_positive() {
+        inter.width() * inter.height() } else { 0.0 };
+    if overlap >= trash.width() * trash.height() * 0.18
+        || zone.contains(block.center()) {
+        return true;
+    }
+    // 三角探测：以积木中心轨迹对准垃圾桶，中心或朝向前端进入三角区
+    let center = block.center();
+    if let Some(tri) = trash_triangle(center, trash, vel) {
+        let front = center + vel.normalized() * (block.width() / 2.0);
+        return point_in_triangle(center, tri)
+            || point_in_triangle(front, tri)
+            || [block.left_top(), block.right_top(),
+                block.left_bottom(), block.right_bottom()]
+                .iter().any(|c| point_in_triangle(*c, tri));
+    }
+    false
+}
+
+/// 功能区删除判定（积木本体）：包围盒进入左侧功能区的宽度
+/// 达到自身宽度 35%（上限 48px），且纵向与画布重叠
+fn block_over_function_area(block: egui::Rect, canvas_rect: egui::Rect) -> bool {
+    let entered = canvas_rect.min.x - block.left();
+    let need = (block.width() * 0.35).min(48.0);
+    entered >= need
+        && block.bottom() > canvas_rect.top()
+        && block.top() < canvas_rect.bottom()
 }
 
 struct App {
@@ -4337,11 +4416,7 @@ struct App {
     ext_filter: String,
     favorite_extensions: Vec<String>,
     recent_extensions: Vec<String>,
-    ext_tab: String,              // wheel 轮盘 / ai AI生成 / code 代码反向
-    ext_wheel_angle: f32,         // 轮盘当前旋转角（默认静态，不自转）
-    ext_wheel_target: f32,        // 轮盘目标角（点击/松手后轻弹簧趋近）
-    ext_wheel_selected: String,   // 轮盘顶部选中扩展 id
-    ext_wheel_last_pointer: Option<f32>, // 拖动旋转的上一帧指针角
+    ext_tab: String,              // modules 模块面板 / ai AI生成 / code 代码反向
     ai_ext_prompt: String,
     ai_ext_preview: String,
     ai_ext_msg: String,
@@ -4382,7 +4457,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.62 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.65 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -4417,10 +4492,7 @@ impl Default for App {
                ext_search: String::new(), ext_filter: "全部".into(),
                favorite_extensions: favorite_ext0,
                recent_extensions: recent_ext0,
-               ext_tab: "wheel".into(),
-               ext_wheel_angle: 0.0, ext_wheel_target: 0.0,
-               ext_wheel_selected: "board_openmv".into(),
-               ext_wheel_last_pointer: None,
+               ext_tab: "modules".into(),
                ai_ext_prompt: String::new(), ai_ext_preview: String::new(),
                ai_ext_msg: String::new(),
                code_reverse_input: String::new(),
@@ -5286,15 +5358,18 @@ impl eframe::App for App {
             });
         }
 
-        // 左侧分类栏（信号灯）
-        egui::SidePanel::left("cats").exact_width(116.0).resizable(false).show(ctx, |ui| {
+        // 左侧分类栏（信号灯）：宽度自适应最宽分类名，收窄给画布让空间
+        let cat_names: Vec<String> = self.cats.iter().map(|c| c.name.clone()).collect();
+        let cat_panel_w = cat_panel_width(&cat_names);
+        let cat_btn_w = cat_panel_w - 16.0;
+        egui::SidePanel::left("cats").exact_width(cat_panel_w).resizable(false).show(ctx, |ui| {
             ui.add_space(8.0);
             let cat_list: Vec<(String, [u8; 3])> =
                 self.cats.iter().map(|c| (c.name.clone(), c.colour)).collect();
             for (i, (cat_name, cat_colour)) in cat_list.into_iter().enumerate() {
                 let selected = self.selected_cat == Some(i);
                 let colour = egui::Color32::from_rgb(cat_colour[0], cat_colour[1], cat_colour[2]);
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(100.0, 50.0), egui::Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(cat_btn_w, 50.0), egui::Sense::click());
                 if i >= self.cat_springs.len() { self.cat_springs.resize(i + 1, Spring::new(1.0)); }
                 self.cat_springs[i].target = if resp.is_pointer_button_down_on() { 0.97 }
                     else if selected { 1.06 } else if resp.hovered() { 1.03 } else { 1.0 };
@@ -5303,7 +5378,7 @@ impl eframe::App for App {
                 let painter = ui.painter();
                 let draw_rect = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
                 painter.rect_filled(draw_rect, 14.0, colour);
-                let lamp_pos = egui::pos2(draw_rect.left()+12.0, draw_rect.center().y);
+                let lamp_pos = egui::pos2(draw_rect.left()+11.0, draw_rect.center().y);
                 if selected {
                     painter.circle_filled(lamp_pos, 11.0,
                         egui::Color32::from_rgba_unmultiplied(255,179,64,36));
@@ -5313,7 +5388,7 @@ impl eframe::App for App {
                 let lamp = if selected { egui::Color32::from_rgb(255,179,64) }
                     else { egui::Color32::from_rgba_unmultiplied(0,0,0,70) };
                 painter.circle_filled(lamp_pos, 3.5, lamp);
-                painter.text(draw_rect.center() + egui::vec2(8.0, 0.0),
+                painter.text(draw_rect.center() + egui::vec2(7.0, 0.0),
                     egui::Align2::CENTER_CENTER, &cat_name,
                     egui::FontId::proportional(16.0), egui::Color32::WHITE);
                 let _ = cat_name;
@@ -5339,11 +5414,17 @@ impl eframe::App for App {
                 }
                 ui.add_space(8.0);
             }
+            // 模块面板入口锚定分类栏底部：无文字芯片图标 + 悬停提示
+            ui.add_space((ui.available_height() - 66.0).max(8.0));
             ui.separator();
-            if ui.add_sized([100.0, 36.0],
-                egui::Button::new("+ 导入开发板")).clicked() {
+            ui.add_space(6.0);
+            let entry_clicked = ui.vertical_centered(|ui| {
+                module_panel_entry(ui)
+            }).inner;
+            if entry_clicked {
                 self.show_extension_manager = true;
             }
+            ui.add_space(6.0);
         });
 
         // 子功能面板一体化：全部大类单列长滚动依次衔接，分类标题+分割线；
@@ -5371,7 +5452,7 @@ impl eframe::App for App {
             egui::SidePanel::left("flyout").exact_width(panel_w).resizable(false).show(ctx, |ui| {
                 // 展开/收起动画期间面板不可交互，防截断积木误触生成
                 ui.set_enabled(flyout_ready);
-                let scroll_h = (ui.available_height() - 54.0).max(100.0);
+                let scroll_h = (ui.available_height() - 68.0).max(100.0);
                 egui::ScrollArea::vertical().id_salt("flyout_scroll")
                     .max_height(scroll_h).show(ui, |ui| {
                     let mut bi = 0usize;
@@ -5485,10 +5566,14 @@ impl eframe::App for App {
                     } // 全部大类依次衔接
                 });
                 ui.separator();
-                if ui.add_sized([ui.available_width(), 36.0],
-                    egui::Button::new("+ 导入开发板")).clicked() {
+                ui.add_space(4.0);
+                let entry_clicked = ui.vertical_centered(|ui| {
+                    module_panel_entry(ui)
+                }).inner;
+                if entry_clicked {
                     open_ext_manager = true;
                 }
+                ui.add_space(4.0);
             });
             if open_ext_manager {
                 self.show_extension_manager = true;
@@ -5559,7 +5644,7 @@ impl eframe::App for App {
           }
         }
 
-        // 导入开发板轮盘 + AI 生成占位 + 代码反向生成（搜索/筛选/收藏保留）
+        // 模块面板 + AI 生成占位 + 代码反向生成（搜索/筛选/收藏保留）
         if self.show_extension_manager {
             let ext_list = self.extensions.clone();
             let enabled = self.enabled_extensions.clone();
@@ -5587,18 +5672,13 @@ impl eframe::App for App {
                 shown.sort_by_key(|e| recent.iter().position(|id| id == &e.id)
                     .unwrap_or(usize::MAX));
             }
-            // 搜索/筛选后选中项不在轮盘上：回到第一项、角度归零（静态）
-            if !shown.is_empty()
-                && !shown.iter().any(|e| e.id == self.ext_wheel_selected) {
-                self.ext_wheel_selected = shown[0].id.clone();
-                self.ext_wheel_angle = 0.0;
-                self.ext_wheel_target = 0.0;
-            }
-            egui::Window::new("导入开发板").open(&mut open)
-                .resizable(true).default_width(820.0).default_height(700.0)
+            egui::Window::new("模块面板").open(&mut open)
+                .resizable(true)
+                .default_size([820.0, 700.0])
+                .min_size([560.0, 420.0])
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        for (tab, label) in [("wheel", "开发板轮盘"),
+                        for (tab, label) in [("modules", "模块面板"),
                                              ("ai", "AI 生成扩展"),
                                              ("code", "代码反向生成")] {
                             if ui.selectable_label(
@@ -5608,7 +5688,7 @@ impl eframe::App for App {
                         }
                     });
                     ui.separator();
-                    if self.ext_tab == "wheel" {
+                    if self.ext_tab == "modules" {
                     ui.horizontal(|ui| {
                         ui.label("搜索");
                         ui.add(egui::TextEdit::singleline(&mut self.ext_search)
@@ -5636,7 +5716,7 @@ impl eframe::App for App {
                         }
                     });
                     ui.label(egui::RichText::new(
-                        "轮盘选择开发板：未开通的敬请期待、暂不可导入（可收藏）；已开通示例确认导入后功能列表新增分类，试运行模拟值非真机数据。")
+                        "开发板/模块列表：未开通的敬请期待、暂不可导入（可收藏）；已开通示例导入后功能列表新增分类，试运行模拟值非真机数据。")
                         .size(12.0).color(ui.visuals().weak_text_color()));
                     }
                     ui.separator();
@@ -5666,7 +5746,9 @@ impl eframe::App for App {
                         }
                         if !self.ai_ext_preview.is_empty() {
                             egui::ScrollArea::vertical().id_salt("ai_json")
-                                .max_height(300.0).show(ui, |ui| {
+                                .max_height((ui.available_height() - 40.0)
+                                    .clamp(120.0, 900.0))
+                                .show(ui, |ui| {
                                 ui.add(egui::TextEdit::multiline(
                                     &mut self.ai_ext_preview)
                                     .font(egui::TextStyle::Monospace)
@@ -5683,7 +5765,9 @@ impl eframe::App for App {
                             &mut self.code_reverse_input)
                             .hint_text("粘贴 Python 代码，如 print(1 + 2)")
                             .font(egui::TextStyle::Monospace)
-                            .desired_rows(12).desired_width(f32::INFINITY));
+                            .desired_rows(((ui.available_height() - 150.0)
+                                / 18.0).clamp(6.0, 40.0) as usize)
+                            .desired_width(f32::INFINITY));
                         ui.horizontal(|ui| {
                             if ui.button("填入示例").clicked() {
                                 self.code_reverse_input =
@@ -5707,254 +5791,83 @@ impl eframe::App for App {
                                 } else { ui.visuals().weak_text_color() }));
                         }
                     } else if shown.is_empty() {
-                        ui.label("没有符合的开发板/扩展，换个关键词或筛选试试");
+                        ui.label("没有符合的开发板/模块，换个关键词或筛选试试");
                     } else {
-                        // 轮盘：克制高级——中性环 + 单强调色（仅选中板），
-                        // 默认静态无 idle 动画；点击/松手后轻弹簧转到顶部。
-                        let count = shown.len();
-                        let step = std::f32::consts::TAU / count as f32;
-                        // 弹簧趋近目标角（克制：只在转动时动）
-                        let diff = self.ext_wheel_target - self.ext_wheel_angle;
-                        if diff.abs() > 0.002 {
-                            self.ext_wheel_angle += diff * 0.16;
-                            ui.ctx().request_repaint();
-                        } else {
-                            self.ext_wheel_angle = self.ext_wheel_target;
-                        }
-                        let sel_idx = wheel_selected_index(
-                            count, self.ext_wheel_angle);
-                        let sel = shown[sel_idx].clone();
-                        self.ext_wheel_selected = sel.id.clone();
-                        let accent = egui::Color32::from_rgb(
-                            sel.colour[0], sel.colour[1], sel.colour[2]);
-                        let on = sel.available && enabled.contains(&sel.id);
-                        let fav = favorites.contains(&sel.id);
-                        ui.vertical_centered(|ui| {
-                            let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(440.0, 440.0),
-                                egui::Sense::click_and_drag());
-                            let center = rect.center();
-                            let radius = 164.0f32;
-                            let pointer = ui.ctx().pointer_latest_pos();
-                            // 节点位置（交互判定用当前角度）
-                            let positions: Vec<egui::Pos2> = (0..count)
-                                .map(|i| {
-                                    let a = wheel_item_angle(
-                                        i, count, self.ext_wheel_angle);
-                                    center + egui::vec2(
-                                        a.cos() * radius, a.sin() * radius)
-                                }).collect();
-                            // 拖动旋转：指针绕中心的角度增量
-                            if resp.dragged() {
-                                if let Some(p) = pointer {
-                                    let pa = (p.y - center.y)
-                                        .atan2(p.x - center.x);
-                                    if let Some(last) =
-                                        self.ext_wheel_last_pointer {
-                                        let mut delta = pa - last;
-                                        while delta > std::f32::consts::PI {
-                                            delta -= std::f32::consts::TAU;
-                                        }
-                                        while delta < -std::f32::consts::PI {
-                                            delta += std::f32::consts::TAU;
-                                        }
-                                        self.ext_wheel_angle += delta;
-                                        self.ext_wheel_target =
-                                            self.ext_wheel_angle;
-                                    }
-                                    self.ext_wheel_last_pointer = Some(pa);
-                                }
-                            }
-                            if resp.drag_stopped() {
-                                // 松手轻弹簧吸附到最近的顶部槽位
-                                let idx = wheel_selected_index(
-                                    count, self.ext_wheel_angle);
-                                let mut target = -(idx as f32) * step;
-                                while target - self.ext_wheel_angle
-                                    > std::f32::consts::PI {
-                                    target -= std::f32::consts::TAU;
-                                }
-                                while target - self.ext_wheel_angle
-                                    < -std::f32::consts::PI {
-                                    target += std::f32::consts::TAU;
-                                }
-                                self.ext_wheel_target = target;
-                                self.ext_wheel_last_pointer = None;
-                            }
-                            if resp.clicked() {
-                                if let Some(p) = pointer {
-                                    // 点击某板：将其转到顶部选中槽
-                                    if let Some((i, _)) = positions.iter()
-                                        .enumerate()
-                                        .find(|(_, pos)| {
-                                            pos.distance(p) <= 36.0
-                                        }) {
-                                        let mut target = -(i as f32) * step;
-                                        while target - self.ext_wheel_angle
-                                            > std::f32::consts::PI {
-                                            target -= std::f32::consts::TAU;
-                                        }
-                                        while target - self.ext_wheel_angle
-                                            < -std::f32::consts::PI {
-                                            target += std::f32::consts::TAU;
-                                        }
-                                        self.ext_wheel_target = target;
-                                    }
-                                }
-                            }
-                            // 悬停预览（保留）：悬停节点时浮层列积木
-                            if let Some(p) = pointer {
+                        // 模块面板：简约列表，一行一个开发板/模块
+                        egui::ScrollArea::vertical().id_salt("module_panel")
+                            .max_height((ui.available_height() - 8.0).max(160.0))
+                            .show(ui, |ui| {
+                            for ext in &shown {
+                                let colour = egui::Color32::from_rgb(
+                                    ext.colour[0], ext.colour[1], ext.colour[2]);
+                                let on = ext.available && enabled.contains(&ext.id);
+                                let fav = favorites.contains(&ext.id);
+                                let frame = egui::Frame::none()
+                                    .fill(ui.visuals().faint_bg_color)
+                                    .rounding(10.0)
+                                    .inner_margin(egui::Margin::same(10.0));
+                                let resp = frame.show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        // 图标色块（单字，中性克制）
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(40.0, 40.0),
+                                            egui::Sense::hover());
+                                        let painter = ui.painter_at(rect);
+                                        painter.rect_filled(rect, 10.0,
+                                            if ext.available { colour }
+                                            else { colour.linear_multiply(0.45) });
+                                        painter.text(rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            if ext.icon.is_empty() { "模" }
+                                            else { &ext.icon },
+                                            egui::FontId::proportional(18.0),
+                                            egui::Color32::WHITE);
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new(&ext.name)
+                                                    .strong().size(15.0));
+                                                ui.label(egui::RichText::new(
+                                                    if ext.available {
+                                                        format!("{} · {} 个积木",
+                                                            ext.category, ext.block_count())
+                                                    } else {
+                                                        format!("{} · 未开通", ext.category)
+                                                    }).size(11.0)
+                                                    .color(ui.visuals().weak_text_color()));
+                                                if on {
+                                                    ui.label(egui::RichText::new("已启用")
+                                                        .size(11.0).color(colour));
+                                                }
+                                            });
+                                            ui.label(egui::RichText::new(&ext.description)
+                                                .size(12.0)
+                                                .color(ui.visuals().weak_text_color()));
+                                        });
+                                        ui.with_layout(egui::Layout::right_to_left(
+                                            egui::Align::Center), |ui| {
+                                            if ext.available {
+                                                if ui.button(if on { "停用" }
+                                                             else { "导入" }).clicked() {
+                                                    toggles.push((ext.id.clone(), !on));
+                                                }
+                                            } else {
+                                                ui.add_enabled(false,
+                                                    egui::Button::new("未开通"))
+                                                    .on_disabled_hover_text(
+                                                        "敬请期待：积木与驱动尚未接入");
+                                            }
+                                            if ui.button(if fav { "已收藏" }
+                                                         else { "收藏" }).clicked() {
+                                                fav_toggles.push(ext.id.clone());
+                                            }
+                                        });
+                                    });
+                                }).response;
                                 if resp.hovered() {
-                                    if let Some((i, _)) = positions.iter()
-                                        .enumerate()
-                                        .find(|(_, pos)| {
-                                            pos.distance(p) <= 36.0
-                                        }) {
-                                        hover_preview =
-                                            Some(shown[i].clone());
-                                    }
+                                    hover_preview = Some(ext.clone());
                                 }
+                                ui.add_space(6.0);
                             }
-                            // 绘制：细环 + 淡辐线 + 中性节点，仅选中用强调色
-                            let painter = ui.painter_at(rect);
-                            let weak = ui.visuals().weak_text_color();
-                            let text_col = ui.visuals().text_color();
-                            let surface = ui.visuals().panel_fill;
-                            painter.circle_stroke(center, radius,
-                                egui::Stroke::new(1.0_f32,
-                                    weak.linear_multiply(0.35)));
-                            painter.circle_stroke(center, radius - 54.0,
-                                egui::Stroke::new(1.0_f32,
-                                    weak.linear_multiply(0.18)));
-                            // 顶部选中标记（单强调色小三角）
-                            let top = center + egui::vec2(0.0, -radius - 16.0);
-                            painter.add(egui::Shape::convex_polygon(
-                                vec![top + egui::vec2(-6.0, 0.0),
-                                     top + egui::vec2(6.0, 0.0),
-                                     top + egui::vec2(0.0, 9.0)],
-                                accent, egui::Stroke::NONE));
-                            for (i, ext) in shown.iter().enumerate() {
-                                let a = wheel_item_angle(
-                                    i, count, self.ext_wheel_angle);
-                                let pos = center + egui::vec2(
-                                    a.cos() * radius, a.sin() * radius);
-                                painter.line_segment(
-                                    [center + egui::vec2(
-                                        a.cos() * 96.0, a.sin() * 96.0),
-                                     pos],
-                                    egui::Stroke::new(1.0_f32,
-                                        weak.linear_multiply(0.15)));
-                                let selected = i == sel_idx;
-                                let node_r = if selected { 30.0 } else { 25.0 };
-                                painter.circle_filled(pos, node_r, surface);
-                                painter.circle_stroke(pos, node_r,
-                                    egui::Stroke::new(
-                                        if selected { 2.5_f32 } else { 1.0_f32 },
-                                        if selected { accent }
-                                        else { weak.linear_multiply(0.55) }));
-                                painter.text(
-                                    pos + egui::vec2(0.0, -7.0),
-                                    egui::Align2::CENTER_CENTER,
-                                    if ext.icon.is_empty() { "扩" }
-                                    else { &ext.icon },
-                                    egui::FontId::proportional(
-                                        if selected { 19.0 } else { 16.0 }),
-                                    if selected { accent }
-                                    else if ext.available { text_col }
-                                    else { weak });
-                                let short_name: String = ext.name.chars()
-                                    .take(6).collect();
-                                painter.text(
-                                    pos + egui::vec2(0.0, 13.0),
-                                    egui::Align2::CENTER_CENTER,
-                                    short_name,
-                                    egui::FontId::proportional(10.0),
-                                    if selected { text_col } else { weak });
-                                // 收藏小点 / 已启用小勾（中性，不抢强调色）
-                                if favorites.contains(&ext.id) {
-                                    painter.circle_filled(
-                                        pos + egui::vec2(node_r - 4.0,
-                                                         -node_r + 4.0),
-                                        3.5, if selected { accent }
-                                             else { weak });
-                                }
-                                if ext.available
-                                    && enabled.contains(&ext.id) {
-                                    let c = pos + egui::vec2(
-                                        -node_r + 9.0, -node_r + 9.0);
-                                    painter.line_segment(
-                                        [c + egui::vec2(-4.0, 0.0),
-                                         c + egui::vec2(-1.0, 3.5)],
-                                        egui::Stroke::new(1.8_f32, accent));
-                                    painter.line_segment(
-                                        [c + egui::vec2(-1.0, 3.5),
-                                         c + egui::vec2(4.5, -3.5)],
-                                        egui::Stroke::new(1.8_f32, accent));
-                                }
-                            }
-                            // 中心：选中板介绍与状态（留白、克制排版）
-                            painter.circle_filled(center, 92.0, surface);
-                            painter.circle_stroke(center, 92.0,
-                                egui::Stroke::new(1.0_f32,
-                                    weak.linear_multiply(0.35)));
-                            painter.text(center + egui::vec2(0.0, -50.0),
-                                egui::Align2::CENTER_CENTER, &sel.name,
-                                egui::FontId::proportional(21.0), text_col);
-                            painter.text(center + egui::vec2(0.0, -29.0),
-                                egui::Align2::CENTER_CENTER,
-                                if sel.available {
-                                    format!("{} · {} 个积木", sel.category,
-                                            sel.block_count())
-                                } else {
-                                    format!("{} · 未开通", sel.category)
-                                },
-                                egui::FontId::proportional(11.0),
-                                if sel.available { weak } else { accent });
-                            let desc_chars: Vec<char> =
-                                sel.description.chars().collect();
-                            for (row, chunk) in
-                                desc_chars.chunks(13).take(4).enumerate() {
-                                painter.text(
-                                    center + egui::vec2(
-                                        0.0, -10.0 + row as f32 * 16.0),
-                                    egui::Align2::CENTER_CENTER,
-                                    chunk.iter().collect::<String>(),
-                                    egui::FontId::proportional(11.5),
-                                    weak);
-                            }
-                            painter.text(center + egui::vec2(0.0, 58.0),
-                                egui::Align2::CENTER_CENTER,
-                                if !sel.available { "敬请期待 · 可先收藏" }
-                                else if on { "已导入 · 功能列表可用" }
-                                else { "确认导入后加入功能列表" },
-                                egui::FontId::proportional(11.0),
-                                if on { accent } else { weak });
-                            ui.label(egui::RichText::new(
-                                "拖动轮盘旋转 · 点击开发板转到顶部选中")
-                                .size(11.0).color(weak));
-                            ui.horizontal(|ui| {
-                                if ui.button("上一个").clicked() {
-                                    self.ext_wheel_target += step;
-                                }
-                                if ui.button(if fav { "已收藏" }
-                                             else { "收藏" }).clicked() {
-                                    fav_toggles.push(sel.id.clone());
-                                }
-                                if sel.available {
-                                    if ui.button(if on { "停用" }
-                                                 else { "确认导入" }).clicked() {
-                                        toggles.push((sel.id.clone(), !on));
-                                    }
-                                } else {
-                                    ui.add_enabled(false,
-                                        egui::Button::new("未开通，暂不可导入"))
-                                        .on_disabled_hover_text(
-                                            "敬请期待：积木与驱动尚未接入");
-                                }
-                                if ui.button("下一个").clicked() {
-                                    self.ext_wheel_target -= step;
-                                }
-                            });
                         });
                     }
                 });
@@ -6127,8 +6040,13 @@ impl eframe::App for App {
             // 拖拽速度跟踪（指数平滑，停住时快速衰减防误判）
             let dragging_now = self.drag_chain.is_some()
                 || self.detach_drag.is_some();
+            let drag_idx = self.drag_chain.or(self.detach_drag);
+            let drag_block_rect = drag_idx
+                .and_then(|i| self.canvas.get(i))
+                .map(|b| block_screen_rect(b, canvas_rect, self.pan, self.zoom));
             if pointer_down && dragging_now {
-                if let Some(p) = ctx.pointer_latest_pos() {
+                // 速度以积木中心为准，不看鼠标
+                if let Some(p) = drag_block_rect.map(|r| r.center()) {
                     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
                     if let Some(last) = self.drag_last_pos {
                         let inst = (p - last) / dt;
@@ -6146,16 +6064,17 @@ impl eframe::App for App {
             }
             // 三角扩展区（快速拖向垃圾桶时）；慢速为 None
             let trash_tri = if dragging_now {
-                ctx.pointer_latest_pos()
-                    .and_then(|p| trash_triangle(p, trash_rect, self.drag_velocity))
+                drag_block_rect
+                    .and_then(|r| trash_triangle(r.center(), trash_rect,
+                                                 self.drag_velocity))
             } else { None };
-            let near_trash = pointer_down && ctx.pointer_latest_pos()
-                .map(|p| in_trash_zone(p, trash_rect, self.drag_velocity))
+            let near_trash = pointer_down && drag_block_rect
+                .map(|r| block_in_trash_zone(r, trash_rect, self.drag_velocity))
                 .unwrap_or(false);
             if pointer_down && (self.drag_chain.is_some()
                 || self.detach_drag.is_some()) {
-                if let Some(p) = ctx.pointer_latest_pos() {
-                    if over_function_area(p) {
+                if let Some(r) = drag_block_rect {
+                    if block_over_function_area(r, canvas_rect) {
                         // 功能区删除提示：左侧区域红色罩（顶层绘制）
                         let fg = ctx.layer_painter(egui::LayerId::new(
                             egui::Order::Foreground,
@@ -6379,8 +6298,11 @@ impl eframe::App for App {
                     && (resp.drag_stopped()
                         || ctx.input(|inp| inp.pointer.primary_released())) {
                     self.drag_chain = None;
-                    if let Some(p) = ctx.pointer_latest_pos() {
-                        if in_trash_zone(p, trash_rect, self.drag_velocity) || over_function_area(p) {
+                    {
+                        let br = block_screen_rect(&self.canvas[i],
+                            canvas_rect, pan, zoom);
+                        if block_in_trash_zone(br, trash_rect, self.drag_velocity)
+                            || block_over_function_area(br, canvas_rect) {
                             action = Some(Action::Delete(i));
                         } else {
                             // 吸附判定（画布坐标）
@@ -6406,9 +6328,11 @@ impl eframe::App for App {
                 && ctx.input(|inp| inp.pointer.primary_released()) {
                 if let Some(i) = self.drag_chain.take() {
                     if i < self.canvas.len() {
-                        if let Some(p) = ctx.pointer_latest_pos() {
-                            if in_trash_zone(p, trash_rect, self.drag_velocity)
-                                || over_function_area(p) {
+                        {
+                            let br = block_screen_rect(&self.canvas[i],
+                                canvas_rect, pan, zoom);
+                            if block_in_trash_zone(br, trash_rect, self.drag_velocity)
+                                || block_over_function_area(br, canvas_rect) {
                                 action = Some(Action::Delete(i));
                             } else {
                                 let drag_pos = egui::pos2(
@@ -6466,8 +6390,11 @@ impl eframe::App for App {
                     ctx.request_repaint();
                     if ctx.input(|inp| inp.pointer.primary_released()) {
                         self.detach_drag = None;
-                        if let Some(pointer) = ctx.pointer_latest_pos() {
-                            if in_trash_zone(pointer, trash_rect, self.drag_velocity) || over_function_area(pointer) {
+                        {
+                            let br = block_screen_rect(&self.canvas[idx],
+                                canvas_rect, pan, zoom);
+                            if block_in_trash_zone(br, trash_rect, self.drag_velocity)
+                                || block_over_function_area(br, canvas_rect) {
                                 action = Some(Action::Delete(idx));
                             } else {
                                 let drag_pos = egui::pos2(
@@ -6527,8 +6454,9 @@ impl eframe::App for App {
             let mut hint_shown = false;
             if pointer_down && action.is_none() && !near_trash {
                 if let Some(d) = dragging {
-                    let over_fn = ctx.pointer_latest_pos()
-                        .map(|p| over_function_area(p)).unwrap_or(false);
+                    let over_fn = drag_block_rect
+                        .map(|r| block_over_function_area(r, canvas_rect))
+                        .unwrap_or(false);
                     if d < self.canvas.len() && !over_fn {
                         let mut targets = Vec::new();
                         for (j, head) in self.canvas.iter().enumerate() {
@@ -7372,15 +7300,17 @@ mod tests {
         // 慢速：无三角扩展，默认判定由显示 54 扩大为 72（每边 +9）
         let slow = egui::vec2(300.0, 200.0);
         assert!(trash_triangle(egui::pos2(800.0, 550.0), trash, slow).is_none());
-        assert!(!in_trash_zone(egui::pos2(880.0, 620.0), trash, slow));
-        assert!(in_trash_zone(egui::pos2(895.0, 620.0), trash, slow));
-        assert!(in_trash_zone(egui::pos2(920.0, 620.0), trash, slow));
-        assert!(in_trash_zone(egui::pos2(927.0, 660.0), trash, slow));
-        assert!(!in_trash_zone(egui::pos2(927.0, 670.0), trash, slow));
-        // 快速朝向垃圾桶：欠冲（未到框）与过冲（越过框）都在三角区内
+        // 判定看积木本体不看鼠标：积木没碰到桶不删，碰到删
+        let blk = |x: f32, y: f32| egui::Rect::from_min_size(
+            egui::pos2(x, y), egui::vec2(120.0, 44.0));
+        assert!(!block_in_trash_zone(blk(700.0, 600.0), trash, slow));
+        assert!(block_in_trash_zone(blk(850.0, 605.0), trash, slow));
+        assert!(block_in_trash_zone(blk(900.0, 600.0), trash, slow));
+        assert!(!block_in_trash_zone(blk(900.0, 700.0), trash, slow));
+        // 快速朝向垃圾桶：欠冲与过冲都在三角区内（以积木中心为准）
         let fast = egui::vec2(1600.0, 0.0);
-        assert!(in_trash_zone(egui::pos2(885.0, 627.0), trash, fast));
-        assert!(in_trash_zone(egui::pos2(990.0, 627.0), trash, fast));
+        assert!(block_in_trash_zone(blk(765.0, 605.0), trash, fast));
+        assert!(block_in_trash_zone(blk(930.0, 605.0), trash, fast));
         // 快速但方向不对准（横向偏差大）：无扩展
         assert!(trash_triangle(egui::pos2(800.0, 300.0), trash, fast).is_none());
         // 快速远离垃圾桶：无扩展
@@ -7836,14 +7766,7 @@ mod tests {
 
 
     #[test]
-    fn wheel_ai_and_code_reverse() {
-        // 轮盘：默认第一项在顶部，旋转一格选中第二项
-        assert_eq!(wheel_selected_index(6, 0.0), 0);
-        let step = std::f32::consts::TAU / 6.0;
-        assert_eq!(wheel_selected_index(6, -step), 1);
-        assert_eq!(wheel_selected_index(6, step), 5);
-        assert!((wheel_item_angle(0, 6, 0.0)
-            + std::f32::consts::FRAC_PI_2).abs() < 0.001);
+    fn module_panel_ai_and_code_reverse() {
         // AI 占位：JSON 结构预览，未开通标记
         let json = ai_extension_json_template("巡线小车主控");
         assert!(json.contains("\"available\": false"));
@@ -8335,5 +8258,15 @@ mod tests {
         assert!(find_snap(&ts3, &hat2,
                           egui::pos2(INDENT, BLOCK_H)).is_none(),
                 "帽子不应进 C腔");
+    }
+
+    #[test]
+    fn cat_bar_adaptive_width() {
+        // 两字分类（硬件/逻辑…）按钮收窄到 70，栏宽 86（原 116）
+        assert_eq!(cat_button_width("硬件"), 70.0);
+        assert_eq!(cat_panel_width(&["硬件".into(), "逻辑".into()]), 86.0);
+        // 长扩展名自动放宽，不截断
+        assert!(cat_button_width("智能小车") > cat_button_width("硬件"));
+        assert!(cat_panel_width(&["硬件".into(), "智能小车".into()]) > 86.0);
     }
 }
