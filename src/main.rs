@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.52
+//! RobotBlocks 全 Rust 原生版 v0.53
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.52";
+const VERSION: &str = "0.53";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -3937,7 +3937,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.52 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.53 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -5211,7 +5211,7 @@ impl eframe::App for App {
                                 // 松手轻弹簧吸附到最近的顶部槽位
                                 let idx = wheel_selected_index(
                                     count, self.ext_wheel_angle);
-                                let mut target = -idx as f32 * step;
+                                let mut target = -(idx as f32) * step;
                                 while target - self.ext_wheel_angle
                                     > std::f32::consts::PI {
                                     target -= std::f32::consts::TAU;
@@ -5231,7 +5231,7 @@ impl eframe::App for App {
                                         .find(|(_, pos)| {
                                             pos.distance(p) <= 36.0
                                         }) {
-                                        let mut target = -i as f32 * step;
+                                        let mut target = -(i as f32) * step;
                                         while target - self.ext_wheel_angle
                                             > std::f32::consts::PI {
                                             target -= std::f32::consts::TAU;
