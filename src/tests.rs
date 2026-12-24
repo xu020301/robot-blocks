@@ -7,6 +7,17 @@
         b
     }
 
+    #[test]
+    fn file_status_light_green_saved_yellow_dirty() {
+        // 文件菜单状态灯：已保存绿灯（与模块绿灯同色）、
+        // 有未保存修改黄灯，两色必须可区分
+        assert_eq!(file_status_light_color(false), module_light_color());
+        assert_eq!(file_status_light_color(true),
+            egui::Color32::from_rgb(255, 204, 0));
+        assert_ne!(file_status_light_color(false),
+            file_status_light_color(true));
+    }
+
 
     #[test]
     fn trash_pointer_small_radius_triangle_hysteresis() {
@@ -1035,6 +1046,34 @@
             }
         }
         assert!(!ext_panel_tab_dot_on("unknown", 0));
+        // 切换抖动回归：chrome 首帧校准后冻结，之后三页签内容
+        // 把实测外框撑成不同尺寸也不许改 chrome/fixed_size；
+        // 三点中心只由状态几何决定，切换恒定（旧版每帧实测
+        // 回写 chrome+pos，内容撑缩与 fixed_size 互相追赶振荡）
+        let state_pos = egui::pos2(100.0, 80.0);
+        let state_size = egui::vec2(820.0, 700.0);
+        let fixed0 = ext_panel_fixed_size(state_size,
+                                          egui::vec2(16.0, 16.0));
+        let (chrome, calibrated) = ext_panel_calibrate_chrome(
+            egui::vec2(16.0, 16.0), false,
+            egui::vec2(820.0, 712.0), fixed0);
+        assert!(calibrated);
+        assert_eq!(chrome, egui::vec2(16.0, 28.0));
+        let fixed = ext_panel_fixed_size(state_size, chrome);
+        for measured in [egui::vec2(820.0, 700.0),
+                         egui::vec2(840.0, 716.0),
+                         egui::vec2(820.0, 688.0),
+                         egui::vec2(844.0, 724.0)] {
+            let (c, cal) = ext_panel_calibrate_chrome(
+                chrome, calibrated, measured, fixed);
+            assert!(cal);
+            assert_eq!(c, chrome);
+            assert_eq!(ext_panel_fixed_size(state_size, c), fixed);
+            let dots = ext_panel_tab_dots_rect(wide_row,
+                state_pos.x + state_size.x / 2.0);
+            assert_eq!(dots.center().x,
+                       state_pos.x + state_size.x / 2.0);
+        }
         // 字体抖动回归：面板几何量化整像素，分数位置/尺寸/chrome
         // 实测回写后不再帧间来回跳；奇数栏宽把手左上也落整像素
         assert_eq!(ext_panel_snap_pos(egui::pos2(100.4, 80.6)),

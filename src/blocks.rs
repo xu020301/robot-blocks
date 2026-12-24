@@ -829,9 +829,9 @@ pub(crate) fn ext_panel_snap_size(size: egui::Vec2) -> egui::Vec2 {
 /// 内容较窄时内容行右缘缩进约 27px），行中心随之左移，三点
 /// 就偏离标题中心（截图实测偏 16px）；外框中心只随窗口位置/
 /// 宽度变，切换子面板不偏移。纵向仍取预留拖动行中心。
-/// 调用方传外框中心 x = 面板左 + 上帧实测外框宽/2（首帧用
-/// 目标宽）：左缘每帧由 current_pos 锚定，实测宽含 chrome
-/// 校准，与 egui 居中标题的实际窗口宽一致。
+/// 调用方传外框中心 x = 状态面板左 + 状态外框宽/2：只由
+/// 拖动/缩放改的状态几何决定，不用实测外框宽（实测随页签
+/// 内容撑缩且滞后一帧，标题与三点会随切换抖动）。
 /// 尺寸固定 84x20；左上量化整像素：半像素时三点会抖。
 pub(crate) fn ext_panel_tab_dots_rect(row_rect: egui::Rect,
                                       frame_center_x: f32)
@@ -892,12 +892,29 @@ pub(crate) fn panel_resized_rect(start: egui::Rect, dirs: u8,
 /// 而 ext_panel_size / 缩放矩形是外框尺寸。旧版把外框尺寸直接喂
 /// fixed_size，实际外框 = 设定值 + 边距，缩放一开始下边就跳到
 /// 鼠标下方一截（纵向还叠加内容 min 高 panel-48 对标题栏的估算误差）。
-/// 改为实测校准：chrome = 上帧实际外框 - 当帧 fixed_size，
-/// 本帧 fixed_size = 目标外框 - chrome，外框即与目标一致、边框跟鼠标。
+/// chrome = 实际外框 - fixed_size（frame 边距+标题栏，样式
+/// 常量），fixed_size = 目标外框 - chrome，外框即与目标一致。
+/// 只许首帧校准一次后冻结（ext_panel_calibrate_chrome）：
+/// 每帧实测回写会把页签内容撑缩误记成 chrome 变化，与
+/// 内容 min 尺寸叠成反馈振荡，标题/三点随切换抖动。
 pub(crate) fn ext_panel_fixed_size(outer: egui::Vec2, chrome: egui::Vec2)
                         -> egui::Vec2 {
     ext_panel_snap_size(egui::vec2((outer.x - chrome.x).max(200.0),
                (outer.y - chrome.y).max(160.0)))
+}
+
+/// chrome 校准冻结：未校准时实测一次并置位，已校准后无论
+/// 实测外框被内容撑成什么样都原样返回，断开反馈回路。
+pub(crate) fn ext_panel_calibrate_chrome(chrome: egui::Vec2,
+                            calibrated: bool,
+                            rect_size: egui::Vec2,
+                            fixed_used: egui::Vec2)
+                            -> (egui::Vec2, bool) {
+    if calibrated {
+        (chrome, true)
+    } else {
+        (ext_panel_measure_chrome(rect_size, fixed_used), true)
+    }
 }
 
 pub(crate) fn ext_panel_measure_chrome(rect_size: egui::Vec2,

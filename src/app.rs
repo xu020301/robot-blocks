@@ -84,6 +84,31 @@ pub(crate) fn draw_module_light_state(painter: &egui::Painter,
         egui::Stroke::new(1.5_f32, ring));
 }
 
+/// 文件保存状态灯颜色：已保存绿灯、有未保存修改黄灯。
+/// 文件菜单状态行只显示灯、不再写“已保存/未保存”文字，
+/// 具体含义放悬停提示（见文件菜单状态行）。
+pub(crate) fn file_status_light_color(dirty: bool) -> egui::Color32 {
+    if dirty {
+        egui::Color32::from_rgb(255, 204, 0)
+    } else {
+        module_light_color()
+    }
+}
+
+/// 通用状态灯：柔和光晕 + 灯芯 + 窗口色描边，
+/// 与模块绿灯同一画法，只是灯芯颜色可换（绿/黄）。
+pub(crate) fn draw_status_light(painter: &egui::Painter,
+                                center: egui::Pos2, radius: f32,
+                                ring: egui::Color32,
+                                colour: egui::Color32) {
+    painter.circle_filled(center, radius + 2.0,
+        egui::Color32::from_rgba_unmultiplied(
+            colour.r(), colour.g(), colour.b(), 42));
+    painter.circle_filled(center, radius, colour);
+    painter.circle_stroke(center, radius,
+        egui::Stroke::new(1.5_f32, ring));
+}
+
 /// 界面语言（中/英）：顶栏小地球图标切换，持久化 settings.json
 /// 的 ui_language；积木绘制层无 App 引用，用全局标志同步，
 /// App.lang_en 为真值源，启动/切换时写入。
@@ -849,7 +874,8 @@ pub(crate) struct App {
     pub(crate) ext_panel_pos: Option<egui::Pos2>,       // 模块面板位置（自管，拖动绝对跟随）
     pub(crate) ext_panel_drag: Option<egui::Vec2>,      // 拖动抓取偏移（指针-面板左上）
     pub(crate) ext_panel_size: egui::Vec2,              // 面板外框尺寸（自管，目标外框）
-    pub(crate) ext_panel_chrome: egui::Vec2,            // 实测外框-fixed_size 差（frame 边距等）
+    pub(crate) ext_panel_chrome: egui::Vec2,            // 外框-fixed_size 差（frame 边距+标题栏），首帧校准后冻结
+    pub(crate) ext_panel_chrome_calibrated: bool,       // chrome 是否已校准：校准后永不实测回写，断反馈回路
     pub(crate) ext_panel_resize: Option<(u8, egui::Pos2, egui::Rect)>, // 缩放：方向/起始指针/起始矩形
     pub(crate) ext_panel_rect: Option<egui::Rect>,      // 上帧面板矩形（空白区判定/画布屏蔽）
     pub(crate) ext_panel_blank: Vec<egui::Rect>,        // 上帧空白拖动区（拖动条/说明/分隔）
@@ -1003,6 +1029,7 @@ impl Default for App {
                ext_panel_pos: None, ext_panel_drag: None,
                ext_panel_size: egui::vec2(820.0, 700.0),
                ext_panel_chrome: egui::vec2(16.0, 16.0),
+               ext_panel_chrome_calibrated: false,
                ext_panel_resize: None,
                ext_panel_rect: None, ext_panel_blank: Vec::new(),
                ext_import_url: String::new(), ext_import_msg: String::new(),
@@ -1517,7 +1544,21 @@ impl eframe::App for App {
                         ui.close_menu();
                     }
                     ui.separator();
-                    ui.label(if self.dirty { if en { "Unsaved changes" } else { "状态：有未保存修改" } } else if en { "Saved" } else { "状态：已保存" });
+                    // 状态行：文字只留“状态”，后面用状态灯表示
+                    // 已保存（绿灯）/ 有未保存修改（黄灯），
+                    // 悬停灯上看文字说明。
+                    ui.horizontal(|ui| {
+                        ui.label(if en { "Status" } else { "状态" });
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(16.0, 16.0), egui::Sense::hover());
+                        draw_status_light(ui.painter(), rect.center(),
+                            5.0, ui.visuals().window_fill,
+                            file_status_light_color(self.dirty));
+                        resp.on_hover_text(if self.dirty {
+                            if en { "Unsaved changes" }
+                            else { "有未保存修改" }
+                        } else if en { "Saved" } else { "已保存" });
+                    });
                 });
                 ui.menu_button(if en { "Settings" } else { "设置" }, |ui| {
                     let theme_label = if en {
@@ -2794,9 +2835,15 @@ impl eframe::App for App {
                     self.ext_panel_drag = None;
                 }
             }
-            // 几何量化整像素：分数位置/尺寸每帧回写会让标题文字抖
+            // 几何单源 + 整像素：位置/尺寸只由初始化/拖动/缩放改，
+            // 量化后写回状态本身；实测窗口矩形永不回写（旧版每帧
+            // 回写 pos/chrome，三页签内容宽高不同就互相追赶：
+            // 内容撑大外框->chrome 变大->fixed_size 变小->外框缩回
+            // ->chrome 变小->再撑大，标题与三点随之抖动）。
             let panel_pos = ext_panel_snap_pos(self.ext_panel_pos.unwrap());
             let panel_size = ext_panel_snap_size(self.ext_panel_size);
+            self.ext_panel_pos = Some(panel_pos);
+            self.ext_panel_size = panel_size;
             let panel_fixed = ext_panel_fixed_size(
                 panel_size, self.ext_panel_chrome);
             let mut blank_rects: Vec<egui::Rect> = Vec::new();
@@ -2810,14 +2857,15 @@ impl eframe::App for App {
                 .resizable(false)
                 .fixed_size(panel_fixed)
                 .show(ctx, |ui| {
-                    // 内容区强制填满窗口可用区：用实测 available_size，
-                    // 不再用 panel-48 估算标题栏（估小了内容把外框撑高，
-                    // 下边框偏离鼠标；估大了底部留白不填充）。
-                    let avail = ui.available_size();
-                    ui.set_min_size(egui::vec2(
-                        avail.x.clamp(200.0, panel_size.x),
-                        avail.y.clamp(160.0, panel_size.y)));
-                    ui.set_max_width(avail.x.clamp(200.0, panel_size.x));
+                    // 内容区钉死为 panel_fixed（min=max）：旧版按实测
+                    // available_size 设 min，上一帧外框被某页签内容
+                    // 撑大后 avail 跟着大、min 跟着大，外框缩不回去，
+                    // 与 chrome 回写叠成振荡。钉死后内容再宽再高也
+                    // 只能在框内滚动/裁剪，外框恒等于状态尺寸，
+                    // 三页签切换标题/三点纹丝不动。
+                    ui.set_min_size(panel_fixed);
+                    ui.set_max_width(panel_fixed.x);
+                    ui.set_max_height(panel_fixed.y);
                     // 三点独立排在三个子面板页签之上：预留 24px
                     // 高整行，整组与顶部标题一样按窗口外框中心
                     // 居中常显，不随当前子面板内容变化漂移；
@@ -2834,15 +2882,12 @@ impl eframe::App for App {
                             "Drag panel"
                         } else { "拖动面板" });
                     blank_rects.push(bar_rect);
-                    // 横向锚定窗口外框中心（与顶部标题同一判定），
-                    // 不用内容行中心：内容宽随子面板变化，行中心
-                    // 会左移、三点偏离标题。左缘由 current_pos
-                    // 锚定，宽用上帧实测外框（含 chrome 校准，
-                    // 与标题居中的实际窗口宽一致），首帧用目标宽。
-                    let frame_w = self.ext_panel_rect
-                        .map(|r| r.width()).unwrap_or(panel_size.x);
+                    // 横向锚定状态外框中心（与顶部标题同一判定）：
+                    // 只由 panel_pos/panel_size 决定，不用内容行中心
+                    // （随子面板变窄左移），也不用上帧实测外框宽
+                    // （实测值随内容撑缩、滞后一帧，是抖动源之一）。
                     let grip = ext_panel_tab_dots_rect(
-                        bar_rect, panel_pos.x + frame_w / 2.0);
+                        bar_rect, panel_pos.x + panel_size.x / 2.0);
                     let active = bar_resp.hovered() || dragging;
                     let grip_fill = if active {
                         ui.visuals().widgets.hovered.bg_fill
@@ -2874,7 +2919,7 @@ impl eframe::App for App {
                         // 页签宽取整：分数宽让居中文字落在半像素抖动
                         let tab_w = (((ui.available_width() - 12.0)
                             / 3.0).floor()).max(96.0);
-                        for (tab, label) in [("modules", if en { "Modules" } else { "模块面板" }),
+                        for (tab, label) in [("modules", if en { "Modules" } else { "模块" }),
                                              ("ai_config", if en { "AI settings" } else { "AI 助手配置" }),
                                              ("code", if en { "Code to blocks" } else { "代码反向生成" })] {
                             let selected = self.ext_tab == tab;
@@ -2962,7 +3007,7 @@ impl eframe::App for App {
                                     }));
                             }
                         });
-                        let fill_h = (ui.available_height() - 8.0).max(80.0);
+                        let fill_h = (ui.available_height() - 16.0).max(80.0); // 留间距余量，内容总高不超钉死框
                         egui::ScrollArea::vertical().id_salt("ai_config")
                             .auto_shrink([false, false])
                             .min_scrolled_height(fill_h)
@@ -3011,7 +3056,7 @@ impl eframe::App for App {
                         // 应用面板：图标网格，一格一个模块，
                         // 点格子导入/停用，悬停看积木预览；
                         // 末尾加号格本地导入 .json 模块文件
-                        let fill_h = (ui.available_height() - 8.0).max(80.0);
+                        let fill_h = (ui.available_height() - 16.0).max(80.0); // 留间距余量，内容总高不超钉死框
                         egui::ScrollArea::vertical().id_salt("module_panel")
                             .auto_shrink([false, false])
                             .min_scrolled_height(fill_h)
@@ -3253,9 +3298,12 @@ impl eframe::App for App {
                     // 内容下方剩余空白整块作拖动区：子面板空白处也能拖，
                     // 不只标题栏/拖动条（控件都在其上方布局，不被抢）。
                     let rest = ui.available_size();
-                    if rest.y > 4.0 {
+                    if rest.y > 12.0 {
+                        // 扣行间距再分配：分配满 rest 会叠上间距
+                        // 超出钉死框高几像素，内容总高随页签不同
+                        // 又把外框撑得忽高忽低。
                         let (rest_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(rest.x.max(0.0), rest.y),
+                            egui::vec2(rest.x.max(0.0), rest.y - 8.0),
                             egui::Sense::hover());
                         ui.painter().rect_filled(rest_rect, 8.0,
                             ui.visuals().faint_bg_color);
@@ -3263,13 +3311,19 @@ impl eframe::App for App {
                     }
                 });
             if let Some(win) = win_resp {
-                self.ext_panel_chrome = ext_panel_measure_chrome(
+                // chrome 只在首帧校准一次后冻结：frame 边距+标题栏
+                // 高是样式常量，与当前页签内容无关；每帧实测回写
+                // 会把内容撑缩误记成 chrome 变化，反馈振荡。
+                let (chrome, calibrated) = ext_panel_calibrate_chrome(
+                    self.ext_panel_chrome,
+                    self.ext_panel_chrome_calibrated,
                     win.response.rect.size(), panel_fixed);
-                self.ext_panel_rect = Some(win.response.rect);
-                if self.ext_panel_drag.is_none()
-                    && self.ext_panel_resize.is_none() {
-                    self.ext_panel_pos = Some(ext_panel_snap_pos(win.response.rect.min));
-                }
+                self.ext_panel_chrome = chrome;
+                self.ext_panel_chrome_calibrated = calibrated;
+                // 面板矩形用状态几何，不用实测矩形：拖动/缩放/点外
+                // 关闭/画布屏蔽都以状态为准，实测滞后/撑缩不进判定。
+                self.ext_panel_rect = Some(egui::Rect::from_min_size(
+                    panel_pos, panel_size));
             }
             self.ext_panel_blank = blank_rects;
             // 悬停预览：置顶浮层列出该扩展全部积木，不注册交互不遮挡操作
