@@ -2488,6 +2488,11 @@ impl eframe::App for App {
             let panel_w = target_w
                 * self.flyout_spring.value.clamp(0.05, 1.05);
             let fly_fill = ctx.style().visuals.panel_fill;
+            // 滚动条轨道色在 ctx 样式层改：只改面板 ui 的 visuals
+            // 轨道仍是 extreme_bg_color 近黑（实测黑框约 35px 逻辑宽
+            // = 轨道+右留白），画完积木栏立即恢复，不影响其它面板
+            let prev_extreme = ctx.style().visuals.extreme_bg_color;
+            ctx.style_mut(|s| s.visuals.extreme_bg_color = fly_fill);
             let flyout_response = egui::SidePanel::left("flyout")
                 .exact_width(panel_w)
                 .resizable(false)
@@ -2499,10 +2504,12 @@ impl eframe::App for App {
                     // 无边框线：面板描边与拖宽把手线叠加会形成黑白粗线，
                     // 且拖动时把手线变粗，看起来像线被一起放大
                     .stroke(egui::Stroke::NONE)
-                    // 右侧多留白给拖宽把手，滑动条不被把手压住
-                    .inner_margin(egui::Margin::symmetric(16.0, 12.0)))
+                    // 右侧零留白：右留白+滚动条轨道叠成一条宽黑框，
+                    // 滚动条直接贴面板右缘，拖宽把手在右缘外 10px
+                    .inner_margin(egui::Margin {
+                        left: 16.0, right: 0.0, top: 12.0, bottom: 12.0 }))
                 .show(ctx, |ui| {
-                ui.set_width((panel_w - 32.0).max(40.0));
+                ui.set_width((panel_w - 16.0).max(40.0));
                 // 滚动条轨道色默认是 extreme_bg_color（深色近黑），
                 // 在积木栏右缘形成一条黑条；改成与面板同色，只留滑块可见
                 ui.visuals_mut().extreme_bg_color = fly_fill;
@@ -2623,8 +2630,17 @@ impl eframe::App for App {
                     } // 全部大类依次衔接
                 });
                 });
+            ctx.style_mut(|s| s.visuals.extreme_bg_color = prev_extreme);
             let fly_rect = flyout_response.response.rect;
             self.flyout_rect = Some(fly_rect);
+            // 面板分配宽与 frame 实际宽若有差，差带无人绘制露出
+            // 窗口底色（近黑）成黑框；在背景层预填面板色到右缘外，
+            // 中央画布随后绘制会盖住属于画布的部分，只剩差带被填
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(fly_rect.right(), fly_rect.top()),
+                    egui::pos2(fly_rect.right() + 64.0, fly_rect.bottom())),
+                0.0, fly_fill);
             // 右边缘拖宽把手：占位侧栏的右界，拖动改宽度并在松手保存；
             // 展开动画期间不响应，防动画宽度与拖宽互相打架。
             if flyout_ready && self.flyout_spring.value >= 0.99 {
