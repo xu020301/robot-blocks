@@ -386,13 +386,6 @@
         assert!(!flyout_hover_preview(true, false, false));
         assert!(!flyout_hover_preview(true, true, true));
         assert!(!flyout_hover_preview(false, true, false));
-        // 渐隐平滑单调、两端到位，无分条色带跳变
-        assert_eq!(flyout_fade_alpha(0.0), 0);
-        assert_eq!(flyout_fade_alpha(1.0), 255);
-        let alphas: Vec<u8> = (0..=16)
-            .map(|i| flyout_fade_alpha(i as f32 / 16.0)).collect();
-        assert!(alphas.windows(2).all(|w| w[1] >= w[0]));
-        assert!(alphas.windows(2).all(|w| w[1] - w[0] <= 32));
         // 积木栏占位侧栏：默认 232 不自动扩宽，拖右边缘改宽并钳制
         assert_eq!(FLYOUT_DEFAULT_WIDTH, 232.0);
         assert_eq!(flyout_width_clamp(232.0, 1400.0, 100.0, 350.0), 232.0);

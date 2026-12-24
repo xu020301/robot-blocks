@@ -809,15 +809,20 @@ pub(crate) fn ext_panel_snap_size(size: egui::Vec2) -> egui::Vec2 {
 }
 
 /// 模块面板三点：独立排在三个子面板页签之上，整组与顶部标题
-/// 一样按窗口实际中心居中。锚点用预留拖动行（整行占满内容区，
-/// 左右边距对称）的实测中心，而不是目标外框 pos+size/2：后者在
-/// chrome 校准/缩放当帧与实际窗口中心差几像素，三点会偏离标题
-/// 中心；实测行中心每帧与标题同中心，切换子面板/拖动/缩放时
-/// 三点始终居中不偏移。尺寸固定 84x20。
-/// 左上量化整像素：中心落在半像素时三点会抖。
-pub(crate) fn ext_panel_tab_dots_rect(row_rect: egui::Rect)
+/// 一样按窗口外框中心居中。横向锚点必须是外框中心，不能用
+/// 内容行实测中心：内容区宽度随子面板变化（AI 配置页滚动条/
+/// 内容较窄时内容行右缘缩进约 27px），行中心随之左移，三点
+/// 就偏离标题中心（截图实测偏 16px）；外框中心只随窗口位置/
+/// 宽度变，切换子面板不偏移。纵向仍取预留拖动行中心。
+/// 调用方传外框中心 x = 面板左 + 上帧实测外框宽/2（首帧用
+/// 目标宽）：左缘每帧由 current_pos 锚定，实测宽含 chrome
+/// 校准，与 egui 居中标题的实际窗口宽一致。
+/// 尺寸固定 84x20；左上量化整像素：半像素时三点会抖。
+pub(crate) fn ext_panel_tab_dots_rect(row_rect: egui::Rect,
+                                      frame_center_x: f32)
                                       -> egui::Rect {
-    let r = egui::Rect::from_center_size(row_rect.center(),
+    let center = egui::pos2(frame_center_x, row_rect.center().y);
+    let r = egui::Rect::from_center_size(center,
                                          egui::vec2(84.0, 20.0));
     egui::Rect::from_min_size(ext_panel_snap_pos(r.min), r.size())
 }

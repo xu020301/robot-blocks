@@ -2,7 +2,7 @@
 
 use crate::*;
 
-pub(crate) const VERSION: &str = "0.93";
+pub(crate) const VERSION: &str = "0.94";
 
 /// 绿色指示灯：已启用模块徽标与模块面板三点共用。
 /// 三点只让当前选中的子面板发光，未选中的灯灭（灰芯、无光晕）。
@@ -281,12 +281,6 @@ pub(crate) fn flyout_resized_width(start_width: f32, delta_x: f32,
     flyout_width_clamp(start_width + delta_x, screen_w, cat_w, right_w)
 }
 
-/// 右缘渐隐透明度：t=0 全透明 → t=1 全不透明，平滑曲线无色带
-pub(crate) fn flyout_fade_alpha(t: f32) -> u8 {
-    let t = t.clamp(0.0, 1.0);
-    (t * t * (3.0 - 2.0 * t) * 255.0).round() as u8
-}
-
 /// 面板里一块积木预览（错峰入场）：点击生成，或按住拖出生成
 pub(crate) fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut TexCache,
                 b: &Block, bi: usize, now: f64, open_time: f64) -> FlyoutAction {
@@ -307,34 +301,8 @@ pub(crate) fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut T
         // 入场只做位移不改缩放，避免每帧纹理缓存失效重渲染 SVG（掉帧主因）
         // 截断块用 rect 本身作裁剪区，超出面板部分不画
         let draw_painter = if truncated { ui.painter_at(rect) } else { painter.clone() };
+        // 截断块直接硬裁剪到 rect 右缘，不做渐变过渡、不加省略号等效果
         draw_block(ctx, cache, &draw_painter, b, rect.min + offset, scale);
-        if truncated {
-            // 右缘渐隐 + 省略号，提示后面还有内容。
-            // 用顶点色网格做真渐变（GPU 插值），不要分条色块——
-            // 分条会形成肉眼可见的栅格色带。
-            let bg = ui.visuals().panel_fill;
-            let fade_w = 36.0_f32.min(rect.width());
-            let x0 = rect.right() - fade_w;
-            let mut mesh = egui::epaint::Mesh::default();
-            let steps = 8usize;
-            for i in 0..=steps {
-                let t = i as f32 / steps as f32;
-                let x = x0 + fade_w * t;
-                let col = egui::Color32::from_rgba_unmultiplied(
-                    bg.r(), bg.g(), bg.b(), flyout_fade_alpha(t));
-                mesh.colored_vertex(egui::pos2(x, rect.top()), col);
-                mesh.colored_vertex(egui::pos2(x, rect.bottom()), col);
-            }
-            for i in 0..steps as u32 {
-                let a = i * 2;
-                mesh.add_triangle(a, a + 1, a + 2);
-                mesh.add_triangle(a + 1, a + 3, a + 2);
-            }
-            painter.add(egui::Shape::mesh(mesh));
-            painter.text(egui::pos2(rect.right() - 10.0, rect.center().y),
-                egui::Align2::CENTER_CENTER, "…",
-                egui::FontId::proportional(18.0), ui.visuals().text_color());
-        }
     }
     if resp.hovered() && !truncated {
         draw_selection_outline(&painter, b, rect.min + offset, scale);
@@ -2814,7 +2782,7 @@ impl eframe::App for App {
                         avail.y.clamp(160.0, panel_size.y)));
                     ui.set_max_width(avail.x.clamp(200.0, panel_size.x));
                     // 三点独立排在三个子面板页签之上：预留 24px
-                    // 高整行，整组与顶部标题一样按窗口实际中心
+                    // 高整行，整组与顶部标题一样按窗口外框中心
                     // 居中常显，不随当前子面板内容变化漂移；
                     // 同时是拖动入口。
                     let (bar_rect, bar_resp) = ui.allocate_exact_size(
@@ -2829,9 +2797,15 @@ impl eframe::App for App {
                             "Drag panel"
                         } else { "拖动面板" });
                     blank_rects.push(bar_rect);
-                    // 横向锚定整行实测中心：与顶部标题同中心，
-                    // 拖动/缩放/chrome 校准当帧也不偏离居中。
-                    let grip = ext_panel_tab_dots_rect(bar_rect);
+                    // 横向锚定窗口外框中心（与顶部标题同一判定），
+                    // 不用内容行中心：内容宽随子面板变化，行中心
+                    // 会左移、三点偏离标题。左缘由 current_pos
+                    // 锚定，宽用上帧实测外框（含 chrome 校准，
+                    // 与标题居中的实际窗口宽一致），首帧用目标宽。
+                    let frame_w = self.ext_panel_rect
+                        .map(|r| r.width()).unwrap_or(panel_size.x);
+                    let grip = ext_panel_tab_dots_rect(
+                        bar_rect, panel_pos.x + frame_w / 2.0);
                     let active = bar_resp.hovered() || dragging;
                     let grip_fill = if active {
                         ui.visuals().widgets.hovered.bg_fill
