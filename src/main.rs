@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! RobotBlocks 全 Rust 原生版 v0.88
+//! RobotBlocks 全 Rust 原生版 v0.89
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -7,7 +7,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.88";
+const VERSION: &str = "0.89";
 /// 界面语言（中/英）：顶栏小地球图标切换，持久化 settings.json
 /// 的 ui_language；积木绘制层无 App 引用，用全局标志同步，
 /// App.lang_en 为真值源，启动/切换时写入。
@@ -167,6 +167,20 @@ enum Flow { Normal, Break, Continue, Return(Value), Error }
 static RUN_STEPS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// 试运行交互输入：试运行在后台线程真执行，遇到 input 积木暂停，
+/// 把提示和已产生输出发给界面弹窗，用户填写后回传继续执行
+/// （循环里多次 input 就逐个弹窗）。取消回传 None，试运行报错停止。
+enum TrialEvent {
+    Input { prompt: String, output: Vec<String> },
+    Done(Vec<String>),
+}
+thread_local! {
+    static TRIAL_IO: std::cell::RefCell<Option<(
+        std::sync::mpsc::Sender<TrialEvent>,
+        std::sync::mpsc::Receiver<Option<String>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Shape { Statement, CBlock, Expr }
 
@@ -301,6 +315,11 @@ impl Block {
             | "py_zip" | "py_range" | "dict_create" | "dict_comp" | "tuple_create"
             | "py_none" | "py_walrus" | "py_map" | "py_open" | "attr_get"
             | "py_call"
+            | "hw_digital_read" | "hw_analog_read"
+            | "hw_serial_available" | "hw_serial_read"
+            | "hw_i2c_read" | "hw_i2c_scan" | "hw_spi_transfer"
+            | "hw_interrupt_triggered" | "hw_timer_read"
+            | "hw_millis" | "hw_micros"
                 => Shape::Expr,
             _ => Shape::Statement,
         }
@@ -312,7 +331,8 @@ impl Block {
         }
         matches!(self.kind.as_str(), "compare" | "logic_and" | "logic_or"
             | "logic_op" | "logic_not" | "logic_true" | "logic_false"
-            | "logic_bool" | "button_sensor" | "text_contains")
+            | "logic_bool" | "button_sensor" | "text_contains"
+            | "hw_digital_read" | "hw_interrupt_triggered")
     }
     /// 条件槽：六边形空槽，只接受布尔块嵌入
     fn is_condition_slot(&self) -> bool {
@@ -364,7 +384,8 @@ impl Block {
             return def.has_param;
         }
         !matches!(self.kind.as_str(), "motor_stop" | "program_start"
-            | "break" | "continue" | "logic_true" | "logic_false" | "logic_bool")
+            | "break" | "continue" | "logic_true" | "logic_false" | "logic_bool"
+            | "hw_millis" | "hw_micros")
     }
     /// 带「否则」第二腔的块（如果否则 / 否则如果）
     fn has_else_branch(&self) -> bool {
@@ -379,7 +400,11 @@ impl Block {
         matches!(self.kind.as_str(), "logic_not" | "list_len" | "math_abs"
             | "math_floor" | "math_func" | "module_call_expr"
             | "text_len" | "math_round" | "list_slice" | "enumerate"
-            | "py_convert" | "py_builtin" | "py_method")
+            | "py_convert" | "py_builtin" | "py_method"
+            | "hw_digital_read" | "hw_analog_read"
+            | "hw_serial_available" | "hw_serial_read"
+            | "hw_i2c_read" | "hw_i2c_scan" | "hw_spi_transfer"
+            | "hw_interrupt_triggered" | "hw_timer_read")
     }
     fn unary_label(&self) -> String {
         match self.kind.as_str() {
@@ -403,6 +428,15 @@ impl Block {
             "enumerate" => tr("枚举", "enumerate").into(),
             "py_convert" | "py_builtin" => self.value.clone(),
             "py_method" => format!(".{}()", self.value),
+            "hw_digital_read" => tr("数字读 引脚", "digital read pin").into(),
+            "hw_analog_read" => tr("模拟读 引脚", "analog read pin").into(),
+            "hw_serial_available" => tr("串口可用字节 端口", "serial available port").into(),
+            "hw_serial_read" => tr("串口读取 端口", "serial read port").into(),
+            "hw_i2c_read" => tr("I2C读寄存器 总线,地址,寄存器", "I2C read bus,addr,reg").into(),
+            "hw_i2c_scan" => tr("I2C扫描 总线", "I2C scan bus").into(),
+            "hw_spi_transfer" => tr("SPI传输 总线,数据", "SPI transfer bus,data").into(),
+            "hw_interrupt_triggered" => tr("引脚中断已触发 引脚", "interrupt triggered pin").into(),
+            "hw_timer_read" => tr("读取定时器 编号", "read timer id").into(),
             "py_range" => format!("range({})", self.value),
             _ => self.label.clone(),
         }
@@ -460,6 +494,26 @@ impl Block {
             "list_set" => if ui_en() { format!("set {}[{}] to", self.left_text, self.value) } else { format!("设 {}[{}] 为", self.left_text, self.value) },
             "py_unpack" => if ui_en() { format!("unpack {} to", self.left_text) } else { format!("解包 {} 为", self.left_text) },
             "list_method" => format!("{}.{}()", self.left_text, self.value),
+            "hw_pin_mode" => tr("设置引脚模式 引脚,模式", "pin mode pin,mode").into(),
+            "hw_digital_write" => tr("数字写 引脚,电平", "digital write pin,level").into(),
+            "hw_pin_toggle" => tr("翻转引脚 引脚", "toggle pin").into(),
+            "hw_pwm_write" => tr("PWM输出 引脚,占空比", "PWM write pin,duty").into(),
+            "hw_pwm_frequency" => tr("设置PWM频率 引脚,频率", "PWM frequency pin,Hz").into(),
+            "hw_serial_init" => tr("串口初始化 端口,波特率", "serial init port,baud").into(),
+            "hw_serial_write" => tr("串口发送 端口,数据", "serial write port,data").into(),
+            "hw_i2c_init" => tr("I2C初始化 总线,频率", "I2C init bus,Hz").into(),
+            "hw_i2c_write" => tr("I2C写寄存器 总线,地址,寄存器,值", "I2C write bus,addr,reg,value").into(),
+            "hw_spi_init" => tr("SPI初始化 总线,频率", "SPI init bus,Hz").into(),
+            "hw_spi_write" => tr("SPI发送 总线,数据", "SPI write bus,data").into(),
+            "hw_delay_ms" => tr("延时", "delay").into(),
+            "hw_delay_us" => tr("延时", "delay").into(),
+            "hw_interrupt_enable" => tr("启用引脚中断 引脚,触发", "enable interrupt pin,trigger").into(),
+            "hw_interrupt_disable" => tr("禁用引脚中断 引脚", "disable interrupt pin").into(),
+            "hw_interrupt_clear" => tr("清除中断标志 引脚", "clear interrupt pin").into(),
+            "hw_timer_start" => tr("启动定时器 编号,周期毫秒", "start timer id,period ms").into(),
+            "hw_timer_stop" => tr("停止定时器 编号", "stop timer id").into(),
+            "hw_millis" => tr("运行时间毫秒", "millis").into(),
+            "hw_micros" => tr("运行时间微秒", "micros").into(),
             "py_try" => tr("尝试", "try").into(),
             "py_assert" => tr("断言", "assert").into(),
             "py_del" => format!("{} {}", tr("删除", "delete"), self.left_text),
@@ -544,7 +598,8 @@ impl Block {
     }
     fn suffix(&self) -> &'static str {
         match self.kind.as_str() {
-            "time_wait" => tr("毫秒", "ms"),
+            "time_wait" | "hw_delay_ms" => tr("毫秒", "ms"),
+            "hw_delay_us" => tr("微秒", "us"),
             "repeat" => tr("次", "times"),
             "if" | "if_else" | "elif" => tr("那么", "then"),
             _ => "",
@@ -645,7 +700,445 @@ impl Block {
             }
         }
     }
+    /// 通用硬件积木（不同开发板共用基础接口）：参数在单个槽里用逗号分隔，
+    /// 如 设置引脚模式【13, 输出】。生成代码走 hw.* 通用接口占位，
+    /// 将来导入开发板时由板级驱动把 hw.* 映射到该板 API；试运行只维护
+    /// 模拟状态（引脚电平/串口队列/I2C 寄存器等），不接真机、明说模拟。
+    /// 参数类型码：p 引脚/端口/总线/编号，m 模式，l 电平，n 数值，
+    /// i 正整数，b 字节，a I2C 地址，t 文本数据，d SPI 字节数据，g 触发方式
+    fn hw_spec(&self) -> Option<(&'static str, &'static str)> {
+        Some(match self.kind.as_str() {
+            "hw_pin_mode" => ("pin_mode", "pm"),
+            "hw_digital_write" => ("digital_write", "pl"),
+            "hw_pin_toggle" => ("pin_toggle", "p"),
+            "hw_digital_read" => ("digital_read", "p"),
+            "hw_analog_read" => ("analog_read", "p"),
+            "hw_pwm_write" => ("pwm_write", "pn"),
+            "hw_pwm_frequency" => ("pwm_frequency", "pi"),
+            "hw_serial_init" => ("serial_init", "pi"),
+            "hw_serial_write" => ("serial_write", "pt"),
+            "hw_serial_available" => ("serial_available", "p"),
+            "hw_serial_read" => ("serial_read", "p"),
+            "hw_i2c_init" => ("i2c_init", "pi"),
+            "hw_i2c_write" => ("i2c_write", "pabb"),
+            "hw_i2c_read" => ("i2c_read", "pab"),
+            "hw_i2c_scan" => ("i2c_scan", "p"),
+            "hw_spi_init" => ("spi_init", "pi"),
+            "hw_spi_write" => ("spi_write", "pd"),
+            "hw_spi_transfer" => ("spi_transfer", "pd"),
+            "hw_delay_ms" => ("delay_ms", "n"),
+            "hw_delay_us" => ("delay_us", "n"),
+            "hw_interrupt_enable" => ("interrupt_enable", "pg"),
+            "hw_interrupt_disable" => ("interrupt_disable", "p"),
+            "hw_interrupt_triggered" => ("interrupt_triggered", "p"),
+            "hw_interrupt_clear" => ("interrupt_clear", "p"),
+            "hw_timer_start" => ("timer_start", "pi"),
+            "hw_timer_stop" => ("timer_stop", "p"),
+            "hw_timer_read" => ("timer_read", "p"),
+            "hw_millis" => ("millis", ""),
+            "hw_micros" => ("micros", ""),
+            _ => return None,
+        })
+    }
+    fn hw_normalize_mode(text: &str) -> Option<&'static str> {
+        match text.trim().trim_matches(|c| c == '"' || c == '\'')
+            .to_lowercase().as_str() {
+            "输入" | "in" | "input" => Some("input"),
+            "输出" | "out" | "output" => Some("output"),
+            "上拉" | "上拉输入" | "pull_up" | "pullup"
+            | "input_pullup" => Some("input_pullup"),
+            "下拉" | "下拉输入" | "pull_down" | "pulldown"
+            | "input_pulldown" => Some("input_pulldown"),
+            _ => None,
+        }
+    }
+    fn hw_normalize_trigger(text: &str) -> Option<&'static str> {
+        match text.trim().trim_matches(|c| c == '"' || c == '\'')
+            .to_lowercase().as_str() {
+            "上升沿" | "rising" | "rising_edge" => Some("rising"),
+            "下降沿" | "falling" | "falling_edge" => Some("falling"),
+            "双边沿" | "both" | "change" => Some("both"),
+            "高电平" | "high" => Some("high"),
+            "低电平" | "low" => Some("low"),
+            _ => None,
+        }
+    }
+    fn hw_normalize_level(text: &str) -> Option<f64> {
+        match text.trim().trim_matches(|c| c == '"' || c == '\'')
+            .to_lowercase().as_str() {
+            "高" | "高电平" | "high" | "1" | "true" | "真" => Some(1.0),
+            "低" | "低电平" | "low" | "0" | "false" | "假" => Some(0.0),
+            _ => None,
+        }
+    }
+    fn hw_code_arg(raw: &str, code: char) -> String {
+        let t = raw.trim();
+        if t.is_empty() { return "None".into(); }
+        match code {
+            'm' => match Self::hw_normalize_mode(t) {
+                Some(m) => format!("\"{m}\""),
+                None => format!("{:?}", t.trim_matches(|c| c == '"' || c == '\'')),
+            },
+            'g' => match Self::hw_normalize_trigger(t) {
+                Some(g) => format!("\"{g}\""),
+                None => format!("{:?}", t.trim_matches(|c| c == '"' || c == '\'')),
+            },
+            'l' => match Self::hw_normalize_level(t) {
+                Some(v) => fmt_num(Some(v)),
+                None => t.to_string(),
+            },
+            'p' | 't' => {
+                if t.starts_with('"') || t.starts_with('\'')
+                    || t.parse::<f64>().is_ok() || py_is_ident(t)
+                    || t.contains(['+', '-', '*', '/', '%', '(', '[']) {
+                    t.to_string()
+                } else { format!("{t:?}") }
+            }
+            _ => t.to_string(),
+        }
+    }
+    fn hw_code(&self) -> Option<String> {
+        let (name, spec) = self.hw_spec()?;
+        if spec.is_empty() { return Some(format!("hw.{name}()")); }
+        if let Some(e) = &self.input {
+            return Some(if spec.len() == 1 {
+                format!("hw.{name}({})", e.expr_code())
+            } else {
+                format!("hw.{name}(*({}))", e.expr_code())
+            });
+        }
+        let text = if self.shape() == Shape::Expr {
+            &self.left_text
+        } else { &self.value };
+        let raw = split_args(text);
+        let mut args: Vec<String> = Vec::new();
+        for (i, code) in spec.chars().enumerate() {
+            args.push(match raw.get(i) {
+                Some(v) => Self::hw_code_arg(v, code),
+                None => "None".into(),
+            });
+        }
+        for extra in raw.iter().skip(spec.len()) {
+            args.push(Self::hw_code_arg(extra, 'n'));
+        }
+        Some(format!("hw.{name}({})", args.join(", ")))
+    }
+    fn hw_eval_raw(&self, raw: &str, code: char,
+                   vars: &mut HashMap<String, Value>,
+                   out: &mut Vec<String>,
+                   modules: &HashMap<String, Block>, depth: usize)
+        -> Result<Value, String> {
+        let t = raw.trim();
+        if t.is_empty() { return Err("空值：硬件参数未填写".into()); }
+        let generic = |vars: &mut HashMap<String, Value>,
+                       out: &mut Vec<String>| -> Result<Value, String> {
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                if let Ok(v) = i64::from_str_radix(hex, 16) {
+                    return Ok(Value::Num(v as f64));
+                }
+            }
+            if let Ok(v) = t.parse::<f64>() { return Ok(Value::Num(v)); }
+            match py_expr(t, 0) {
+                Ok(b) => b.eval_expr(vars, out, modules, depth),
+                Err(_) => parse_value_text(t, vars),
+            }
+        };
+        match code {
+            'm' => match Self::hw_normalize_mode(t) {
+                Some(m) => Ok(Value::Str(m.into())),
+                None if vars.contains_key(t) => generic(vars, out),
+                None => Ok(Value::Str(
+                    t.trim_matches(|c| c == '"' || c == '\'').into())),
+            },
+            'g' => match Self::hw_normalize_trigger(t) {
+                Some(g) => Ok(Value::Str(g.into())),
+                None if vars.contains_key(t) => generic(vars, out),
+                None => Ok(Value::Str(
+                    t.trim_matches(|c| c == '"' || c == '\'').into())),
+            },
+            'l' => match Self::hw_normalize_level(t) {
+                Some(v) => Ok(Value::Num(v)),
+                None => generic(vars, out),
+            },
+            'p' => {
+                if t.parse::<f64>().is_ok() || t.starts_with('"')
+                    || t.starts_with('\'') || vars.contains_key(t) {
+                    generic(vars, out)
+                } else { Ok(Value::Str(t.into())) }
+            }
+            't' => {
+                if t.starts_with('"') || t.starts_with('\'')
+                    || t.parse::<f64>().is_ok() || vars.contains_key(t)
+                    || t.contains(['+', '*', '(', '[']) {
+                    generic(vars, out)
+                } else { Ok(Value::Str(t.into())) }
+            }
+            _ => generic(vars, out),
+        }
+    }
+    fn hw_normalize_value(&self, value: Value, code: char)
+        -> Result<Value, String> {
+        let label = self.prefix_label();
+        let int_in = |v: &Value, lo: f64, hi: f64, what: &str|
+            -> Result<Value, String> {
+            match v {
+                Value::Num(n) if n.is_finite() && n.fract() == 0.0
+                    && *n >= lo && *n <= hi => Ok(Value::Num(*n)),
+                _ => Err(format!(
+                    "{label}的{what}须为 {lo} 到 {hi} 的整数，实际 {}",
+                    v.display())),
+            }
+        };
+        match code {
+            'p' => match &value {
+                Value::Num(n) if n.is_finite() && n.fract() == 0.0
+                    && *n >= 0.0 => Ok(Value::Str(fmt_num(Some(*n)))),
+                Value::Str(t) if !t.trim().is_empty() =>
+                    Ok(Value::Str(t.trim().into())),
+                _ => Err(format!(
+                    "{label}的引脚/端口/编号不合法：{}", value.display())),
+            },
+            'm' => match &value {
+                Value::Str(t) => Self::hw_normalize_mode(t)
+                    .map(|m| Value::Str(m.into()))
+                    .ok_or_else(|| format!(
+                        "{label}的模式须为 输入/输出/上拉输入/下拉输入，实际 {t}")),
+                _ => Err(format!("{label}的模式不合法：{}", value.display())),
+            },
+            'g' => match &value {
+                Value::Str(t) => Self::hw_normalize_trigger(t)
+                    .map(|g| Value::Str(g.into()))
+                    .ok_or_else(|| format!(
+                        "{label}的触发须为 上升沿/下降沿/双边沿/高电平/低电平，实际 {t}")),
+                _ => Err(format!("{label}的触发不合法：{}", value.display())),
+            },
+            'l' => match &value {
+                Value::Bool(b) => Ok(Value::Num(if *b { 1.0 } else { 0.0 })),
+                Value::Num(n) if *n == 0.0 || *n == 1.0 =>
+                    Ok(Value::Num(*n)),
+                Value::Str(t) => Self::hw_normalize_level(t)
+                    .map(Value::Num)
+                    .ok_or_else(|| format!(
+                        "{label}的电平须为 高/低 或 1/0，实际 {t}")),
+                _ => Err(format!("{label}的电平不合法：{}", value.display())),
+            },
+            'n' => match &value {
+                Value::Num(n) if n.is_finite() => Ok(Value::Num(*n)),
+                Value::Str(t) => t.trim().parse::<f64>().ok()
+                    .filter(|n| n.is_finite()).map(Value::Num)
+                    .ok_or_else(|| format!(
+                        "{label}的参数不是数值：{}", value.display())),
+                _ => Err(format!(
+                    "{label}的参数不是数值：{}", value.display())),
+            },
+            'i' => int_in(&value, 1.0, 10_000_000.0, "参数"),
+            'b' | 'd' => int_in(&value, 0.0, 255.0, "字节"),
+            'a' => int_in(&value, 0.0, 127.0, "I2C地址"),
+            't' => match &value {
+                Value::None => Err(format!("{label}的数据为空值")),
+                _ => Ok(Value::Str(value.display())),
+            },
+            _ => Ok(value),
+        }
+    }
+    fn hw_eval(&self, vars: &mut HashMap<String, Value>,
+               out: &mut Vec<String>,
+               modules: &HashMap<String, Block>, depth: usize)
+        -> Result<Value, String> {
+        let (_, spec) = self.hw_spec()
+            .ok_or_else(|| format!("未知硬件积木 {}", self.kind))?;
+        let mut values: Vec<Value> = Vec::new();
+        if let Some(e) = &self.input {
+            let v = e.eval_expr(vars, out, modules, depth)?;
+            match v {
+                Value::Tuple(items) | Value::List(items)
+                | Value::Set(items) => values = items,
+                single => values.push(single),
+            }
+        } else if !spec.is_empty() {
+            let text = if self.shape() == Shape::Expr {
+                &self.left_text
+            } else { &self.value };
+            let raw = split_args(text);
+            for (i, code) in spec.chars().enumerate() {
+                match raw.get(i) {
+                    Some(v) => values.push(
+                        self.hw_eval_raw(v, code, vars, out, modules, depth)?),
+                    None => break,
+                }
+            }
+            for extra in raw.iter().skip(spec.len()) {
+                values.push(self.hw_eval_raw(
+                    extra, 'n', vars, out, modules, depth)?);
+            }
+        }
+        if values.len() != spec.len() {
+            return Err(format!("{}参数应为 {} 个（逗号分隔），实际 {} 个",
+                               self.prefix_label(), spec.len(),
+                               values.len()));
+        }
+        let mut args: Vec<Value> = Vec::new();
+        for (v, code) in values.into_iter().zip(spec.chars()) {
+            args.push(self.hw_normalize_value(v, code)?);
+        }
+        let key = args.first().map(|v| v.display()).unwrap_or_default();
+        let num = |i: usize| args.get(i).and_then(|v| v.as_num())
+            .unwrap_or(0.0);
+        let now_ms = || std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
+        // 试运行模拟状态：只记在本轮 vars 的 __hw_ 隐藏键里，非真机动作
+        match self.kind.as_str() {
+            "hw_pin_mode" => {
+                vars.insert(format!("__hw_pin_{key}_mode"), args[1].clone());
+                Ok(Value::None)
+            }
+            "hw_digital_write" => {
+                vars.insert(format!("__hw_pin_{key}_level"), args[1].clone());
+                Ok(Value::None)
+            }
+            "hw_pin_toggle" => {
+                let cur = vars.get(&format!("__hw_pin_{key}_level"))
+                    .and_then(|v| v.as_num()).unwrap_or(0.0);
+                vars.insert(format!("__hw_pin_{key}_level"),
+                            Value::Num(if cur == 0.0 { 1.0 } else { 0.0 }));
+                Ok(Value::None)
+            }
+            "hw_digital_read" => Ok(Value::Bool(
+                vars.get(&format!("__hw_pin_{key}_level"))
+                    .and_then(|v| v.as_num()).unwrap_or(0.0) != 0.0)),
+            "hw_analog_read" => Ok(Value::Num(
+                vars.get(&format!("__hw_adc_{key}"))
+                    .and_then(|v| v.as_num()).unwrap_or(0.0))),
+            "hw_pwm_write" => {
+                if !(0.0..=100.0).contains(&num(1)) {
+                    return Err(format!(
+                        "PWM占空比须为 0 到 100，实际 {}", num(1)));
+                }
+                vars.insert(format!("__hw_pin_{key}_pwm"), args[1].clone());
+                Ok(Value::None)
+            }
+            "hw_pwm_frequency" => {
+                vars.insert(format!("__hw_pin_{key}_pwm_hz"),
+                            args[1].clone());
+                Ok(Value::None)
+            }
+            "hw_serial_init" => {
+                vars.insert(format!("__hw_serial_{key}_baud"),
+                            args[1].clone());
+                vars.entry(format!("__hw_serial_{key}_queue"))
+                    .or_insert_with(|| Value::Str(String::new()));
+                Ok(Value::None)
+            }
+            "hw_serial_write" => {
+                let qkey = format!("__hw_serial_{key}_queue");
+                let old = vars.get(&qkey).map(|v| v.display())
+                    .unwrap_or_default();
+                vars.insert(qkey, Value::Str(
+                    format!("{old}{}", args[1].display())));
+                Ok(Value::None)
+            }
+            "hw_serial_available" => Ok(Value::Num(
+                vars.get(&format!("__hw_serial_{key}_queue"))
+                    .map(|v| v.display().chars().count() as f64)
+                    .unwrap_or(0.0))),
+            "hw_serial_read" => {
+                let qkey = format!("__hw_serial_{key}_queue");
+                let old = vars.get(&qkey).map(|v| v.display())
+                    .unwrap_or_default();
+                vars.insert(qkey, Value::Str(String::new()));
+                Ok(Value::Str(old))
+            }
+            "hw_i2c_init" => {
+                vars.insert(format!("__hw_i2c_{key}_hz"), args[1].clone());
+                Ok(Value::None)
+            }
+            "hw_i2c_write" => {
+                vars.insert(format!("__hw_i2c_{key}_{}_{}",
+                                    num(1), num(2)), args[3].clone());
+                let akey = format!("__hw_i2c_{key}_addrs");
+                let mut addrs = match vars.get(&akey) {
+                    Some(Value::List(items)) => items.clone(),
+                    _ => Vec::new(),
+                };
+                if !addrs.contains(&args[1]) { addrs.push(args[1].clone()); }
+                vars.insert(akey, Value::List(addrs));
+                Ok(Value::None)
+            }
+            "hw_i2c_read" => Ok(Value::Num(
+                vars.get(&format!("__hw_i2c_{key}_{}_{}", num(1), num(2)))
+                    .and_then(|v| v.as_num()).unwrap_or(0.0))),
+            "hw_i2c_scan" => Ok(vars.get(&format!("__hw_i2c_{key}_addrs"))
+                .cloned().unwrap_or_else(|| Value::List(Vec::new()))),
+            "hw_spi_init" => {
+                vars.insert(format!("__hw_spi_{key}_hz"), args[1].clone());
+                Ok(Value::None)
+            }
+            "hw_spi_write" => {
+                vars.insert(format!("__hw_spi_{key}_tx"), args[1].clone());
+                Ok(Value::None)
+            }
+            // SPI 传输模拟接收字节固定 0（非真机数据）
+            "hw_spi_transfer" => {
+                vars.insert(format!("__hw_spi_{key}_tx"), args[1].clone());
+                Ok(Value::Num(0.0))
+            }
+            "hw_delay_ms" | "hw_delay_us" => {
+                if num(0) < 0.0 {
+                    return Err(format!("延时不能为负数，实际 {}", num(0)));
+                }
+                Ok(Value::None)
+            }
+            "hw_interrupt_enable" => {
+                vars.insert(format!("__hw_irq_{key}_trigger"),
+                            args[1].clone());
+                vars.insert(format!("__hw_irq_{key}_flag"),
+                            Value::Bool(false));
+                Ok(Value::None)
+            }
+            "hw_interrupt_disable" => {
+                vars.remove(&format!("__hw_irq_{key}_trigger"));
+                vars.remove(&format!("__hw_irq_{key}_flag"));
+                Ok(Value::None)
+            }
+            "hw_interrupt_triggered" => Ok(Value::Bool(matches!(
+                vars.get(&format!("__hw_irq_{key}_flag")),
+                Some(Value::Bool(true))))),
+            "hw_interrupt_clear" => {
+                vars.insert(format!("__hw_irq_{key}_flag"),
+                            Value::Bool(false));
+                Ok(Value::None)
+            }
+            "hw_timer_start" => {
+                vars.insert(format!("__hw_timer_{key}_period"),
+                            args[1].clone());
+                vars.insert(format!("__hw_timer_{key}_start"),
+                            Value::Num(now_ms()));
+                Ok(Value::None)
+            }
+            "hw_timer_stop" => {
+                vars.remove(&format!("__hw_timer_{key}_start"));
+                Ok(Value::None)
+            }
+            "hw_timer_read" => Ok(Value::Num(
+                vars.get(&format!("__hw_timer_{key}_start"))
+                    .and_then(|v| v.as_num())
+                    .map(|start| (now_ms() - start).max(0.0))
+                    .unwrap_or(0.0))),
+            "hw_millis" | "hw_micros" => {
+                let start = vars.entry("__hw_trial_start_ms".into())
+                    .or_insert_with(|| Value::Num(now_ms()))
+                    .as_num().unwrap_or_else(now_ms);
+                let elapsed = (now_ms() - start).max(0.0);
+                Ok(Value::Num(if self.kind == "hw_micros" {
+                    elapsed * 1000.0
+                } else { elapsed }))
+            }
+            _ => Err(format!("未知硬件积木 {}", self.kind)),
+        }
+    }
     fn expr_code(&self) -> String {
+        if let Some(code) = self.hw_code() { return code; }
         if let Some(def) = ext_block_def(&self.kind) {
             let v = self.value.trim();
             return def.code.replace("{param}",
@@ -914,6 +1407,8 @@ impl Block {
             _ => {
                 let p = self.param();
                 let line = match self.kind.as_str() {
+                    _ if self.hw_spec().is_some() =>
+                        self.hw_code().unwrap_or_default(),
                     "motor_forward" => format!("car.forward({p})"),
                     "motor_backward" => format!("car.backward({p})"),
                     "motor_turn_left" => format!("car.turn_left({p})"),
@@ -1063,6 +1558,9 @@ impl Block {
     fn eval_expr(&self, vars: &mut HashMap<String, Value>, out: &mut Vec<String>,
                  modules: &HashMap<String, Block>, depth: usize)
         -> Result<Value, String> {
+        if self.hw_spec().is_some() {
+            return self.hw_eval(vars, out, modules, depth);
+        }
         if let Some(def) = ext_block_def(&self.kind) {
             return match def.sim {
                 Some(v) if def.bool_expr => Ok(Value::Bool(v != 0.0)),
@@ -2422,7 +2920,25 @@ impl Block {
                 py_method_eval(&self.value, base, args)
             }
             "text" => Ok(Value::Str(self.value.clone())),
-            "input" => Err("试运行无交互输入：输入块只能在真机/终端运行时填写".into()),
+            "input" => {
+                let prompt = self.value.clone();
+                let reply = TRIAL_IO.with(|io| {
+                    let mut io = io.borrow_mut();
+                    let (tx, rx) = io.as_mut()?;
+                    tx.send(TrialEvent::Input {
+                        prompt: prompt.clone(), output: out.clone(),
+                    }).ok()?;
+                    rx.recv().ok()
+                });
+                match reply {
+                    Some(Some(text)) => {
+                        out.push(format!("{prompt}{text}"));
+                        Ok(Value::Str(text))
+                    }
+                    Some(None) => Err("试运行已取消输入".into()),
+                    None => Err("试运行输入通道已关闭".into()),
+                }
+            }
             "module_call_expr" => {
                 let args = self.eval_call_args(vars, out, modules, depth)?;
                 call_module(self.var(), args, vars, out, modules, depth)
@@ -3050,6 +3566,14 @@ impl Block {
                 Flow::Normal
             }
             "motor_stop" | "comment" | "program_start" => Flow::Normal,
+            _ if self.hw_spec().is_some() => {
+                // 通用硬件语句试运行为模拟状态执行：真校验参数并维护
+                // 模拟引脚/串口/I2C 状态，不装样子输出动作（提示见试运行头）
+                if let Err(e) = self.hw_eval(vars, out, modules, depth) {
+                    out.push(format!("错误：{e}"));
+                }
+                Flow::Normal
+            }
             _ if ext_block_def(&self.kind).is_some() => {
                 // 扩展语句试运行为模拟执行：只校验参数真报错，不装样子输出动作
                 if self.has_param() {
@@ -5108,7 +5632,52 @@ fn categories_lang(en: bool) -> Vec<Category> {
     let m = [10,132,255]; let s = [100,210,255]; let l = [255,159,10];
     let r = [94,92,230]; let g = [48,209,88]; let d = [175,82,222];
     vec![
-        Category { name: t("硬件", "Hardware").into(), colour: m, sections: vec![] },
+        // 硬件：不同开发板通用基础（引脚/串口/I2C/SPI/延时/中断/定时器）；
+        // 板级专属功能以后靠外部导入开发板扩展添加，不写死在这里。
+        // 多参数在单个槽里逗号分隔，如 设置引脚模式【13, 输出】，默认空填。
+        Category { name: t("硬件", "Hardware").into(), colour: m, sections: vec![
+            Section { title: t("引脚", "Pins").into(), blocks: vec![
+                Block::new("hw_pin_mode", t("设置引脚模式 引脚,模式", "pin mode pin,mode"), m, ""),
+                Block::new("hw_digital_write", t("数字写 引脚,电平", "digital write pin,level"), m, ""),
+                Block::new("hw_pin_toggle", t("翻转引脚 引脚", "toggle pin"), m, ""),
+                Block::new("hw_digital_read", t("数字读 引脚", "digital read pin"), m, ""),
+                Block::new("hw_analog_read", t("模拟读 引脚", "analog read pin"), m, ""),
+                Block::new("hw_pwm_write", t("PWM输出 引脚,占空比", "PWM write pin,duty"), m, ""),
+                Block::new("hw_pwm_frequency", t("设置PWM频率 引脚,频率", "PWM frequency pin,Hz"), m, ""),
+            ]},
+            Section { title: t("串口", "Serial").into(), blocks: vec![
+                Block::new("hw_serial_init", t("串口初始化 端口,波特率", "serial init port,baud"), m, ""),
+                Block::new("hw_serial_write", t("串口发送 端口,数据", "serial write port,data"), m, ""),
+                Block::new("hw_serial_available", t("串口可用字节 端口", "serial available port"), m, ""),
+                Block::new("hw_serial_read", t("串口读取 端口", "serial read port"), m, ""),
+            ]},
+            Section { title: "I2C".into(), blocks: vec![
+                Block::new("hw_i2c_init", t("I2C初始化 总线,频率", "I2C init bus,Hz"), m, ""),
+                Block::new("hw_i2c_write", t("I2C写寄存器 总线,地址,寄存器,值", "I2C write bus,addr,reg,value"), m, ""),
+                Block::new("hw_i2c_read", t("I2C读寄存器 总线,地址,寄存器", "I2C read bus,addr,reg"), m, ""),
+                Block::new("hw_i2c_scan", t("I2C扫描 总线", "I2C scan bus"), m, ""),
+            ]},
+            Section { title: "SPI".into(), blocks: vec![
+                Block::new("hw_spi_init", t("SPI初始化 总线,频率", "SPI init bus,Hz"), m, ""),
+                Block::new("hw_spi_write", t("SPI发送 总线,数据", "SPI write bus,data"), m, ""),
+                Block::new("hw_spi_transfer", t("SPI传输 总线,数据", "SPI transfer bus,data"), m, ""),
+            ]},
+            Section { title: t("延时与定时器", "Delay & timers").into(), blocks: vec![
+                Block::new("hw_delay_ms", t("延时", "delay"), m, ""),
+                Block::new("hw_delay_us", t("延时", "delay"), m, ""),
+                Block::new("hw_millis", t("运行时间毫秒", "millis"), m, ""),
+                Block::new("hw_micros", t("运行时间微秒", "micros"), m, ""),
+                Block::new("hw_timer_start", t("启动定时器 编号,周期毫秒", "start timer id,period ms"), m, ""),
+                Block::new("hw_timer_stop", t("停止定时器 编号", "stop timer id"), m, ""),
+                Block::new("hw_timer_read", t("读取定时器 编号", "read timer id"), m, ""),
+            ]},
+            Section { title: t("中断", "Interrupts").into(), blocks: vec![
+                Block::new("hw_interrupt_enable", t("启用引脚中断 引脚,触发", "enable interrupt pin,trigger"), m, ""),
+                Block::new("hw_interrupt_disable", t("禁用引脚中断 引脚", "disable interrupt pin"), m, ""),
+                Block::new("hw_interrupt_triggered", t("引脚中断已触发 引脚", "interrupt triggered pin"), m, ""),
+                Block::new("hw_interrupt_clear", t("清除中断标志 引脚", "clear interrupt pin"), m, ""),
+            ]},
+        ]},
         Category { name: t("感知", "Sensing").into(), colour: s, sections: vec![] },
         Category { name: t("逻辑", "Logic").into(), colour: l, sections: vec![
             Section { title: t("程序入口", "Program").into(), blocks: vec![
@@ -5594,6 +6163,16 @@ fn ext_kinds_in_canvas(canvas: &[Block]) -> Vec<String> {
     out
 }
 
+/// 画布（含嵌套/嵌入）是否用到通用硬件积木：生成代码加 hw 占位说明、
+/// 试运行加模拟提示的依据
+fn block_has_hw(block: &Block) -> bool {
+    block.kind.starts_with("hw_")
+        || [&block.next, &block.body, &block.body2,
+            &block.input, &block.input2]
+            .iter().any(|c| c.as_ref().map(|b| block_has_hw(b))
+                           .unwrap_or(false))
+}
+
 
 /// 模块面板拖动区判定：标题栏（除关闭按钮）/空白区/左缘，
 /// 控件区不在内，不抢按钮、输入框、列表滚动。
@@ -5628,15 +6207,23 @@ fn ext_panel_resize_dirs(pointer: egui::Pos2, rect: egui::Rect) -> u8 {
 /// 故只有下边最明显）。边框 = 起始边 + 总位移，与鼠标抓取偏移恒定。
 fn ext_panel_resized_rect(start: egui::Rect, dirs: u8,
                           delta: egui::Vec2) -> egui::Rect {
+    panel_resized_rect(start, dirs, delta, egui::vec2(560.0, 420.0))
+}
+
+/// 同上，通用版：串口监视等小面板传自己的最小尺寸，
+/// 缩放算法与模块面板完全一致（边框跟鼠标、不被屏幕封顶）。
+fn panel_resized_rect(start: egui::Rect, dirs: u8,
+                      delta: egui::Vec2, min_size: egui::Vec2)
+                      -> egui::Rect {
     let (mut min, mut max) = (start.min, start.max);
     if dirs & 1 != 0 { min.x = (start.left() + delta.x)
-        .min(start.right() - 560.0); }
+        .min(start.right() - min_size.x); }
     if dirs & 2 != 0 { max.x = (start.right() + delta.x)
-        .max(start.left() + 560.0); }
+        .max(start.left() + min_size.x); }
     if dirs & 4 != 0 { min.y = (start.top() + delta.y)
-        .min(start.bottom() - 420.0); }
+        .min(start.bottom() - min_size.y); }
     if dirs & 8 != 0 { max.y = (start.bottom() + delta.y)
-        .max(start.top() + 420.0); }
+        .max(start.top() + min_size.y); }
     egui::Rect::from_min_max(min, max)
 }
 
@@ -7460,8 +8047,10 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
         return Ok(Some(b));
     }
     if let Some(rest) = t.strip_prefix("def ") {
+        // 行末冒号已在预处理自动补；此处再兜底容忍缺冒号/中文冒号
         let head = rest.strip_suffix(':')
-            .ok_or_else(|| py_err(no, "def 行末需要冒号"))?.trim();
+            .or_else(|| rest.strip_suffix('：'))
+            .unwrap_or(rest).trim();
         let open = head.find('(')
             .ok_or_else(|| py_err(no, "def 需要括号参数"))?;
         // 返回类型标注 def f(x) -> int: 去掉标注
@@ -8231,6 +8820,21 @@ fn parse_python_to_blocks(code: &str)
     if lines.is_empty() {
         return Err("代码为空：粘贴 Python 代码后再生成".into());
     }
+    // def 冒号容错：行末漏写冒号（或误写中文冒号）时自动补，
+    // 须在缩进归一前补，否则下一行块体不被认作新层级。
+    // 参数里的冒号（类型标注/字典默认值/lambda）不在行末，不受影响；
+    // 文档字符串内容不处理。
+    for line in lines.iter_mut() {
+        let text = line.text.trim().to_string();
+        if text.starts_with("def ")
+            && py_triple_string_content(&text).is_none() {
+            if let Some(head) = text.strip_suffix('：') {
+                line.text = format!("{}:", head.trim_end());
+            } else if !text.ends_with(':') {
+                line.text = format!("{text}:");
+            }
+        }
+    }
     py_normalize_indents(&mut lines);
     if lines[0].indent != 0 {
         return Err(py_err(lines[0].no, "第一行不能缩进"));
@@ -8579,10 +9183,19 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
                     egui::pos2(t.capture.left() - 16.0, t.capture.top() - 20.0),
                     egui::pos2(t.capture.right() + 8.0,
                                t.capture.bottom() + 4.0));
+                // 横向不能用顶边中点锚点进帽子捕获区判定：多层嵌套
+                // 链越宽，顶边中点越靠右，左缘已与帽子对齐时中点仍在
+                // 帽子区外，导致大链吸不上帽子、反过来拖小帽子到大链
+                // 上方却能吸。横向改按实际连接的左缘对齐判定（24px，
+                // 与链尾/插入上方一致，/4 折算到本目标 6px 限额），
+                // 纵向保留压到帽子上的宽捕获。
+                let dy = (zone.top() - anchor.y)
+                    .max(anchor.y - zone.bottom()).max(0.0);
+                let dx = (drag_pos.x - t.capture.left()).abs() / 4.0;
                 (6.0, 2.0,
                  egui::pos2(t.rect.min.x + drag.chain_width() / 2.0,
                             t.rect.min.y + 8.0),
-                 Some(zone_dist(zone)))
+                 Some(dx.max(dy)))
             }
             SnapKind::AdoptInput => {
                 // 语句自上而下压到独立表达式上：表达式收进语句参数槽
@@ -9895,6 +10508,22 @@ fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut TexCache,
 
 /// 积木搜索别名：学生常用说法/英文名，补充标签本身没有的词
 fn block_search_alias(kind: &str) -> &'static str {
+    if kind.starts_with("hw_pin") || kind.starts_with("hw_digital")
+        || kind.starts_with("hw_analog") || kind.starts_with("hw_pwm") {
+        return "硬件 引脚 高电平 低电平 输入 输出 上拉 下拉 模拟 PWM 占空比 pin gpio adc";
+    }
+    if kind.starts_with("hw_serial") {
+        return "硬件 串口 通信 波特率 发送 接收 serial uart";
+    }
+    if kind.starts_with("hw_i2c") { return "硬件 I2C 总线 地址 寄存器 扫描"; }
+    if kind.starts_with("hw_spi") { return "硬件 SPI 总线 传输 片选"; }
+    if kind.starts_with("hw_delay") || kind.starts_with("hw_millis")
+        || kind.starts_with("hw_micros") || kind.starts_with("hw_timer") {
+        return "硬件 延时 等待 定时器 毫秒 微秒 delay timer millis";
+    }
+    if kind.starts_with("hw_interrupt") {
+        return "硬件 中断 触发 上升沿 下降沿 interrupt irq";
+    }
     if kind.starts_with("ext_led") { return "LED 灯 光 亮度 闪烁"; }
     if kind.starts_with("ext_buzzer") { return "蜂鸣器 音乐 音符 旋律 声音"; }
     if kind.starts_with("ext_motor") { return "电机 马达 转动 编码器"; }
@@ -10250,9 +10879,20 @@ fn version_newer(latest: &str, current: &str) -> bool {
     false
 }
 enum UpdateEvent {
-    Available { url: String, size: u64 },
+    Available { tag: String, url: String, size: u64 },
+    Progress(u8),
     ReadyToRestart(std::path::PathBuf),
-    Done,
+    UpToDate,
+    Failed(&'static str, &'static str),
+}
+#[derive(Clone)]
+enum UpdateStatus {
+    Checking,
+    UpToDate,
+    Found(String),
+    Downloading(u8),
+    Restarting,
+    Failed(&'static str, &'static str),
 }
 fn check_latest_version() -> UpdateEvent {
     let url = "https://api.github.com/repos/xu020301/robot-blocks/releases/latest";
@@ -10281,22 +10921,31 @@ fn check_latest_version() -> UpdateEvent {
                                         .unwrap_or(false))));
                         match asset {
                             Some(a) => UpdateEvent::Available {
+                                tag: tag.clone(),
                                 url: a.get("browser_download_url")
                                     .and_then(|u| u.as_str())
                                     .unwrap_or("").to_string(),
                                 size: a.get("size")
                                     .and_then(|n| n.as_u64()).unwrap_or(0),
                             },
-                            None => UpdateEvent::Done,
+                            None => UpdateEvent::Failed(
+                                "检测失败：新版本没有可下载的程序",
+                                "Check failed: no downloadable program in the new release"),
                         }
                     }
-                    Some(_) => UpdateEvent::Done,
-                    None => UpdateEvent::Done,
+                    Some(_) => UpdateEvent::UpToDate,
+                    None => UpdateEvent::Failed(
+                        "检测失败：无法读取版本信息",
+                        "Check failed: could not read version information"),
                 }
             }
-            Err(_) => UpdateEvent::Done,
+            Err(_) => UpdateEvent::Failed(
+                "检测失败：无法读取版本信息",
+                "Check failed: could not read version information"),
         },
-        Err(_) => UpdateEvent::Done,
+        Err(_) => UpdateEvent::Failed(
+            "检测失败：无法连接更新服务器",
+            "Check failed: could not connect to the update server"),
     }
 }
 /// 更新包下载到系统临时目录，不落在 exe 旁（桌面不留 .new）。
@@ -10317,29 +10966,45 @@ fn download_update(url: &str, size: u64,
         .timeout(std::time::Duration::from_secs(600))
         .call() {
         Ok(r) => r,
-        Err(_) => { let _ = tx.send(UpdateEvent::Done); return; }
+        Err(_) => { let _ = tx.send(UpdateEvent::Failed(
+            "下载更新失败：无法连接更新服务器",
+            "Download failed: could not connect to the update server")); return; }
     };
     let mut reader = resp.into_reader();
     let mut file = match std::fs::File::create(&tmp) {
         Ok(f) => f,
-        Err(_) => { let _ = tx.send(UpdateEvent::Done); return; }
+        Err(_) => { let _ = tx.send(UpdateEvent::Failed(
+            "下载更新失败：无法创建临时文件",
+            "Download failed: could not create a temporary file")); return; }
     };
     let mut buf = [0u8; 65536];
     let mut done = 0u64;
+    let mut last_pct = 0u8;
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 if file.write_all(&buf[..n]).is_err() {
                     let _ = std::fs::remove_file(&tmp);
-                    let _ = tx.send(UpdateEvent::Done);
+                    let _ = tx.send(UpdateEvent::Failed(
+                        "下载更新失败：无法写入临时文件",
+                        "Download failed: could not write the temporary file"));
                     return;
                 }
                 done += n as u64;
+                if size > 0 {
+                    let pct = ((done.saturating_mul(100) / size).min(100)) as u8;
+                    if pct != last_pct {
+                        last_pct = pct;
+                        let _ = tx.send(UpdateEvent::Progress(pct));
+                    }
+                }
             }
             Err(_) => {
                 let _ = std::fs::remove_file(&tmp);
-                let _ = tx.send(UpdateEvent::Done);
+                let _ = tx.send(UpdateEvent::Failed(
+                    "下载更新失败：连接中断",
+                    "Download failed: connection interrupted"));
                 return;
             }
         }
@@ -10347,12 +11012,16 @@ fn download_update(url: &str, size: u64,
     if file.flush().is_err() {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
-        let _ = tx.send(UpdateEvent::Done); return;
+        let _ = tx.send(UpdateEvent::Failed(
+            "下载更新失败：无法写入临时文件",
+            "Download failed: could not write the temporary file")); return;
     }
     drop(file);
     if size > 0 && done != size {
         let _ = std::fs::remove_file(&tmp);
-        let _ = tx.send(UpdateEvent::Done);
+        let _ = tx.send(UpdateEvent::Failed(
+            "下载更新失败：文件不完整",
+            "Download failed: incomplete file"));
         return;
     }
     let head_ok = std::fs::read(&tmp)
@@ -10360,7 +11029,9 @@ fn download_update(url: &str, size: u64,
         .unwrap_or(false);
     if !head_ok {
         let _ = std::fs::remove_file(&tmp);
-        let _ = tx.send(UpdateEvent::Done);
+        let _ = tx.send(UpdateEvent::Failed(
+            "下载更新失败：文件无效",
+            "Download failed: invalid file"));
         return;
     }
     let _ = tx.send(UpdateEvent::ReadyToRestart(tmp));
@@ -10540,9 +11211,9 @@ const FAQ: &[Faq] = &[
     Faq { title: "目标语言", core: &["micropython", "python区别", "目标语言"],
         keys: &["代码", "区别"],
         answer: "设置里可以切换生成 Python 还是 MicroPython，点右侧「查看代码」打开独立面板会跟着变。积木逻辑一样，区别主要在导入库的写法，MicroPython 是给开发板用的精简版。" },
-    Faq { title: "硬件感知为空", core: &["硬件分类", "感知分类", "为什么是空", "暂无功能"],
-        keys: &["硬件", "感知"],
-        answer: "「硬件」「感知」分类先留空，等开发板模块开通后，电机、传感器等积木会从模块面板导入进来。现在可以用已开通的功能扩展先练逻辑。" },
+    Faq { title: "硬件通用积木", core: &["硬件分类", "引脚", "高电平", "低电平", "pwm", "i2c", "spi", "中断", "定时器"],
+        keys: &["硬件", "开发板", "串口", "延时"],
+        answer: "「硬件」分类是不同开发板通用的基础积木：引脚模式/数字读写/模拟读/PWM、串口、I2C、SPI、延时、中断、定时器。多参数在框里用逗号分隔，如设置引脚模式填「13, 输出」。生成代码走 hw.* 通用接口占位，试运行是模拟状态（非真机）；板级专属功能以后靠外部导入开发板添加。" },
     Faq { title: "跳出与继续", core: &["跳出循环", "跳出", "break", "continue"],
         keys: &["继续", "循环"],
         answer: "「跳出循环」立刻结束当前循环；「继续」跳过这一轮剩下的积木，直接进入下一轮。两个都只能放在循环里面。" },
@@ -10602,7 +11273,7 @@ const FAQ: &[Faq] = &[
         answer: "文本积木在数学/数据分类：连接把两段拼起来，文本长度数字符个数，文本字符取第几个字，包含判断有没有某段文字。" },
     Faq { title: "输入积木", core: &["输入积木", "input"],
         keys: &["输入", "键盘"],
-        answer: "「输入」积木运行时让用户打字输入。试运行没有交互输入，会明确报错；它主要给真机/终端运行用，练习时先用变量赋值代替。" },
+        answer: "「输入」积木运行时让用户打字输入。试运行时会弹出输入框，填好点确定（或回车）就继续执行，取消则停止试运行；循环里多次输入会逐个弹窗。" },
     Faq { title: "模块与返回", core: &["模块", "函数", "自定义积木", "返回", "调用"],
         keys: &["定义", "打包", "参数"],
         answer: "把一组积木打包成模块：先在「模块」分类建模块，用「定义」腔装积木，之后「调用」就能重复用。定义和「程序开始」同属帽子类型、独立放画布，不用接进主链；调用接在程序开始下方。定义里放「返回」积木，调用表达式就能拿到结果值。" },
@@ -10677,7 +11348,7 @@ fn match_faq(prompt: &str) -> Option<&'static Faq> {
 /// 悬浮助手只识别终端输出：用户问输出/报错/结果时，
 /// 先拿最近终端输出去 FAQ 库里匹配对应条目（如空值/死循环），
 /// 命中本地直答；未命中才把终端输出（不带积木代码）发给 AI 得出结果。
-fn match_faq_terminal(prompt: &str, output: &[String])
+fn match_faq_terminal(prompt: &str, output: &[OutputLine])
     -> Option<&'static Faq> {
     const ASK_TERMINAL: &[&str] = &["终端", "输出", "报错", "错误",
         "结果", "看看", "分析", "什么意思", "为什么", "怎么回事",
@@ -10687,7 +11358,7 @@ fn match_faq_terminal(prompt: &str, output: &[String])
     }
     let recent = output.iter().rev().take(12)
         .collect::<Vec<_>>().into_iter().rev()
-        .map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
+        .map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
     let q = normalize_faq_text(&recent);
     if q.is_empty() { return None; }
     faq_score_match(&q)
@@ -11362,11 +12033,48 @@ fn block_over_function_area(block: egui::Rect, canvas_rect: egui::Rect) -> bool 
         && block.top() < canvas_rect.bottom()
 }
 
+/// 输出行：报错行标红显眼，正常行保持默认色。
+/// 试运行/保存/打开等内部报错以「错误：」开头自动识别；
+/// 终端系统命令的 stderr 整段强制标红（见 OutputLine::error），
+/// stdout 与普通提示不标，渲染时不设颜色即默认色。
+#[derive(Clone)]
+struct OutputLine {
+    text: String,
+    error: bool,
+}
+impl OutputLine {
+    fn new(text: String) -> Self {
+        let error = output_text_is_error(&text);
+        Self { text, error }
+    }
+    /// 已知是报错的行（终端 stderr）直接标红，不看文本长相
+    fn error(text: String) -> Self {
+        Self { text, error: true }
+    }
+}
+impl From<String> for OutputLine {
+    fn from(text: String) -> Self { Self::new(text) }
+}
+fn output_text_is_error(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("错误") || t.starts_with("执行失败")
+        || t.starts_with("Error:") || t.starts_with("error:")
+}
+/// 输出行渲染：报错红色加粗，正常不设颜色（默认色）
+fn output_label(line: &OutputLine) -> egui::Label {
+    if line.error {
+        egui::Label::new(egui::RichText::new(&line.text)
+            .color(egui::Color32::from_rgb(255, 59, 48)).strong())
+    } else {
+        egui::Label::new(&line.text)
+    }
+}
+
 struct App {
     cats: Vec<Category>,
     selected_cat: Option<usize>,
     canvas: Vec<Block>,
-    output: Vec<String>,
+    output: Vec<OutputLine>,
     dark: bool,
     lang_en: bool, // 界面语言：false 中文 / true English（小地球切换）
     // 快照含画布+变量+模块：只存画布时撤销恢复不了删掉的变量/模块
@@ -11435,13 +12143,34 @@ struct App {
     serial_ports: Vec<String>,
     serial_selected: String,
     serial_baud: u32,
+    // 波特率悬浮子菜单：悬停展开，安全三角内移动不收起，
+    // 离开安全区后延迟收起（防斜向移动到子菜单时中途消失）
+    serial_baud_hover_open: bool,
+    serial_baud_close_at: f64, // 收起截止时间（ctx time），0=未计时
+    serial_baud_last_seen: f64, // 上次串口菜单绘制时间，菜单关过则重置
+    serial_baud_last_pointer: Option<egui::Pos2>, // 安全三角顶点
+    serial_baud_submenu_rect: Option<egui::Rect>,
     serial_conn: Option<Box<dyn serialport::SerialPort>>,
+    serial_connected_port: String, // 实际连接的端口（断开后保留作状态显示）
+    serial_last_check: f64, // 上次枚举端口查断开的时间（ctx time）
+    serial_missing_checks: u8, // 连续枚举不到已连接端口的次数，防瞬时枚举抖动误断
     serial_log: Vec<String>,
+    serial_partial: String, // 未收到换行的半行（跨读包拼接，不提前断行）
+    serial_rx_pending: Vec<u8>, // 跨读包被截断的多字节 UTF-8 尾巴
+    serial_skip_lf: bool, // 上一包以 \r 结尾，吞掉下一包开头的 \n 防多空行
     serial_send: String,
     serial_msg: String,
     show_serial_monitor: bool, // 串口监视窗口开关（可关，串口菜单可重开）
     serial_monitor_rect: Option<egui::Rect>,
     serial_monitor_just_opened: bool, // 打开当帧跳过点外关闭，防菜单点击同帧误关
+    // 串口监视与模块面板同一套自管拖动/八向缩放（原生 Window 缩放
+    // 与内容固定高脱节：放大日志区不长、滑动条不贴右缘）
+    serial_monitor_pos: Option<egui::Pos2>,
+    serial_monitor_drag: Option<egui::Vec2>,
+    serial_monitor_size: egui::Vec2,
+    serial_monitor_chrome: egui::Vec2,
+    serial_monitor_resize: Option<(u8, egui::Pos2, egui::Rect)>,
+    serial_monitor_blank: Vec<egui::Rect>,
     auto_update: bool,
     extensions: Vec<Extension>,       // 全部可用扩展（内置 + 以后外部 JSON）
     enabled_extensions: Vec<String>,  // 已启用扩展 id（持久化 settings）
@@ -11468,7 +12197,15 @@ struct App {
     ai_blocks_rx: Option<std::sync::mpsc::Receiver<Result<AiReply, String>>>,
     ai_blocks_pending_cache_key: Option<String>,
     ai_blocks_input_tokens: usize,
+    trial_rx: Option<std::sync::mpsc::Receiver<TrialEvent>>,
+    trial_reply_tx: Option<std::sync::mpsc::Sender<Option<String>>>,
+    trial_prompt: Option<String>, // 试运行等待输入的提示（弹窗）
+    trial_input_text: String,
+    trial_input_focus: bool,
+    trial_output_base: Vec<OutputLine>, // 本次试运行前的输出，事件快照拼在其后
     update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
+    update_status: Option<UpdateStatus>, // 仅手动检测更新时显示
+    update_manual: bool,
     show_ai_assistant: bool,       // 右下角悬浮 AI 助手面板
     ai_input: String,
     ai_messages: Vec<(bool, String)>, // (是否用户, 内容)
@@ -11507,6 +12244,109 @@ struct InlineEdit {
     focused: bool,
 }
 
+/// 已连接端口是否还在系统枚举里（设备拔掉后会消失）
+fn serial_port_present(ports: &[String], connected: &str) -> bool {
+    !connected.is_empty() && ports.iter().any(|p| p == connected)
+}
+
+/// 串口读超时/无数据不是断开；其余读错误（设备移除等）才判定断开
+fn serial_read_is_timeout(kind: std::io::ErrorKind) -> bool {
+    matches!(kind, std::io::ErrorKind::TimedOut
+        | std::io::ErrorKind::WouldBlock
+        | std::io::ErrorKind::Interrupted)
+}
+
+/// 把一包串口字节并入日志：此前每包直接 lines()，一行被拆到
+/// 两包就断成两行、空行被丢、\r\n 跨包多出空行、多字节中文
+/// 被截断成乱码。现半行留在 partial 等换行才入日志，空行保留，
+/// \r / \n / \r\n 都只算一次换行，截断的 UTF-8 尾巴留到下一包。
+fn serial_append_chunk(log: &mut Vec<String>, partial: &mut String,
+                       pending: &mut Vec<u8>, skip_lf: &mut bool,
+                       bytes: &[u8]) {
+    pending.extend_from_slice(bytes);
+    // 只解码完整 UTF-8 前缀，不完整的尾巴留 pending；
+    // 真正的非法字节用替换符并跳过，防卡死后续数据
+    let mut text = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(t) => { text.push_str(t); pending.clear(); break; }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                text.push_str(unsafe {
+                    std::str::from_utf8_unchecked(&pending[..valid]) });
+                match e.error_len() {
+                    Some(n) => {
+                        text.push('\u{fffd}');
+                        pending.drain(..valid + n);
+                    }
+                    None => { pending.drain(..valid); break; }
+                }
+            }
+        }
+    }
+    for ch in text.chars() {
+        match ch {
+            '\n' if *skip_lf => { *skip_lf = false; }
+            '\n' => {
+                log.push(std::mem::take(partial));
+            }
+            '\r' => {
+                log.push(std::mem::take(partial));
+                *skip_lf = true;
+            }
+            _ => {
+                *skip_lf = false;
+                partial.push(ch);
+                // 无换行的长流也不能无限涨：超长半行先入日志，
+                // 显示层自动折行，复制时仍是连续文本段
+                if partial.chars().count() >= 4096 {
+                    log.push(std::mem::take(partial));
+                }
+            }
+        }
+    }
+    if log.len() > 500 {
+        let excess = log.len() - 500;
+        log.drain(..excess);
+    }
+}
+
+/// 监视窗口的整段文本：已完成行 + 未换行的半行，
+/// 一整块交给只读多行文本框，才能跨行拖选复制
+fn serial_log_text(log: &[String], partial: &str) -> String {
+    let mut text = log.join("\n");
+    if !partial.is_empty() {
+        if !text.is_empty() { text.push('\n'); }
+        text.push_str(partial);
+    }
+    text
+}
+
+/// 点是否在三角形内（含边）
+fn point_in_triangle(p: egui::Pos2, a: egui::Pos2,
+                     b: egui::Pos2, c: egui::Pos2) -> bool {
+    let sign = |p1: egui::Pos2, p2: egui::Pos2, p3: egui::Pos2| {
+        (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y)
+    };
+    let d1 = sign(p, a, b);
+    let d2 = sign(p, b, c);
+    let d3 = sign(p, c, a);
+    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(neg && pos)
+}
+
+/// 波特率子菜单安全三角：顶点为指针最后停留在波特率行上的位置，
+/// 底边为子菜单朝向行的一侧（右侧展开取左边缘，左侧展开取右边缘），
+/// 底边上下各外扩 8px。指针斜向移往子菜单时只要还在三角内就不收起。
+fn baud_safe_triangle_contains(pointer: egui::Pos2, apex: egui::Pos2,
+                               submenu: egui::Rect, flipped: bool) -> bool {
+    let edge_x = if flipped { submenu.right() } else { submenu.left() };
+    point_in_triangle(pointer, apex,
+        egui::pos2(edge_x, submenu.top() - 8.0),
+        egui::pos2(edge_x, submenu.bottom() + 8.0))
+}
+
 impl Default for App {
     fn default() -> Self {
         // 启动恢复自动保存
@@ -11529,8 +12369,9 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec![format!("RobotBlocks v{VERSION} 就绪").to_string()];
-        if !restored_msg.is_empty() { output0.push(restored_msg); }
+        let mut output0 = vec![OutputLine::new(
+            format!("RobotBlocks v{VERSION} 就绪"))];
+        if !restored_msg.is_empty() { output0.push(restored_msg.into()); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false, lang_en: lang_en0,
                undo_stack: vec![], redo_stack: vec![], term_input: String::new(), search_query: String::new(), tex_cache: HashMap::new(),
@@ -11559,10 +12400,23 @@ impl Default for App {
                pending_new: false, pending_open: false, pending_hash: 0, target_lang: TargetLang::Python,
                rename_input: String::new(),
                serial_ports: vec![], serial_selected: String::new(),
-               serial_baud: 115200, serial_conn: None, serial_log: vec![],
+               serial_baud: 115200,
+               serial_baud_hover_open: false, serial_baud_close_at: 0.0,
+               serial_baud_last_seen: 0.0, serial_baud_last_pointer: None,
+               serial_baud_submenu_rect: None,
+               serial_conn: None,
+               serial_connected_port: String::new(), serial_last_check: 0.0,
+               serial_missing_checks: 0, serial_log: vec![],
+               serial_partial: String::new(), serial_rx_pending: vec![],
+               serial_skip_lf: false,
                serial_send: String::new(), serial_msg: String::new(),
                show_serial_monitor: true, serial_monitor_rect: None,
                serial_monitor_just_opened: false,
+               serial_monitor_pos: None, serial_monitor_drag: None,
+               serial_monitor_size: egui::vec2(420.0, 380.0),
+               serial_monitor_chrome: egui::vec2(16.0, 16.0),
+               serial_monitor_resize: None,
+               serial_monitor_blank: Vec::new(),
                auto_update: auto_update0,
                extensions: all_extensions(),
                enabled_extensions: enabled_ext0,
@@ -11582,7 +12436,10 @@ impl Default for App {
                ai_blocks_prompt: String::new(),
                ai_blocks_msg: String::new(), ai_blocks_rx: None,
                ai_blocks_pending_cache_key: None, ai_blocks_input_tokens: 0,
-               update_rx: None,
+               trial_rx: None, trial_reply_tx: None, trial_prompt: None,
+               trial_input_text: String::new(), trial_input_focus: false,
+               trial_output_base: Vec::new(),
+               update_rx: None, update_status: None, update_manual: false,
                show_ai_assistant: false,
                ai_input: String::new(),
                ai_messages: Vec::new(),
@@ -11606,7 +12463,7 @@ impl Default for App {
         app.rebuild_cats();
         cleanup_old_exe();
         if app.auto_update {
-            app.start_update_check();
+            app.start_update_check(false);
         }
         app
     }
@@ -11625,10 +12482,14 @@ impl App {
         self.save_all_settings();
         self.output.push(if self.lang_en {
             "Language: English".into()
-        } else { "界面语言：中文".into() });
+        } else { "界面语言：中文".into() }.into());
     }
-    fn start_update_check(&mut self) {
+    fn start_update_check(&mut self, manual: bool) {
         if self.update_rx.is_some() { return; }
+        self.update_manual = manual;
+        self.update_status = if manual {
+            Some(UpdateStatus::Checking)
+        } else { None };
         let (tx, rx) = std::sync::mpsc::channel::<UpdateEvent>();
         self.update_rx = Some(rx);
         std::thread::spawn(move || {
@@ -11655,7 +12516,7 @@ impl App {
             .unwrap_or_else(|| "当前没有选中积木。".into());
         let recent_output = self.output.iter().rev().take(out_lines)
             .collect::<Vec<_>>().into_iter().rev()
-            .map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
+            .map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
         let enabled: Vec<String> = self.extensions.iter()
             .filter(|e| self.enabled_extensions.contains(&e.id))
             .map(|e| e.name.clone()).collect();
@@ -11700,7 +12561,7 @@ impl App {
             if reasoning { (400, 8) } else { (1000, 12) };
         let recent = self.output.iter().rev().take(out_lines)
             .collect::<Vec<_>>().into_iter().rev()
-            .map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
+            .map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
         if recent.is_empty() {
             "终端输出：（暂无输出）".into()
         } else {
@@ -12415,7 +13276,7 @@ impl App {
                     "错误：AI 生成代码已写入代码反向框，但解析失败，{e}。可直接改代码框后点「解析并生成积木」，或重新生成。{usage_note}");
             }
         }
-        self.output.push(self.ai_blocks_msg.clone());
+        self.output.push(self.ai_blocks_msg.clone().into());
         // 生成后自动切到代码反向页签看写入的代码
         self.ext_tab = "code".into();
         self.show_extension_manager = true;
@@ -12449,12 +13310,12 @@ impl App {
                     if has_hat {
                         "；画布已有程序开始帽子，试运行只跑帽子链，请把新链拼到帽子下方"
                     } else { "" });
-                self.output.push(self.code_reverse_msg.clone());
+                self.output.push(self.code_reverse_msg.clone().into());
                 true
             }
             Err(e) => {
                 self.code_reverse_msg = format!("错误：{e}");
-                self.output.push(self.code_reverse_msg.clone());
+                self.output.push(self.code_reverse_msg.clone().into());
                 false
             }
         }
@@ -12532,7 +13393,7 @@ impl App {
             col_w = col_w.max(w);
         }
         self.selected = None;
-        self.output.push("已整理积木".into());
+        self.output.push("已整理积木".into().into());
     }
     /// 重建分类列表：基础大类 + 已启用扩展以新分类注入一体化列表
     fn rebuild_cats(&mut self) {
@@ -12562,7 +13423,7 @@ impl App {
             .any(|e| e.id == id && !e.available) {
             self.output.push(format!(
                 "扩展「{}」未开通，敬请期待，暂不可启用",
-                extension_name(id)));
+                extension_name(id)).into());
             return;
         }
         if on { push_recent(&mut self.recent_extensions, id); }
@@ -12582,7 +13443,7 @@ impl App {
         } else {
             format!("已停用扩展「{}」（画布残留积木试运行会报错说明）",
                     extension_name(id))
-        });
+        }.into());
     }
     fn project(&self) -> Project {
         Project { version: VERSION.into(), canvas: self.canvas.clone(),
@@ -12628,14 +13489,14 @@ impl App {
         match serde_json::to_string_pretty(&self.project()) {
             Ok(text) => match write_atomic(&path, &text) {
                 Ok(()) => {
-                    self.output.push(format!("已保存：{}", path.display()));
+                    self.output.push(format!("已保存：{}", path.display()).into());
                     self.project_path = Some(path);
                     self.last_hash = self.state_hash();
                     self.dirty = false;
                 }
-                Err(e) => self.output.push(format!("错误：保存失败 {e}")),
+                Err(e) => self.output.push(format!("错误：保存失败 {e}").into()),
             },
-            Err(e) => self.output.push(format!("错误：序列化失败 {e}")),
+            Err(e) => self.output.push(format!("错误：序列化失败 {e}").into()),
         }
     }
     fn write_autosave(&mut self) {
@@ -12645,10 +13506,65 @@ impl App {
             let _ = write_atomic(&path, &text);
         }
     }
+    /// 断开串口并把状态写到菜单/监视窗口：此前 serial_conn 只在手动
+    /// 点「断开」时清除，设备拔掉后读错误被忽略、界面仍显示已连接。
+    fn serial_disconnect(&mut self, reason: String) {
+        if self.serial_conn.is_none() && self.serial_msg == reason {
+            return;
+        }
+        self.serial_conn = None;
+        self.serial_missing_checks = 0;
+        self.serial_msg = reason.clone();
+        if !self.serial_partial.is_empty() {
+            let partial = std::mem::take(&mut self.serial_partial);
+            self.serial_log.push(partial);
+        }
+        self.serial_rx_pending.clear();
+        self.serial_skip_lf = false;
+        self.serial_log.push(format!("[{reason}]"));
+        if self.serial_log.len() > 500 {
+            let excess = self.serial_log.len() - 500;
+            self.serial_log.drain(..excess);
+        }
+    }
+    /// 连接期间周期枚举端口查设备是否被拔掉：已连接端口从枚举中
+    /// 消失即断开（Windows COM 口/Linux tty 设备拔掉都会消失）。
+    /// 连续两次（约 1 秒）找不到才断，防驱动瞬时枚举抖动误报。
+    fn poll_serial_connection(&mut self, now: f64) {
+        if self.serial_conn.is_none()
+            || self.serial_connected_port.is_empty()
+            || now - self.serial_last_check < 0.5 {
+            return;
+        }
+        self.serial_last_check = now;
+        if let Ok(ports) = serialport::available_ports() {
+            self.serial_ports =
+                ports.iter().map(|p| p.port_name.clone()).collect();
+            if serial_port_present(&self.serial_ports,
+                                   &self.serial_connected_port) {
+                self.serial_missing_checks = 0;
+            } else {
+                self.serial_missing_checks += 1;
+                if self.serial_missing_checks >= 2 {
+                    let port = self.serial_connected_port.clone();
+                    self.serial_disconnect(format!("设备已断开：{port}"));
+                }
+            }
+        }
+    }
     fn refresh_serial_ports(&mut self) {
         match serialport::available_ports() {
             Ok(ports) => {
                 self.serial_ports = ports.iter().map(|p| p.port_name.clone()).collect();
+                // 手动刷新时已连接端口已消失：立即显示断开，
+                // 不被下面的「检测到 N 个串口」覆盖
+                if self.serial_conn.is_some()
+                    && !serial_port_present(&self.serial_ports,
+                                            &self.serial_connected_port) {
+                    let port = self.serial_connected_port.clone();
+                    self.serial_disconnect(format!("设备已断开：{port}"));
+                    return;
+                }
                 if self.serial_selected.is_empty() {
                     if let Some(first) = self.serial_ports.first() {
                         self.serial_selected = first.clone();
@@ -12668,6 +13584,9 @@ impl App {
             TargetLang::MicroPython => String::from(
                 "# 目标：MicroPython（语法子集；input/列表方法需板端支持）\nimport time\nimport math\nimport urandom\ndef _randint(a, b):\n    return a + urandom.getrandbits(16) % (b - a + 1)\n# from robot import car, servo  # 按板端驱动启用\n\n"),
         };
+        if self.canvas.iter().any(block_has_hw) {
+            code += "# 硬件通用接口 hw.*：占位接口，需由导入的开发板驱动提供映射后才能上真机\n\n";
+        }
         // 停用扩展的残留积木：代码照常生成但加警告注释
         let disabled_ext: Vec<String> = ext_kinds_in_canvas(&self.canvas)
             .iter().filter_map(|k| ext_block_def(k))
@@ -12705,11 +13624,11 @@ impl App {
         code
     }
     fn trial_run(&mut self) {
+        if self.trial_rx.is_some() { return; } // 已在试运行（含等输入）
         if self.canvas.is_empty() {
-            self.output.push("提示：画布上还没有积木，先拖一块进来再试运行".into());
+            self.output.push("提示：画布上还没有积木，先拖一块进来再试运行".into().into());
             return;
         }
-        RUN_STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
         let blocks = self.canvas.clone();
         // 扩展残留检查：停用扩展的积木在画布上，报错说明不装样子跑
         let ext_kinds = ext_kinds_in_canvas(&blocks);
@@ -12722,8 +13641,13 @@ impl App {
         if !disabled.is_empty() {
             self.output.push(format!(
                 "错误：扩展已停用，画布上残留积木 {}，请在扩展管理里启用或删除积木",
-                disabled.join("、")));
+                disabled.join("、")).into());
             return;
+        }
+        let mut initial: Vec<String> = Vec::new();
+        if blocks.iter().any(block_has_hw) {
+            initial.push(
+                "提示：硬件积木试运行为模拟状态（引脚/串口/I2C 等非真机动作，读数为模拟值）".into());
         }
         if !ext_kinds.is_empty() {
             let sims: Vec<String> = ext_kinds.iter()
@@ -12733,30 +13657,100 @@ impl App {
                         if v != 0.0 { "True".into() } else { "False".into() }
                     } else { fmt_num(Some(v)) })))
                 .collect();
-            self.output.push(if sims.is_empty() {
+            initial.push(if sims.is_empty() {
                 "提示：扩展积木试运行为模拟执行（非真机动作）".into()
             } else {
                 format!("提示：扩展积木试运行使用模拟值（非真机数据）：{}",
                         sims.join("、"))
             });
         }
-        let mut vars = HashMap::new();
-        let mut modules = HashMap::new();
-        for b in &blocks { collect_modules(b, &mut modules); }
         let has_hat = blocks.iter().any(|b| b.is_hat());
         if !has_hat {
-            self.output.push(
+            initial.push(
                 "提示：没有「程序开始」帽子块，本次执行所有积木链".into());
         }
-        for b in &blocks {
-            // 有帽子只从帽子链执行；无帽子执行所有链（module_def 的 next 照常跑）
-            if b.shape() != Shape::Expr && (!has_hat || b.is_hat()) {
-                b.run(&mut vars, &mut self.output, &modules, 0, 0, 0);
+        // 后台线程真执行：input 积木暂停等弹窗填写，界面不卡死
+        self.trial_output_base = self.output.clone();
+        self.output.extend(initial.iter().cloned().map(OutputLine::from));
+        let (tx, rx) = std::sync::mpsc::channel::<TrialEvent>();
+        let (reply_tx, reply_rx) =
+            std::sync::mpsc::channel::<Option<String>>();
+        self.trial_rx = Some(rx);
+        self.trial_reply_tx = Some(reply_tx);
+        std::thread::spawn(move || {
+            TRIAL_IO.with(|io| *io.borrow_mut() = Some((tx.clone(), reply_rx)));
+            RUN_STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
+            let mut out = initial;
+            let result = std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| {
+                    let mut vars = HashMap::new();
+                    let mut modules = HashMap::new();
+                    for b in &blocks { collect_modules(b, &mut modules); }
+                    for b in &blocks {
+                        // 有帽子只从帽子链执行；无帽子执行所有链
+                        if b.shape() != Shape::Expr
+                            && (!has_hat || b.is_hat()) {
+                            b.run(&mut vars, &mut out, &modules, 0, 0, 0);
+                        }
+                    }
+                }));
+            if result.is_err() {
+                out.push("错误：试运行内部异常，已停止".into());
+            }
+            let _ = tx.send(TrialEvent::Done(out));
+        });
+    }
+    /// 试运行事件轮询：input 请求弹窗、完成拼回输出
+    fn poll_trial(&mut self, ctx: &egui::Context) {
+        if self.trial_rx.is_none() { return; }
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.trial_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true; break;
+                    }
+                }
             }
         }
-        if self.output.is_empty() || !self.output.iter().any(|l| l.contains("错误")) {
-            // 无报错不刷屏
+        for ev in events {
+            match ev {
+                TrialEvent::Input { prompt, output } => {
+                    self.output = self.trial_output_base.clone();
+                    self.output.extend(output.into_iter().map(OutputLine::from));
+                    self.trial_prompt = Some(prompt);
+                    self.trial_input_text.clear();
+                    self.trial_input_focus = true;
+                }
+                TrialEvent::Done(output) => {
+                    self.output = self.trial_output_base.clone();
+                    self.output.extend(output.into_iter().map(OutputLine::from));
+                    self.trial_rx = None;
+                    self.trial_reply_tx = None;
+                    self.trial_prompt = None;
+                }
+            }
         }
+        if disconnected && self.trial_rx.is_some() {
+            self.trial_rx = None;
+            self.trial_reply_tx = None;
+            self.trial_prompt = None;
+            self.output.push("错误：试运行已中断".into().into());
+        }
+        if self.trial_rx.is_some() {
+            ctx.request_repaint_after(
+                std::time::Duration::from_millis(100));
+        }
+    }
+    fn trial_input_reply(&mut self, text: Option<String>) {
+        if let Some(tx) = &self.trial_reply_tx {
+            let _ = tx.send(text);
+        }
+        self.trial_prompt = None;
+        self.trial_input_text.clear();
     }
 }
 
@@ -12772,6 +13766,7 @@ impl eframe::App for App {
         ctx.set_visuals(if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         let now = ctx.input(|i| i.time);
+        self.poll_trial(ctx);
         self.flyout_spring.step(dt);
         self.snap_scale.step(dt);
         self.snap_hint_spring.step(dt);
@@ -12788,7 +13783,9 @@ impl eframe::App for App {
         // AI 助手 > 模块面板 > 串口监视 > 分类面板。
         // 各面板原有 Esc 判定见状态已关会自动跳过，不会同帧连关两层。
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.inline_edit.is_some() {
+            if self.trial_prompt.is_some() {
+                self.trial_input_reply(None); // 取消输入，试运行报错停止
+            } else if self.inline_edit.is_some() {
                 self.inline_edit = None; // 取消填值，不写回
             } else if self.context_menu.is_some() {
                 self.context_menu = None;
@@ -12814,8 +13811,12 @@ impl eframe::App for App {
                 self.ext_panel_rect = None;
                 self.ext_panel_blank.clear();
             } else if self.show_serial_monitor
-                && (self.serial_conn.is_some() || !self.serial_log.is_empty()) {
+                && (self.serial_conn.is_some() || !self.serial_log.is_empty() || !self.serial_connected_port.is_empty()) {
                 self.show_serial_monitor = false;
+                self.serial_monitor_drag = None;
+                self.serial_monitor_resize = None;
+                self.serial_monitor_rect = None;
+                self.serial_monitor_blank.clear();
             } else if self.flyout_spring.target > 0.5 {
                 self.selected_cat = None;
                 self.flyout_spring.target = 0.0;
@@ -12841,29 +13842,71 @@ impl eframe::App for App {
             }
             for ev in events {
                 match ev {
-                    UpdateEvent::Available { url, size } => {
+                    UpdateEvent::Available { tag, url, size } => {
+                        if self.update_manual {
+                            self.update_status =
+                                Some(UpdateStatus::Found(tag));
+                        }
                         self.update_rx = None;
                         self.start_update_download(url, size);
                     }
+                    UpdateEvent::Progress(pct) => {
+                        if self.update_manual {
+                            self.update_status =
+                                Some(UpdateStatus::Downloading(pct));
+                        }
+                    }
                     UpdateEvent::ReadyToRestart(tmp) => {
                         self.update_rx = None;
+                        if self.update_manual {
+                            self.update_status =
+                                Some(UpdateStatus::Restarting);
+                        }
                         self.write_autosave();
                         if let Some(exe) = install_update(&tmp) {
                             if std::process::Command::new(&exe)
                                 .spawn().is_ok() {
                                 std::process::exit(0);
+                            } else if self.update_manual {
+                                self.update_status = Some(UpdateStatus::Failed(
+                                    "更新失败：无法启动新版本，请手动重新打开",
+                                    "Update failed: could not start the new version; reopen it manually"));
                             }
                         } else {
                             let _ = std::fs::remove_file(&tmp);
+                            if self.update_manual {
+                                self.update_status = Some(UpdateStatus::Failed(
+                                    "更新失败：无法替换程序文件",
+                                    "Update failed: could not replace the program file"));
+                            }
                         }
+                        self.update_manual = false;
                     }
-                    UpdateEvent::Done => {
+                    UpdateEvent::UpToDate => {
                         self.update_rx = None;
+                        if self.update_manual {
+                            self.update_status = Some(UpdateStatus::UpToDate);
+                        }
+                        self.update_manual = false;
+                    }
+                    UpdateEvent::Failed(zh, en) => {
+                        self.update_rx = None;
+                        if self.update_manual {
+                            self.update_status =
+                                Some(UpdateStatus::Failed(zh, en));
+                        }
+                        self.update_manual = false;
                     }
                 }
             }
             if disconnected && self.update_rx.is_some() {
                 self.update_rx = None;
+                if self.update_manual {
+                    self.update_status = Some(UpdateStatus::Failed(
+                        "检测失败：更新任务中断",
+                        "Check failed: update task interrupted"));
+                }
+                self.update_manual = false;
             }
         }
         // AI 助手结果回 UI（后台线程请求，不卡界面）
@@ -13021,23 +14064,30 @@ impl eframe::App for App {
             self.last_autosave = now;
             self.write_autosave();
         }
-        // 串口接收（非阻塞）
+        // 串口接收（非阻塞）+ 断开检测：非超时读错误立即断开，
+        // 无数据时靠周期枚举端口发现设备被拔掉（此前读错误被
+        // `_ => {}` 吞掉，拔掉设备界面仍显示已连接）
+        let mut serial_read_error: Option<String> = None;
         if let Some(conn) = &mut self.serial_conn {
             let mut buf = [0u8; 1024];
             match conn.read(&mut buf) {
                 Ok(n) if n > 0 => {
-                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
-                    for line in text.lines() {
-                        if !line.is_empty() { self.serial_log.push(line.to_string()); }
-                    }
-                    if self.serial_log.len() > 500 {
-                        let excess = self.serial_log.len() - 500;
-                        self.serial_log.drain(..excess);
-                    }
+                    serial_append_chunk(&mut self.serial_log,
+                        &mut self.serial_partial,
+                        &mut self.serial_rx_pending,
+                        &mut self.serial_skip_lf, &buf[..n]);
                 }
-                _ => {}
+                Ok(_) => {}
+                Err(e) if serial_read_is_timeout(e.kind()) => {}
+                Err(e) => serial_read_error = Some(e.to_string()),
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if let Some(e) = serial_read_error {
+            let port = self.serial_connected_port.clone();
+            self.serial_disconnect(format!("设备已断开：{port}（{e}）"));
+        } else {
+            self.poll_serial_connection(now);
         }
         // 快捷键避开文本输入：填值/终端/搜索里 Ctrl+Z、Delete 是编辑文本，
         // 不能误撤画布或删积木
@@ -13065,7 +14115,7 @@ impl eframe::App for App {
                     self.snapshot();
                     self.canvas.remove(i);
                     self.selected = None;
-                    self.output.push("已删除选中积木（Delete）".into());
+                    self.output.push("已删除选中积木（Delete）".into().into());
                 }
             }
         }
@@ -13086,7 +14136,7 @@ impl eframe::App for App {
                         if self.dirty && !self.pending_new {
                             self.pending_new = true;
                             self.pending_hash = self.state_hash();
-                            self.output.push("有未保存修改，再点一次新建将清空（自动保存仍保留）".into());
+                            self.output.push("有未保存修改，再点一次新建将清空（自动保存仍保留）".into().into());
                         } else {
                             self.snapshot();
                             self.canvas.clear();
@@ -13095,7 +14145,7 @@ impl eframe::App for App {
                             self.project_path = None;
                             self.pending_new = false;
                             self.write_autosave();
-                            self.output.push("已新建空白项目".into());
+                            self.output.push("已新建空白项目".into().into());
                         }
                         ui.close_menu();
                     }
@@ -13103,7 +14153,7 @@ impl eframe::App for App {
                         if self.dirty && !self.pending_open {
                             self.pending_open = true;
                             self.pending_hash = self.state_hash();
-                            self.output.push("有未保存修改，再点一次打开将覆盖当前项目".into());
+                            self.output.push("有未保存修改，再点一次打开将覆盖当前项目".into().into());
                         } else if let Some(path) = rfd::FileDialog::new()
                             .add_filter("RobotBlocks 项目", &["rblocks", "json"])
                             .pick_file() {
@@ -13114,11 +14164,11 @@ impl eframe::App for App {
                                 Ok(pr) => {
                                     self.apply_project(pr);
                                     self.write_autosave();
-                                    self.output.push(format!("已打开：{}", path.display()));
+                                    self.output.push(format!("已打开：{}", path.display()).into());
                                     self.project_path = Some(path);
                                     self.pending_open = false;
                                 }
-                                Err(e) => self.output.push(format!("错误：打开失败 {e}")),
+                                Err(e) => self.output.push(format!("错误：打开失败 {e}").into()),
                             }
                         }
                         ui.close_menu();
@@ -13188,24 +14238,103 @@ impl eframe::App for App {
                         ui.label(if en { "No serial device" } else { "未检测到串口设备" });
                     }
                     for port in self.serial_ports.clone() {
-                        if ui.selectable_label(self.serial_selected == port, &port).clicked() {
+                        // 连接期间不许改选端口/波特率，防状态显示与实际连接不一致
+                        if ui.selectable_label(self.serial_selected == port, &port).clicked()
+                            && self.serial_conn.is_none() {
                             self.serial_selected = port;
                         }
                     }
                     ui.separator();
-                    ui.label(if en { "Baud rate" } else { "波特率" });
-                    for baud in [9600u32, 57600, 115200, 230400, 460800, 921600] {
-                        if ui.selectable_label(self.serial_baud == baud,
-                            baud.to_string()).clicked() {
-                            self.serial_baud = baud;
+                    // 波特率只占一行，悬停向侧边展开子菜单可选，
+                    // 不再把串口菜单拉成长列表。安全三角+延迟收起：
+                    // 斜向移往子菜单不中途消失，离开后 0.65 秒才收。
+                    if now - self.serial_baud_last_seen > 0.25 {
+                        self.serial_baud_hover_open = false;
+                        self.serial_baud_close_at = 0.0;
+                    }
+                    self.serial_baud_last_seen = now;
+                    let baud_row = ui.selectable_label(
+                        self.serial_baud_hover_open,
+                        format!("{} {}  >",
+                            if en { "Baud rate" } else { "波特率" },
+                            self.serial_baud));
+                    let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
+                    if self.serial_conn.is_some() {
+                        self.serial_baud_hover_open = false;
+                        self.serial_baud_close_at = 0.0;
+                    } else {
+                        if baud_row.hovered() {
+                            self.serial_baud_hover_open = true;
+                            self.serial_baud_close_at = 0.0;
+                            self.serial_baud_last_pointer = pointer;
+                        }
+                        if self.serial_baud_hover_open {
+                            let screen = ui.ctx().screen_rect();
+                            let sub_w = 118.0;
+                            let flipped = baud_row.rect.right() + 4.0 + sub_w
+                                > screen.right();
+                            let sub_pos = if flipped {
+                                egui::pos2(baud_row.rect.left() - 4.0 - sub_w,
+                                           baud_row.rect.top())
+                            } else {
+                                egui::pos2(baud_row.rect.right() + 4.0,
+                                           baud_row.rect.top())
+                            };
+                            let mut chosen_baud: Option<u32> = None;
+                            let current_baud = self.serial_baud;
+                            let area = egui::Area::new(
+                                egui::Id::new("serial_baud_submenu"))
+                                .order(egui::Order::Foreground)
+                                .fixed_pos(sub_pos)
+                                .show(ui.ctx(), |ui| {
+                                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                        ui.set_min_width(sub_w - 16.0);
+                                        for baud in [9600u32, 57600, 115200,
+                                                     230400, 460800, 921600] {
+                                            if ui.selectable_label(
+                                                current_baud == baud,
+                                                baud.to_string()).clicked() {
+                                                chosen_baud = Some(baud);
+                                            }
+                                        }
+                                    });
+                                });
+                            self.serial_baud_submenu_rect =
+                                Some(area.response.rect);
+                            if let Some(baud) = chosen_baud {
+                                self.serial_baud = baud;
+                                self.serial_baud_hover_open = false;
+                                self.serial_baud_close_at = 0.0;
+                            } else {
+                                // 安全区：行 / 子菜单 / 安全三角内不收起；
+                                // 离开后延迟 0.65 秒收起（延迟给大一点）
+                                let in_sub = pointer.map(|p|
+                                    area.response.rect.expand(4.0).contains(p))
+                                    .unwrap_or(false);
+                                let in_tri = match (pointer,
+                                    self.serial_baud_last_pointer) {
+                                    (Some(p), Some(apex)) =>
+                                        baud_safe_triangle_contains(p, apex,
+                                            area.response.rect, flipped),
+                                    _ => false,
+                                };
+                                if baud_row.hovered() || in_sub || in_tri {
+                                    self.serial_baud_close_at = 0.0;
+                                } else if self.serial_baud_close_at == 0.0 {
+                                    self.serial_baud_close_at = now + 0.65;
+                                } else if now >= self.serial_baud_close_at {
+                                    self.serial_baud_hover_open = false;
+                                    self.serial_baud_close_at = 0.0;
+                                }
+                                ui.ctx().request_repaint();
+                            }
                         }
                     }
                     ui.separator();
                     if self.serial_conn.is_some() {
-                        ui.label(format!("{} {} @ {}", if en { "Connected" } else { "已连接" }, self.serial_selected, self.serial_baud));
+                        ui.label(format!("{} {} @ {}", if en { "Connected" } else { "已连接" }, self.serial_connected_port, self.serial_baud));
                         if ui.button(if en { "Disconnect" } else { "断开" }).clicked() {
-                            self.serial_conn = None;
-                            self.serial_msg = "串口已断开".into();
+                            self.serial_disconnect("串口已断开".into());
                         }
                     } else if ui.button(if en { "Connect" } else { "连接" }).clicked() {
                         if self.serial_selected.is_empty() {
@@ -13220,6 +14349,10 @@ impl eframe::App for App {
                                 Ok(conn) => {
                                     self.serial_msg = format!(
                                         "已连接 {} @ {}", self.serial_selected, self.serial_baud);
+                                    self.serial_connected_port =
+                                        self.serial_selected.clone();
+                                    self.serial_missing_checks = 0;
+                                    self.serial_last_check = now;
                                     self.serial_conn = Some(conn);
                                     self.show_serial_monitor = true;
                                     self.serial_monitor_just_opened = true;
@@ -13245,13 +14378,37 @@ impl eframe::App for App {
                         if en { "Auto update" } else { "自动更新" }).changed() {
                         self.save_all_settings();
                         if self.auto_update {
-                            self.start_update_check();
+                            self.start_update_check(false);
                         }
                     }
                     if ui.add_enabled(self.update_rx.is_none(),
                         egui::Button::new(if en { "Check for updates" }
                             else { "检测更新" })).clicked() {
-                        self.start_update_check();
+                        self.start_update_check(true);
+                    }
+                    if let Some(status) = &self.update_status {
+                        let text = match status {
+                            UpdateStatus::Checking => if en {
+                                "Checking for updates…".to_string()
+                            } else { "正在检测更新…".to_string() },
+                            UpdateStatus::UpToDate => if en {
+                                format!("Already up to date (v{VERSION})")
+                            } else { format!("已是最新版本（v{VERSION}）") },
+                            UpdateStatus::Found(tag) => if en {
+                                format!("New version {tag} found, downloading…")
+                            } else { format!("发现新版本 {tag}，正在下载…") },
+                            UpdateStatus::Downloading(pct) => if en {
+                                format!("Downloading update… {pct}%")
+                            } else { format!("正在下载更新… {pct}%") },
+                            UpdateStatus::Restarting => if en {
+                                "Download complete, restarting…".to_string()
+                            } else { "下载完成，正在重启…".to_string() },
+                            UpdateStatus::Failed(zh, en_text) =>
+                                if en { en_text.to_string() }
+                                else { zh.to_string() },
+                        };
+                        ui.label(egui::RichText::new(text).size(11.0)
+                            .color(ui.visuals().weak_text_color()));
                     }
                 });
                 ui.separator();
@@ -13412,7 +14569,8 @@ impl eframe::App for App {
                     if !self.show_output_panel { self.output_panel_rect = None; }
                 }
                 if ui.small_button(if en { "Copy all" } else { "复制全部" }).clicked() {
-                    ctx.copy_text(self.output.join("\n"));
+                    ctx.copy_text(self.output.iter().map(|l| l.text.as_str())
+                        .collect::<Vec<_>>().join("\n"));
                     self.copy_msg = if en { "Output copied".into() } else { "已复制全部输出".into() };
                 }
                 if !self.copy_msg.is_empty() {
@@ -13433,10 +14591,10 @@ impl eframe::App for App {
                 .max_height(out_h).stick_to_bottom(true).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 for line in &self.output {
-                    let resp = ui.add(egui::Label::new(line)
+                    let resp = ui.add(output_label(line)
                         .sense(egui::Sense::click()));
                     if resp.secondary_clicked() {
-                        copy_line = Some(line.clone());
+                        copy_line = Some(line.text.clone());
                     }
                 }
             });
@@ -13468,12 +14626,12 @@ impl eframe::App for App {
                     if self.serial_ports.is_empty() {
                         self.output.push(if en {
                             "No serial device".into()
-                        } else { "未检测到串口设备".into() });
+                        } else { "未检测到串口设备".into() }.into());
                     } else {
                         let ports = self.serial_ports.join(", ");
                         self.output.push(if en {
                             format!("Serial ports: {ports}")
-                        } else { format!("串口列表：{ports}") });
+                        } else { format!("串口列表：{ports}") }.into());
                     }
                 }
                 if ui.button(if en { "Clear" } else { "清屏" }).clicked() {
@@ -13490,7 +14648,7 @@ impl eframe::App for App {
                 if cmd == "__clear__" {
                     self.output.clear();
                 } else if !cmd.is_empty() {
-                    self.output.push(format!("> {cmd}"));
+                    self.output.push(format!("> {cmd}").into());
                     let result = if cfg!(windows) {
                         std::process::Command::new("cmd").args(["/C", &cmd]).output()
                     } else {
@@ -13506,10 +14664,19 @@ impl eframe::App for App {
                                     String::from_utf8_lossy(b).into_owned()
                                 }
                             };
-                            let text = decode(&o.stdout) + &decode(&o.stderr);
-                            for line in text.lines() { self.output.push(line.to_string()); }
+                            let stdout_text = decode(&o.stdout);
+                            for line in stdout_text.lines() {
+                                self.output.push(line.to_string().into());
+                            }
+                            // stderr 是命令报错，整段标红显眼；
+                            // stdout 正常输出保持默认色
+                            let stderr_text = decode(&o.stderr);
+                            for line in stderr_text.lines() {
+                                self.output.push(OutputLine::error(
+                                    line.to_string()));
+                            }
                         }
-                        Err(e) => self.output.push(format!("执行失败：{e}")),
+                        Err(e) => self.output.push(format!("执行失败：{e}").into()),
                     }
                 }
             }
@@ -13647,7 +14814,8 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui.small_button(if en { "Copy all" } else { "复制全部" }).clicked() {
-                            ctx.copy_text(self.output.join("\n"));
+                            ctx.copy_text(self.output.iter().map(|l| l.text.as_str())
+                        .collect::<Vec<_>>().join("\n"));
                             self.copy_msg = if en { "Output copied".into() } else { "已复制全部输出".into() };
                         }
                         ui.label(egui::RichText::new(if en { "Right-click a line to copy" } else { "右键某一行复制该行" })
@@ -13663,10 +14831,10 @@ impl eframe::App for App {
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             for line in &self.output {
-                                let r = ui.add(egui::Label::new(line)
+                                let r = ui.add(output_label(line)
                                     .sense(egui::Sense::click()));
                                 if r.secondary_clicked() {
-                                    copy_line_full = Some(line.clone());
+                                    copy_line_full = Some(line.text.clone());
                                 }
                             }
                         });
@@ -13708,41 +14876,198 @@ impl eframe::App for App {
             self.selected = Some(self.canvas.len() - 1);
         }
 
-        // 串口监视（右侧面板底部由终端区下方承载时用独立窗口避免挤压）
+        // 串口监视：与模块面板同一套自管拖动/八向缩放。
+        // 旧版原生 Window + 日志区固定高 200：放大窗口日志区不长、
+        // 缩小内容溢出，ScrollArea 宽度随内容收缩、滑动条不贴右缘。
+        // 现 fixed_size(实测 chrome 校准) 定外框，内容填满可用区，
+        // 日志区吃剩余高度，滑动条常显并吸附右侧边栏。
         if self.show_serial_monitor
-            && (self.serial_conn.is_some() || !self.serial_log.is_empty()) {
+            && (self.serial_conn.is_some() || !self.serial_log.is_empty() || !self.serial_connected_port.is_empty()) {
+            let screen = ctx.screen_rect();
+            if self.serial_monitor_pos.is_none() {
+                self.serial_monitor_pos = Some(egui::pos2(
+                    (screen.center().x - self.serial_monitor_size.x / 2.0)
+                        .max(screen.left() + 8.0),
+                    (screen.center().y - self.serial_monitor_size.y / 2.0)
+                        .max(screen.top() + 8.0)));
+            }
+            // 边缘缩放优先于拖动（同模块面板）：左/上缩放同步改位置，
+            // current_pos 每帧覆盖使原生左/上缩放失效，故尺寸自管。
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                if let (Some(pointer), Some(rect)) = (
+                    ctx.pointer_latest_pos(), self.serial_monitor_rect) {
+                    let dirs = ext_panel_resize_dirs(pointer, rect);
+                    if dirs != 0 {
+                        self.serial_monitor_resize =
+                            Some((dirs, pointer, rect));
+                        self.serial_monitor_drag = None;
+                    } else if ext_panel_drag_zone(
+                        pointer, rect, &self.serial_monitor_blank) {
+                        self.serial_monitor_drag =
+                            Some(pointer - rect.min);
+                    }
+                }
+            }
+            if let Some((dirs, start_pointer, start_rect)) =
+                self.serial_monitor_resize {
+                if ctx.input(|i| i.pointer.primary_down()) {
+                    if let Some(pointer) = ctx.pointer_latest_pos() {
+                        let r = panel_resized_rect(start_rect, dirs,
+                            pointer - start_pointer,
+                            egui::vec2(340.0, 280.0));
+                        self.serial_monitor_pos = Some(r.min);
+                        self.serial_monitor_size = r.size();
+                    }
+                    ctx.request_repaint();
+                }
+                if ctx.input(|i| i.pointer.primary_released()) {
+                    self.serial_monitor_resize = None;
+                }
+            }
+            if let (Some(pointer), Some(rect)) =
+                (ctx.pointer_latest_pos(), self.serial_monitor_rect) {
+                let dirs = self.serial_monitor_resize.map(|(d, _, _)| d)
+                    .unwrap_or_else(|| ext_panel_resize_dirs(pointer, rect));
+                let icon = match dirs {
+                    1 | 2 => Some(egui::CursorIcon::ResizeHorizontal),
+                    4 | 8 => Some(egui::CursorIcon::ResizeVertical),
+                    5 | 10 => Some(egui::CursorIcon::ResizeNwSe),
+                    9 | 6 => Some(egui::CursorIcon::ResizeNeSw),
+                    _ => None,
+                };
+                if let Some(icon) = icon { ctx.set_cursor_icon(icon); }
+            }
+            if let Some(grab) = self.serial_monitor_drag {
+                if ctx.input(|i| i.pointer.primary_down()) {
+                    if let Some(pointer) = ctx.pointer_latest_pos() {
+                        let size = self.serial_monitor_rect
+                            .map(|r| r.size())
+                            .unwrap_or(self.serial_monitor_size);
+                        self.serial_monitor_pos = Some(clamp_ext_panel_pos(
+                            pointer - grab, size, screen));
+                    }
+                    ctx.request_repaint();
+                }
+                if ctx.input(|i| i.pointer.primary_released()) {
+                    self.serial_monitor_drag = None;
+                }
+            }
+            let panel_pos = self.serial_monitor_pos.unwrap();
+            let panel_size = self.serial_monitor_size;
+            let panel_fixed = ext_panel_fixed_size(
+                panel_size, self.serial_monitor_chrome);
+            let mut blank_rects: Vec<egui::Rect> = Vec::new();
             let mut serial_open = true;
             let serial_resp = egui::Window::new(if en { "Serial monitor" } else { "串口监视" })
+                .id(egui::Id::new("serial_monitor_panel"))
                 .open(&mut serial_open)
-                .default_width(360.0).show(ctx, |ui| {
-                ui.label(format!("{} @ {}", self.serial_selected, self.serial_baud));
+                .order(egui::Order::Foreground)
+                .movable(false)
+                .constrain(false) // 自管钳制，同模块面板
+                .current_pos(panel_pos)
+                .resizable(false)
+                .fixed_size(panel_fixed)
+                .show(ctx, |ui| {
+                // 内容填满窗口可用区（同模块面板实测 available_size，
+                // 不估算标题栏），日志区/滑动条随外框一起缩放。
+                let avail = ui.available_size();
+                ui.set_min_size(egui::vec2(
+                    avail.x.clamp(200.0, panel_size.x),
+                    avail.y.clamp(160.0, panel_size.y)));
+                ui.set_max_width(avail.x.clamp(200.0, panel_size.x));
+                blank_rects.push(ui.label(format!("{} {} @ {}",
+                    if self.serial_conn.is_some() {
+                        if en { "Connected" } else { "已连接" }
+                    } else if en { "Disconnected" } else { "已断开" },
+                    if self.serial_connected_port.is_empty() {
+                        &self.serial_selected
+                    } else { &self.serial_connected_port },
+                    self.serial_baud)).rect);
+                if self.serial_conn.is_none() && !self.serial_msg.is_empty() {
+                    blank_rects.push(ui.label(&self.serial_msg).rect);
+                }
+                // 整段只读多行文本：可跨行拖选、Ctrl+C 复制；
+                // interactive(false)=只读但可选中复制。
+                // 日志区吃剩余高度（扣底部发送行），窗口放大日志跟着长；
+                // 宽度锁满可用宽 + 滑动条常显，滑动条吸附右侧边栏，
+                // 文本在滑动条左侧折行，不被滑动条压住。
+                let mut serial_text =
+                    serial_log_text(&self.serial_log, &self.serial_partial);
+                let log_w = ui.available_width();
+                let log_h = (ui.available_height() - 44.0).max(80.0);
+                let log_rows = ((log_h / 18.0).ceil() as usize).max(3);
                 egui::ScrollArea::vertical().id_salt("serial_log")
-                    .max_height(200.0).stick_to_bottom(true).show(ui, |ui| {
-                        for line in &self.serial_log { ui.monospace(line); }
+                    .auto_shrink([false, false])
+                    .max_width(log_w)
+                    .min_scrolled_height(log_h)
+                    .max_height(log_h).stick_to_bottom(true)
+                    .scroll_bar_visibility(
+                        egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.add(egui::TextEdit::multiline(&mut serial_text)
+                            .id(egui::Id::new("serial_log_text"))
+                            .interactive(false)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(log_rows)
+                            .desired_width(ui.available_width()));
                     });
                 ui.horizontal(|ui| {
-                    let resp = ui.text_edit_singleline(&mut self.serial_send);
+                    // 发送框吃剩余宽，按钮贴右，窗口缩放时整行跟随
+                    let input_w = (ui.available_width() - 196.0).max(80.0);
+                    let resp = ui.add(egui::TextEdit::singleline(
+                        &mut self.serial_send).desired_width(input_w));
                     let send = ui.button(if en { "Send" } else { "发送" }).clicked()
                         || (resp.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                     if send {
                         let text = format!("{}\r\n", self.serial_send);
                         self.serial_send.clear();
+                        let mut write_error: Option<String> = None;
                         if let Some(conn) = &mut self.serial_conn {
                             match conn.write_all(text.as_bytes()) {
-                                Ok(()) => self.serial_log.push(format!("> {}", text.trim())),
-                                Err(e) => self.serial_msg = format!("发送失败：{e}"),
+                                Ok(()) => {
+                                    if !self.serial_partial.is_empty() {
+                                        let partial = std::mem::take(
+                                            &mut self.serial_partial);
+                                        self.serial_log.push(partial);
+                                    }
+                                    self.serial_log.push(
+                                        format!("> {}", text.trim()));
+                                }
+                                Err(e) => write_error = Some(e.to_string()),
                             }
                         } else {
                             self.serial_msg = "串口未连接".into();
                         }
+                        if let Some(e) = write_error {
+                            let port = self.serial_connected_port.clone();
+                            self.serial_disconnect(
+                                format!("设备已断开：{port}（发送失败：{e}）"));
+                        }
                     }
-                    if ui.button(if en { "Clear" } else { "清空" }).clicked() { self.serial_log.clear(); }
+                    if ui.button(if en { "Copy all" } else { "复制全部" }).clicked() {
+                        ui.ctx().copy_text(serial_log_text(
+                            &self.serial_log, &self.serial_partial));
+                    }
+                    if ui.button(if en { "Clear" } else { "清空" }).clicked() {
+                        self.serial_log.clear();
+                        self.serial_partial.clear();
+                        self.serial_rx_pending.clear();
+                        self.serial_skip_lf = false;
+                    }
                 });
             });
             if let Some(resp) = serial_resp {
+                self.serial_monitor_chrome = ext_panel_measure_chrome(
+                    resp.response.rect.size(), panel_fixed);
                 self.serial_monitor_rect = Some(resp.response.rect);
+                if self.serial_monitor_drag.is_none()
+                    && self.serial_monitor_resize.is_none() {
+                    self.serial_monitor_pos = Some(resp.response.rect.min);
+                }
             }
+            self.serial_monitor_blank = blank_rects;
             if self.serial_monitor_just_opened {
                 self.serial_monitor_just_opened = false;
             } else if !serial_open {
@@ -13761,6 +15086,18 @@ impl eframe::App for App {
                     self.show_serial_monitor = false;
                 }
             }
+            if !self.show_serial_monitor {
+                self.serial_monitor_drag = None;
+                self.serial_monitor_resize = None;
+                self.serial_monitor_rect = None;
+                self.serial_monitor_blank.clear();
+            }
+        } else {
+            // 未显示时不留旧矩形屏蔽画布（位置/尺寸保留，重开恢复）
+            self.serial_monitor_drag = None;
+            self.serial_monitor_resize = None;
+            self.serial_monitor_rect = None;
+            self.serial_monitor_blank.clear();
         }
 
         // 左侧分类栏（信号灯）：宽度自适应最宽分类名，收窄给画布让空间
@@ -13940,10 +15277,6 @@ impl eframe::App for App {
                     }
                     if cat_name == "模块" || cat_name == "Modules" {
                         section_header(ui, cat_name);
-                        ui.label(egui::RichText::new(
-                            if en { "Create a module, pack blocks into its define block, then call it" }
-                            else { "创建模块后把积木拖进定义块打包，再用调用块直接调用" })
-                            .size(11.0).color(ui.visuals().weak_text_color()));
                         ui.horizontal(|ui| {
                             let resp = ui.add(egui::TextEdit::singleline(
                                 &mut self.new_module_input)
@@ -14554,7 +15887,9 @@ impl eframe::App for App {
             let (canvas_rect, bg_resp) = ui.allocate_exact_size(
                 ui.available_size(), egui::Sense::click_and_drag());
             self.canvas_rect = Some(canvas_rect);
-            // 指针在模块面板上/拖面板时，画布不平移不缩放不抢积木拖拽
+            // 指针在模块面板/串口监视上或拖/缩放它们时，
+            // 画布不平移不缩放不抢积木拖拽（缩放带在外框外 4px，
+            // 屏蔽范围 expand(8) 覆盖）
             let pointer_over_panel = (self.show_extension_manager
                 && (self.ext_panel_drag.is_some()
                     || self.ext_panel_resize.is_some()
@@ -14562,6 +15897,12 @@ impl eframe::App for App {
                         self.ext_panel_rect.map(|r| r.expand(8.0)
                             .contains(pointer))
                             .unwrap_or(false)).unwrap_or(false)))
+                || (self.serial_monitor_drag.is_some()
+                    || self.serial_monitor_resize.is_some()
+                    || ctx.pointer_latest_pos().map(|pointer|
+                        self.serial_monitor_rect.map(|r| r.expand(8.0)
+                            .contains(pointer))
+                            .unwrap_or(false)).unwrap_or(false))
                 || ctx.pointer_latest_pos().map(|pointer|
                     self.ai_assistant_rect.map(|r| r.contains(pointer))
                         .unwrap_or(false)
@@ -15663,7 +17004,7 @@ impl eframe::App for App {
                                 && !other.contains(&new_name);
                             if !valid && new_name != old_name {
                                 self.output.push(format!(
-                                    "错误：重命名不合法或已存在：{new_name}"));
+                                    "错误：重命名不合法或已存在：{new_name}").into());
                             } else if !new_name.is_empty()
                                 && new_name != old_name {
                                 self.snapshot();
@@ -15676,7 +17017,7 @@ impl eframe::App for App {
                                 for n in list.iter_mut() {
                                     if *n == old_name { *n = new_name.clone(); }
                                 }
-                                self.output.push(format!("已重命名 {old_name} -> {new_name}"));
+                                self.output.push(format!("已重命名 {old_name} -> {new_name}").into());
                             }
                         }
                         self.rename_input.clear();
@@ -15776,7 +17117,7 @@ impl eframe::App for App {
                     self.selected = None;
                     self.context_menu = None;
                     self.inline_edit = None;
-                    self.output.push(format!("已删除全部 {count} 条积木链（可撤销）"));
+                    self.output.push(format!("已删除全部 {count} 条积木链（可撤销）").into());
                 }
                 None => {}
             }
@@ -16012,6 +17353,44 @@ impl eframe::App for App {
                     p - grab * self.zoom, self.zoom);
                 ctx.request_repaint();
             }
+        }
+        // 试运行交互输入弹窗：置顶居中，确定/回车继续，取消停止
+        if let Some(prompt) = self.trial_prompt.clone() {
+            let mut reply: Option<Option<String>> = None;
+            egui::Window::new(if en { "Input" } else { "输入" })
+                .order(egui::Order::Foreground)
+                .collapsible(false).resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_min_width(320.0);
+                    ui.label(if prompt.trim().is_empty() {
+                        if en { "Please enter:" } else { "请输入：" }
+                    } else { prompt.trim() });
+                    let resp = ui.add(egui::TextEdit::singleline(
+                        &mut self.trial_input_text)
+                        .desired_width(320.0)
+                        .hint_text(if en { "Type here" } else { "在此输入" }));
+                    if self.trial_input_focus {
+                        resp.request_focus();
+                        self.trial_input_focus = false;
+                    }
+                    if resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        reply = Some(Some(self.trial_input_text.clone()));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button(if en { "OK" } else { "确定" })
+                            .clicked() {
+                            reply = Some(Some(
+                                self.trial_input_text.clone()));
+                        }
+                        if ui.button(if en { "Cancel" } else { "取消" })
+                            .clicked() {
+                            reply = Some(None);
+                        }
+                    });
+                });
+            if let Some(text) = reply { self.trial_input_reply(text); }
         }
     }
 }
@@ -16536,6 +17915,221 @@ mod tests {
 
 
     #[test]
+    fn output_error_lines_marked_red() {
+        // 内部报错自动识别标红
+        assert!(OutputLine::new("错误：空值：输出框没有填".into()).error);
+        assert!(OutputLine::new("执行失败：找不到命令".into()).error);
+        assert!(OutputLine::new("Error: boom".into()).error);
+        // 正常输出/提示不标，渲染保持默认色
+        assert!(!OutputLine::new("42".into()).error);
+        assert!(!OutputLine::new("提示：没有程序开始帽子块".into()).error);
+        assert!(!OutputLine::new("> dir".into()).error);
+        assert!(!OutputLine::new("已保存：a.rblocks".into()).error);
+        // 终端 stderr 不看文本长相，强制标红
+        assert!(OutputLine::error("'foo' 不是内部或外部命令".into()).error);
+        assert!(OutputLine::error("Traceback (most recent call last):".into())
+            .error);
+    }
+
+    #[test]
+    fn serial_disconnect_detection() {
+        // 已连接端口还在枚举里 = 未断开；拔掉后枚举消失 = 断开
+        let ports = vec!["COM3".to_string(), "COM5".to_string()];
+        assert!(serial_port_present(&ports, "COM3"));
+        assert!(!serial_port_present(&ports, "COM4"));
+        assert!(!serial_port_present(&[], "COM3"));
+        assert!(!serial_port_present(&ports, ""));
+        // 读超时/无数据不算断开，设备移除类错误才算
+        assert!(serial_read_is_timeout(std::io::ErrorKind::TimedOut));
+        assert!(serial_read_is_timeout(std::io::ErrorKind::WouldBlock));
+        assert!(!serial_read_is_timeout(std::io::ErrorKind::BrokenPipe));
+        assert!(!serial_read_is_timeout(std::io::ErrorKind::NotFound));
+        // 波特率子菜单安全三角：斜向移往子菜单途中不收起，远离则不在
+        let submenu = egui::Rect::from_min_size(
+            egui::pos2(300.0, 100.0), egui::vec2(118.0, 160.0));
+        let apex = egui::pos2(220.0, 110.0); // 指针在波特率行上的位置
+        assert!(baud_safe_triangle_contains(
+            egui::pos2(270.0, 180.0), apex, submenu, false),
+            "斜向途中应在安全三角内");
+        assert!(!baud_safe_triangle_contains(
+            egui::pos2(270.0, 320.0), apex, submenu, false),
+            "远离下方不应在安全三角内");
+        assert!(!baud_safe_triangle_contains(
+            egui::pos2(180.0, 110.0), apex, submenu, false),
+            "反方向不应在安全三角内");
+        // 子菜单翻到左侧展开时底边取右边缘
+        let left_sub = egui::Rect::from_min_size(
+            egui::pos2(80.0, 100.0), egui::vec2(118.0, 160.0));
+        assert!(baud_safe_triangle_contains(
+            egui::pos2(210.0, 180.0), egui::pos2(240.0, 110.0),
+            left_sub, true));
+    }
+
+    #[test]
+    fn serial_monitor_copy_and_wrapping() {
+        // 一行拆两包不提前断行；半行显示在整段文本末尾可复制
+        let (mut log, mut partial, mut pending, mut skip) =
+            (Vec::new(), String::new(), Vec::new(), false);
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, b"temp=2");
+        assert!(log.is_empty());
+        assert_eq!(serial_log_text(&log, &partial), "temp=2");
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, b"5.5\r\n\r\nnext\n");
+        // \r\n 只换一次行，中间空行保留
+        assert_eq!(log, vec!["temp=25.5", "", "next"]);
+        assert_eq!(serial_log_text(&log, &partial),
+                   "temp=25.5\n\nnext");
+        // \r 与 \n 分属两包也不多空行；单独 \r 也换行
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, b"a\r");
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, b"\nb\rc\n");
+        assert_eq!(&log[3..], ["a", "b", "c"]);
+        // 多字节中文跨包截断不乱码
+        let zh = "温度".as_bytes();
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, &zh[..2]);
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, &zh[2..]);
+        assert_eq!(partial, "温度");
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, b"\n");
+        assert_eq!(log.last().unwrap(), "温度");
+    }
+
+    #[test]
+    fn serial_monitor_panel_resize_like_module_panel() {
+        // 与模块面板同一套：八向缩放、边框跟鼠标、最小尺寸钳制
+        // （串口监视最小 340x280，默认外框 420x380）
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(100.0, 100.0), egui::vec2(420.0, 380.0));
+        let min = egui::vec2(340.0, 280.0);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(516.0, 300.0), rect), 2);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(300.0, 476.0), rect), 8);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(516.0, 476.0), rect), 10);
+        // 右/下放大：边框 = 起始边 + 位移，左上不动
+        let r = panel_resized_rect(rect, 10, egui::vec2(120.0, 90.0), min);
+        assert_eq!(r, egui::Rect::from_min_size(
+            rect.min, egui::vec2(540.0, 470.0)));
+        // 左/上缩小同步移左上，右下不动
+        let r = panel_resized_rect(rect, 5, egui::vec2(40.0, 30.0), min);
+        assert_eq!((r.min, r.max),
+                   (egui::pos2(140.0, 130.0), rect.max));
+        // 缩过头钳到最小尺寸，不反转不消失
+        let r = panel_resized_rect(rect, 10,
+            egui::vec2(-5000.0, -5000.0), min);
+        assert_eq!(r.size(), min);
+        let r = panel_resized_rect(rect, 5,
+            egui::vec2(5000.0, 5000.0), min);
+        assert_eq!(r.size(), min);
+        assert_eq!(r.max, rect.max);
+        // 外框/fixed_size 口径校准同模块面板：实际外框 = 目标外框，
+        // 内容填满后日志区与常显滑动条贴右缘随外框缩放
+        let chrome = ext_panel_measure_chrome(
+            egui::vec2(436.0, 408.0), egui::vec2(420.0, 380.0));
+        assert_eq!(ext_panel_fixed_size(rect.size(), chrome) + chrome,
+                   rect.size());
+        // 标题栏/状态行可拖，日志文本区不抢拖动（拖选复制优先），
+        // 右缘缩放带不抢拖动
+        let blank = vec![egui::Rect::from_min_size(
+            egui::pos2(110.0, 140.0), egui::vec2(200.0, 18.0))];
+        assert!(ext_panel_drag_zone(egui::pos2(200.0, 115.0), rect, &blank));
+        assert!(ext_panel_drag_zone(egui::pos2(200.0, 149.0), rect, &blank));
+        assert!(!ext_panel_drag_zone(egui::pos2(300.0, 300.0), rect, &blank));
+        assert!(!ext_panel_drag_zone(egui::pos2(516.0, 115.0), rect, &blank));
+    }
+
+    #[test]
+    fn hardware_generic_blocks() {
+        // 硬件分类：通用基础齐全（引脚/串口/I2C/SPI/延时/中断/定时器），
+        // 默认参数为空（填值才有效，不预填假值）
+        let cats = categories();
+        let hw = &cats[0];
+        assert_eq!(hw.name, "硬件");
+        let kinds: Vec<&str> = hw.sections.iter()
+            .flat_map(|sec| sec.blocks.iter().map(|b| b.kind.as_str()))
+            .collect();
+        for kind in ["hw_pin_mode", "hw_digital_write", "hw_pin_toggle",
+                     "hw_digital_read", "hw_analog_read", "hw_pwm_write",
+                     "hw_pwm_frequency", "hw_serial_init", "hw_serial_write",
+                     "hw_serial_available", "hw_serial_read", "hw_i2c_init",
+                     "hw_i2c_write", "hw_i2c_read", "hw_i2c_scan",
+                     "hw_spi_init", "hw_spi_write", "hw_spi_transfer",
+                     "hw_delay_ms", "hw_delay_us", "hw_millis", "hw_micros",
+                     "hw_timer_start", "hw_timer_stop", "hw_timer_read",
+                     "hw_interrupt_enable", "hw_interrupt_disable",
+                     "hw_interrupt_triggered", "hw_interrupt_clear"] {
+            assert!(kinds.contains(&kind), "硬件分类缺 {kind}");
+        }
+        for sec in &hw.sections {
+            for b in &sec.blocks {
+                assert!(b.value.is_empty() && b.left_text.is_empty(),
+                        "{} 默认参数应为空", b.kind);
+                assert!(b.hw_spec().is_some());
+            }
+        }
+        // 形状：读数为表达式（数字读/中断为布尔六边形），其余为语句
+        let mut read = Block::new("hw_digital_read", "数字读 引脚",
+                                  [10,132,255], "");
+        read.left_text = "13".into();
+        assert_eq!(read.shape(), Shape::Expr);
+        assert!(read.is_bool_expr() && read.is_unary_expr());
+        assert_eq!(read.expr_code(), "hw.digital_read(13)");
+        // 代码生成：hw.* 通用接口占位，模式/电平归一化
+        let mode = Block::new("hw_pin_mode", "设置引脚模式 引脚,模式",
+                              [10,132,255], "13, 输出");
+        assert_eq!(mode.code(0), "hw.pin_mode(13, \"output\")\n");
+        let write = Block::new("hw_digital_write", "数字写 引脚,电平",
+                               [10,132,255], "13, 高");
+        assert_eq!(write.code(0), "hw.digital_write(13, 1)\n");
+        let serial = Block::new("hw_serial_write", "串口发送 端口,数据",
+                                [10,132,255], "0, hello");
+        assert_eq!(serial.code(0), "hw.serial_write(0, \"hello\")\n");
+        let i2c = Block::new("hw_i2c_write", "I2C写寄存器 总线,地址,寄存器,值",
+                             [10,132,255], "0, 0x3C, 0, 255");
+        assert_eq!(i2c.code(0), "hw.i2c_write(0, 0x3C, 0, 255)\n");
+        // 试运行模拟状态：写高电平后数字读为真；串口队列/I2C 寄存器回读
+        let mut chain = mode.clone();
+        let mut print = Block::new("text_print", "输出", [255,159,10], "");
+        print.input = Some(Box::new(read.clone()));
+        let mut w = write.clone();
+        w.next = Some(Box::new(print));
+        chain.next = Some(Box::new(w));
+        let (_, out) = run_block(&chain);
+        assert_eq!(out, vec!["True".to_string()], "{out:?}");
+        let mut vars = HashMap::new();
+        let mut out = Vec::new();
+        let modules = HashMap::new();
+        let sw = Block::new("hw_serial_write", "串口发送 端口,数据",
+                            [10,132,255], "0, abc");
+        sw.run(&mut vars, &mut out, &modules, 0, 0, 0);
+        let mut avail = Block::new("hw_serial_available",
+                                   "串口可用字节 端口", [10,132,255], "");
+        avail.left_text = "0".into();
+        assert_eq!(avail.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Num(3.0)));
+        i2c.run(&mut vars, &mut out, &modules, 0, 0, 0);
+        let mut i2c_read = Block::new("hw_i2c_read",
+                                      "I2C读寄存器 总线,地址,寄存器",
+                                      [10,132,255], "");
+        i2c_read.left_text = "0, 0x3C, 0".into();
+        assert_eq!(i2c_read.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Num(255.0)));
+        // 空值/参数个数/范围真报错，不装样子
+        let empty = Block::new("hw_pin_mode", "设置引脚模式 引脚,模式",
+                               [10,132,255], "");
+        let (_, out) = run_block(&empty);
+        assert!(out.iter().any(|l| l.contains("参数应为 2 个")), "{out:?}");
+        let bad_pwm = Block::new("hw_pwm_write", "PWM输出 引脚,占空比",
+                                 [10,132,255], "9, 150");
+        let (_, out) = run_block(&bad_pwm);
+        assert!(out.iter().any(|l| l.contains("占空比")), "{out:?}");
+        assert!(block_has_hw(&chain));
+        assert!(block_matches_search("引脚 高电平", "硬件", "引脚", &write));
+    }
+
+    #[test]
     fn ext_panel_drag_follows_mouse() {
         let rect = egui::Rect::from_min_size(
             egui::pos2(100.0, 100.0), egui::vec2(820.0, 700.0));
@@ -16882,6 +18476,17 @@ mod tests {
             "if False:\n    print(1)\n      else:\n    print(2)\n")
             .unwrap();
         assert!(count_blocks_recursive(&chain_else) >= 3);
+        // def 冒号容错：漏写冒号自动补，块体缩进照常认层级
+        let (chain_def, _, modules_def) = parse_python_to_blocks(
+            "def pid(err, kp=1.0)\n    return err * kp\nprint(pid(2))\n")
+            .unwrap();
+        assert!(modules_def.contains(&"pid".to_string()));
+        assert!(count_blocks_recursive(&chain_def) >= 3);
+        // 中文冒号、返回标注、类内方法漏冒号同样容错
+        let (chain_def2, _, _) = parse_python_to_blocks(
+            "class C:\n    def get(self) -> int：\n        return 1\nc = C()\nprint(c.get())\n")
+            .unwrap();
+        assert!(count_blocks_recursive(&chain_def2) >= 3);
         // 上下文压缩：SOUL 去标题截断，推理模型上限更严
         let long_soul = format!("# 标题\n\n{}", "规".repeat(2000));
         assert!(!compact_soul(&long_soul, false).contains("# 标题"));
@@ -16934,10 +18539,10 @@ mod tests {
         assert!(match_faq("今天天气怎么样").is_none());
         // 悬浮助手按终端输出匹配 FAQ：空值报错对应空值条目
         assert_eq!(match_faq_terminal("终端报错什么意思",
-            &["错误：空值：输出框没有填".to_string()])
+            &[OutputLine::new("错误：空值：输出框没有填".into())])
             .map(|f| f.title), Some("空值报错"));
         assert!(match_faq_terminal("什么是循环",
-            &["错误：空值".to_string()]).is_none());
+            &[OutputLine::new("错误：空值".into())]).is_none());
         // token 估算与历史摘要
         assert!(estimate_tokens("你好世界") >= 4);
         assert!(estimate_tokens("hello world hello") < 6);
@@ -17545,6 +19150,29 @@ mod tests {
                        Some(drag0.kind.as_str()),
                        "{} 应接在帽子下方", drag0.kind);
         }
+        // 多层嵌套大链拖向帽子：链宽远超帽子时顶边中点在帽子捕获区
+        // 外，左缘对齐也必须能吸（此前只能反过来拖帽子到大链上方）
+        let mut nested = Block::new("if_else", "如果否则", [255,159,10], "");
+        for _ in 0..5 {
+            let mut outer = Block::new("if_else", "如果否则", [255,159,10], "");
+            outer.body = Some(Box::new(nested));
+            nested = outer;
+        }
+        let mut hat = Block::new("program_start", "程序开始", [255,191,0], "");
+        hat.x = 200.0; hat.y = 200.0;
+        assert!(nested.chain_width() > hat.width() + 80.0,
+                "嵌套链应明显宽于帽子：{} vs {}",
+                nested.chain_width(), hat.width());
+        let mut ts = Vec::new();
+        collect_targets(&hat, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts);
+        for pos in [egui::pos2(200.0, 180.0), egui::pos2(200.0, 244.0)] {
+            let t = find_snap(&ts, &nested, pos)
+                .expect("左缘对齐的多层嵌套链应吸附到帽子下方");
+            assert!(t.kind == SnapKind::HatNext);
+        }
+        assert!(find_snap(&ts, &nested, egui::pos2(240.0, 244.0)).is_none(),
+                "左缘偏离帽子 40px 不应吸附");
         // 定义不参与普通吸附：压到帽子（已有链）上不插入，
         // 语句也不能插入定义上方/接定义下方；但积木可吸进定义腔打包
         let mut hat = Block::new("program_start", "程序开始", [255,191,0], "");
