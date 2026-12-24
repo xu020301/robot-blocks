@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.65
+//! RobotBlocks 全 Rust 原生版 v0.66
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.65";
+const VERSION: &str = "0.66";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -1956,6 +1956,26 @@ fn ext_kinds_in_canvas(canvas: &[Block]) -> Vec<String> {
     out
 }
 
+
+/// 模块面板拖动区判定：标题栏（除关闭按钮）/空白区/左缘，
+/// 控件区不在内，不抢按钮、输入框、列表滚动。
+fn ext_panel_drag_zone(pointer: egui::Pos2, rect: egui::Rect,
+                       blank: &[egui::Rect]) -> bool {
+    if !rect.contains(pointer) { return false; }
+    let title = pointer.y <= rect.top() + 30.0
+        && pointer.x <= rect.right() - 36.0;
+    let left_edge = pointer.x <= rect.left() + 10.0
+        && pointer.y <= rect.bottom() - 16.0;
+    title || left_edge || blank.iter().any(|r| r.contains(pointer))
+}
+
+/// 面板位置钳制：标题栏始终留在屏幕内可抓回，不丢面板。
+fn clamp_ext_panel_pos(pos: egui::Pos2, size: egui::Vec2,
+                       screen: egui::Rect) -> egui::Pos2 {
+    egui::pos2(
+        pos.x.clamp(screen.left() - size.x + 90.0, screen.right() - 90.0),
+        pos.y.clamp(screen.top(), screen.bottom() - 42.0))
+}
 
 // ---------- 模块面板 / AI 扩展接口 / 代码反向生成 ----------
 // 模块面板：开发板/模块列表，搜索/筛选/收藏，未开通禁用启用。
@@ -4137,7 +4157,114 @@ fn autosave_path() -> std::path::PathBuf {
 fn settings_path() -> std::path::PathBuf {
     autosave_path().with_file_name("settings.json")
 }
-fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>) {
+/// AI 助手配置（参考 QwenPaw 模型导入）：服务商列表 + Base URL/API Key
+/// + 拉取/手填模型列表 + 勾选启用模型 + 选默认模型。
+/// 默认关闭、不预置启用任何模型；Key 只存本地 settings.json，
+/// 界面密码框遮罩、不回显明文。
+#[derive(Clone)]
+struct AiProviderConfig {
+    id: String,
+    name: String,
+    base_url: String,
+    api_key: String,
+    models: Vec<String>,
+    enabled_models: Vec<String>,
+    default_model: String,
+}
+impl AiProviderConfig {
+    fn new(id: &str, name: &str, base_url: &str) -> Self {
+        Self { id: id.into(), name: name.into(), base_url: base_url.into(),
+               api_key: String::new(), models: vec![],
+               enabled_models: vec![], default_model: String::new() }
+    }
+    fn validate_base(&self) -> Result<(), String> {
+        let base = self.base_url.trim();
+        if !(base.starts_with("https://") || base.starts_with("http://")) {
+            return Err(format!("{} 的 Base URL 需以 http:// 或 https:// 开头",
+                               self.name));
+        }
+        Ok(())
+    }
+    fn chat_endpoint(&self) -> String {
+        ai_endpoint(&self.base_url, "chat/completions")
+    }
+    fn models_endpoint(&self) -> String {
+        ai_endpoint(&self.base_url, "models")
+    }
+}
+#[derive(Clone)]
+struct AiSettings {
+    enabled: bool,
+    selected_provider: String,
+    providers: Vec<AiProviderConfig>,
+}
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            selected_provider: "kilo".into(),
+            providers: vec![
+                AiProviderConfig::new("kilo", "Kilo Code",
+                    "https://api.kilo.ai/api/gateway"),
+                AiProviderConfig::new("deepseek", "DeepSeek",
+                    "https://api.deepseek.com"),
+                AiProviderConfig::new("qwen", "通义千问",
+                    "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+                AiProviderConfig::new("openai", "OpenAI",
+                    "https://api.openai.com/v1"),
+                AiProviderConfig::new("ollama", "Ollama",
+                    "http://localhost:11434/v1"),
+                AiProviderConfig::new("custom", "自定义", ""),
+            ],
+        }
+    }
+}
+impl AiSettings {
+    fn provider(&self) -> Option<&AiProviderConfig> {
+        self.providers.iter().find(|p| p.id == self.selected_provider)
+            .or_else(|| self.providers.first())
+    }
+    fn provider_mut(&mut self) -> Option<&mut AiProviderConfig> {
+        let id = self.selected_provider.clone();
+        if self.providers.iter().any(|p| p.id == id) {
+            self.providers.iter_mut().find(|p| p.id == id)
+        } else {
+            self.providers.first_mut()
+        }
+    }
+    /// 当前真正用于对话的服务商 + 默认模型（必须已勾选启用）
+    fn active(&self) -> Result<(AiProviderConfig, String), String> {
+        let provider = self.provider()
+            .ok_or_else(|| "没有可用服务商".to_string())?.clone();
+        provider.validate_base()?;
+        if provider.default_model.trim().is_empty() {
+            return Err(format!("请先为 {} 拉取或手填模型，并选默认模型",
+                               provider.name));
+        }
+        if !provider.enabled_models.contains(&provider.default_model) {
+            return Err(format!("默认模型 {} 尚未勾选启用",
+                               provider.default_model));
+        }
+        Ok((provider.clone(), provider.default_model.clone()))
+    }
+    fn validate(&self) -> Result<(), String> {
+        self.active().map(|_| ())
+    }
+}
+/// Base URL 拼接口路径：容忍用户填完整 chat/completions 或 /models 地址
+fn ai_endpoint(base_url: &str, path: &str) -> String {
+    let mut base = base_url.trim().trim_end_matches('/').to_string();
+    for suffix in ["/chat/completions", "/models"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            base = stripped.trim_end_matches('/').to_string();
+            break;
+        }
+    }
+    format!("{base}/{path}")
+}
+
+fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>,
+                        AiSettings) {
     let value = std::fs::read_to_string(settings_path()).ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     let auto = value.as_ref()
@@ -4148,11 +4275,76 @@ fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>) {
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|t| t.to_string()))
             .collect::<Vec<String>>())
         .unwrap_or_default();
+    let ai_value = value.as_ref().and_then(|v| v.get("ai_assistant"));
+    let mut ai = AiSettings::default();
+    if let Some(ai_obj) = ai_value {
+        ai.enabled = ai_obj.get("enabled")
+            .and_then(|b| b.as_bool()).unwrap_or(false);
+        if let Some(id) = ai_obj.get("selected_provider")
+            .and_then(|t| t.as_str()) {
+            if ai.providers.iter().any(|p| p.id == id) {
+                ai.selected_provider = id.to_string();
+            }
+        }
+        let text_list = |obj: &serde_json::Value, key: &str| obj.get(key)
+            .and_then(|a| a.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()
+                .map(|t| t.to_string())).collect::<Vec<String>>())
+            .unwrap_or_default();
+        if let Some(saved) = ai_obj.get("providers")
+            .and_then(|a| a.as_array()) {
+            for item in saved {
+                let Some(id) = item.get("id").and_then(|t| t.as_str())
+                    else { continue };
+                let Some(provider) = ai.providers.iter_mut()
+                    .find(|p| p.id == id) else { continue };
+                let text = |key: &str| item.get(key)
+                    .and_then(|t| t.as_str()).unwrap_or_default().to_string();
+                if !text("name").is_empty() { provider.name = text("name"); }
+                provider.base_url = text("base_url");
+                provider.api_key = text("api_key");
+                provider.models = text_list(item, "models");
+                provider.enabled_models = text_list(item, "enabled_models");
+                provider.default_model = text("default_model");
+            }
+        } else if ai_obj.get("endpoint").is_some() {
+            // 旧单配置格式迁移：preset/endpoint/model/key -> 对应服务商
+            let preset = ai_obj.get("preset").and_then(|t| t.as_str())
+                .unwrap_or_default();
+            let id = if preset.contains("Kilo") { "kilo" }
+                else if preset.contains("DeepSeek") { "deepseek" }
+                else if preset.contains("通义") { "qwen" }
+                else if preset.contains("Ollama") { "ollama" }
+                else { "custom" };
+            ai.selected_provider = id.into();
+            if let Some(provider) = ai.provider_mut() {
+                let endpoint = ai_obj.get("endpoint")
+                    .and_then(|t| t.as_str()).unwrap_or_default();
+                provider.base_url = endpoint.trim()
+                    .trim_end_matches('/')
+                    .strip_suffix("/chat/completions")
+                    .unwrap_or(endpoint.trim().trim_end_matches('/'))
+                    .to_string();
+                provider.api_key = ai_obj.get("api_key")
+                    .and_then(|t| t.as_str()).unwrap_or_default().into();
+                let model = ai_obj.get("model").and_then(|t| t.as_str())
+                    .unwrap_or_default().to_string();
+                if !model.is_empty() {
+                    provider.models = vec![model.clone()];
+                    provider.enabled_models = vec![model.clone()];
+                    provider.default_model = model;
+                }
+            }
+        }
+    }
+    // 配置不完整时不自动开启，避免旧/手改 settings 误发请求
+    if ai.validate().is_err() { ai.enabled = false; }
     (auto, list("enabled_extensions"), list("favorite_extensions"),
-     list("recent_extensions"))
+     list("recent_extensions"), ai)
 }
 fn save_settings(auto_update: bool, enabled_extensions: &[String],
-                 favorite_extensions: &[String], recent_extensions: &[String]) {
+                 favorite_extensions: &[String], recent_extensions: &[String],
+                 ai: &AiSettings) {
     let path = settings_path();
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
     let _ = std::fs::write(&path, serde_json::json!({
@@ -4160,6 +4352,19 @@ fn save_settings(auto_update: bool, enabled_extensions: &[String],
         "enabled_extensions": enabled_extensions,
         "favorite_extensions": favorite_extensions,
         "recent_extensions": recent_extensions,
+        "ai_assistant": {
+            "enabled": ai.enabled,
+            "selected_provider": ai.selected_provider,
+            "providers": ai.providers.iter().map(|p| serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "base_url": p.base_url,
+                "api_key": p.api_key,
+                "models": p.models,
+                "enabled_models": p.enabled_models,
+                "default_model": p.default_model,
+            })).collect::<Vec<_>>(),
+        },
     }).to_string());
 }
 /// 解析版本号 "v0.31" / "0.31.1" 为数字段
@@ -4206,6 +4411,156 @@ fn check_latest_version() -> String {
         Err(ureq::Error::Status(404, _)) =>
             "暂无正式发布版本（GitHub Releases 为空）".into(),
         Err(e) => format!("检查更新失败（网络）：{e}"),
+    }
+}
+
+
+/// AI 助手请求：用户自选 OpenAI 兼容接口，默认关闭。
+/// 内容会发送到用户配置的接口；第三方/免费模型可能用对话训练，
+/// 界面里明示勿发隐私，失败/限流如实报错。
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars { return text.to_string(); }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str("\n…（上下文过长，已截断）");
+    out
+}
+
+fn ai_payload(model: &str,
+              messages: &[(String, String)]) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "messages": messages.iter().map(|(role, content)| {
+            serde_json::json!({"role": role, "content": content})
+        }).collect::<Vec<_>>(),
+        "temperature": 0.4,
+        "max_tokens": 1200,
+        "stream": false,
+    })
+}
+
+/// 解析 OpenAI 兼容响应：content 可能是字符串或分段数组；
+/// 接口返回 error 时把真实错误带出来，不装作答上了。
+fn parse_ai_response(text: &str) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("AI 响应不是有效 JSON：{e}"))?;
+    if let Some(err) = value.get("error") {
+        let msg = err.get("message").and_then(|m| m.as_str())
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| err.to_string());
+        return Err(format!("AI 接口报错：{msg}"));
+    }
+    let content = value.get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"));
+    let answer = match content {
+        Some(serde_json::Value::String(t)) => t.trim().to_string(),
+        Some(serde_json::Value::Array(parts)) => parts.iter()
+            .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>().join("").trim().to_string(),
+        _ => String::new(),
+    };
+    if answer.is_empty() {
+        Err("AI 没有返回内容（响应里缺少 choices[0].message.content）".into())
+    } else {
+        Ok(answer)
+    }
+}
+
+/// 阻塞调用，须在后台线程里跑，避免卡 UI。Key 非空才带 Authorization。
+fn ai_chat(provider: AiProviderConfig, model: String,
+           messages: Vec<(String, String)>) -> Result<String, String> {
+    provider.validate_base()?;
+    let body = ai_payload(model.trim(), &messages).to_string();
+    let mut request = ureq::post(&provider.chat_endpoint())
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json")
+        .set("User-Agent", "RobotBlocks")
+        .timeout(std::time::Duration::from_secs(60));
+    if !provider.api_key.trim().is_empty() {
+        request = request.set("Authorization",
+            &format!("Bearer {}", provider.api_key.trim()));
+    }
+    match request.send_string(&body) {
+        Ok(resp) => {
+            let text = resp.into_string()
+                .map_err(|e| format!("读取 AI 响应失败：{e}"))?;
+            parse_ai_response(&text)
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = resp.into_string().unwrap_or_default();
+            let detail = truncate_chars(detail.trim(), 300);
+            let hint = match code {
+                401 | 403 => "，请检查 API Key 是否正确",
+                404 => "，请检查 Base URL 和模型名",
+                429 => "，已限流，请稍后再试",
+                _ => "",
+            };
+            Err(format!("AI 请求失败（HTTP {code}）{hint}：{detail}"))
+        }
+        Err(e) => Err(format!("AI 请求失败（网络）：{e}")),
+    }
+}
+
+/// 解析 /models 响应：OpenAI 兼容 data[].id，也兼容 models[] 字符串/对象。
+fn parse_ai_models(text: &str) -> Result<Vec<String>, String> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("模型列表不是有效 JSON：{e}"))?;
+    if let Some(err) = value.get("error") {
+        let msg = err.get("message").and_then(|m| m.as_str())
+            .map(|m| m.to_string()).unwrap_or_else(|| err.to_string());
+        return Err(format!("拉取模型失败：{msg}"));
+    }
+    let items = value.get("data").and_then(|v| v.as_array())
+        .or_else(|| value.get("models").and_then(|v| v.as_array()))
+        .cloned().unwrap_or_default();
+    let mut models: Vec<String> = items.iter().filter_map(|item| {
+        item.as_str().map(|t| t.to_string())
+            .or_else(|| item.get("id").and_then(|t| t.as_str())
+                .map(|t| t.to_string()))
+            .or_else(|| item.get("name").and_then(|t| t.as_str())
+                .map(|t| t.to_string()))
+    }).filter(|m| !m.trim().is_empty()).collect();
+    models.sort();
+    models.dedup();
+    if models.is_empty() {
+        Err("接口返回了空模型列表，可手填模型名添加".into())
+    } else {
+        Ok(models)
+    }
+}
+
+/// 真拉取服务商 /models（阻塞，须后台线程）；失败真报错，可改手填。
+fn fetch_ai_models(provider: AiProviderConfig)
+    -> Result<(String, Vec<String>), String> {
+    provider.validate_base()?;
+    let mut request = ureq::get(&provider.models_endpoint())
+        .set("Accept", "application/json")
+        .set("User-Agent", "RobotBlocks")
+        .timeout(std::time::Duration::from_secs(30));
+    if !provider.api_key.trim().is_empty() {
+        request = request.set("Authorization",
+            &format!("Bearer {}", provider.api_key.trim()));
+    }
+    match request.call() {
+        Ok(resp) => {
+            let text = resp.into_string()
+                .map_err(|e| format!("读取模型列表失败：{e}"))?;
+            parse_ai_models(&text).map(|models| (provider.id, models))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = resp.into_string().unwrap_or_default();
+            let detail = truncate_chars(detail.trim(), 300);
+            let hint = match code {
+                401 | 403 => "，请检查 API Key 是否正确",
+                404 => "，该服务商可能不支持 /models，可手填模型名",
+                429 => "，已限流，请稍后再试",
+                _ => "",
+            };
+            Err(format!("拉取模型失败（HTTP {code}）{hint}：{detail}"))
+        }
+        Err(e) => Err(format!("拉取模型失败（网络）：{e}，可手填模型名")),
     }
 }
 
@@ -4412,6 +4767,10 @@ struct App {
     extensions: Vec<Extension>,       // 全部可用扩展（内置 + 以后外部 JSON）
     enabled_extensions: Vec<String>,  // 已启用扩展 id（持久化 settings）
     show_extension_manager: bool,
+    ext_panel_pos: Option<egui::Pos2>,       // 模块面板位置（自管，拖动绝对跟随）
+    ext_panel_drag: Option<egui::Vec2>,      // 拖动抓取偏移（指针-面板左上）
+    ext_panel_rect: Option<egui::Rect>,      // 上帧面板矩形（空白区判定/画布屏蔽）
+    ext_panel_blank: Vec<egui::Rect>,        // 上帧空白拖动区（拖动条/说明/分隔）
     ext_search: String,
     ext_filter: String,
     favorite_extensions: Vec<String>,
@@ -4424,6 +4783,17 @@ struct App {
     code_reverse_msg: String,
     update_status: String,
     update_rx: Option<std::sync::mpsc::Receiver<String>>,
+    show_ai_assistant: bool,       // 右下角悬浮 AI 助手面板
+    ai_input: String,
+    ai_messages: Vec<(bool, String)>, // (是否用户, 内容)
+    ai_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    ai_assistant_rect: Option<egui::Rect>, // 上帧矩形，画布屏蔽点击/缩放
+    ai_settings: AiSettings,       // 默认关闭，用户自选接口/模型/Key
+    show_ai_settings: bool,
+    ai_config_msg: String,
+    ai_model_input: String,        // 手填模型名
+    ai_models_rx: Option<std::sync::mpsc::Receiver<
+        Result<(String, Vec<String>), String>>>,
 }
 
 /// 内联编辑字段：普通参数 / 比较左值 / 比较右值
@@ -4453,11 +4823,12 @@ impl Default for App {
             }
             _ => (vec![], vec!["A".into()], vec![], vec![], String::new()),
         };
-        let (auto_update0, mut enabled_ext0, favorite_ext0, recent_ext0) = load_settings();
+        let (auto_update0, mut enabled_ext0, favorite_ext0, recent_ext0,
+             ai_settings0) = load_settings();
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.65 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.66 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -4489,6 +4860,8 @@ impl Default for App {
                extensions: all_extensions(),
                enabled_extensions: enabled_ext0,
                show_extension_manager: false,
+               ext_panel_pos: None, ext_panel_drag: None,
+               ext_panel_rect: None, ext_panel_blank: Vec::new(),
                ext_search: String::new(), ext_filter: "全部".into(),
                favorite_extensions: favorite_ext0,
                recent_extensions: recent_ext0,
@@ -4498,7 +4871,18 @@ impl Default for App {
                code_reverse_input: String::new(),
                code_reverse_msg: String::new(),
                update_status: String::new(),
-               update_rx: None };
+               update_rx: None,
+               show_ai_assistant: false,
+               ai_input: String::new(),
+               ai_messages: vec![(false,
+                   "你好，我是 AI 助手。可以解释积木、帮你查错、给练习提示。".into())],
+               ai_rx: None,
+               ai_assistant_rect: None,
+               show_ai_settings: !ai_settings0.enabled,
+               ai_settings: ai_settings0,
+               ai_config_msg: String::new(),
+               ai_model_input: String::new(),
+               ai_models_rx: None };
         app.rebuild_cats();
         if app.auto_update {
             app.start_update_check();
@@ -4516,6 +4900,82 @@ impl App {
         self.update_rx = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(check_latest_version());
+        });
+    }
+    /// AI 上下文：当前生成代码 + 选中积木 + 最近输出（含报错），
+    /// 只带学习相关内容，截断防超长。
+    fn ai_context(&self) -> String {
+        let selected = self.selected
+            .and_then(|i| self.canvas.get(i))
+            .map(|b| format!("选中积木链：{}\n选中链代码：\n{}",
+                             b.prefix_label(), b.code(0)))
+            .unwrap_or_else(|| "当前没有选中积木。".into());
+        let recent_output = self.output.iter().rev().take(20)
+            .collect::<Vec<_>>().into_iter().rev()
+            .map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
+        let enabled: Vec<String> = self.extensions.iter()
+            .filter(|e| self.enabled_extensions.contains(&e.id))
+            .map(|e| e.name.clone()).collect();
+        format!(
+            "目标语言：{}\n变量：{}\n模块：{}\n已启用扩展：{}\n{}\n\
+             当前积木生成的代码：\n{}\n最近输出/报错：\n{}",
+            self.target_lang.name(),
+            if self.variables.is_empty() { "无".into() }
+                else { self.variables.join("、") },
+            if self.modules.is_empty() { "无".into() }
+                else { self.modules.join("、") },
+            if enabled.is_empty() { "无".into() }
+                else { enabled.join("、") },
+            selected,
+            truncate_chars(&self.generated_code(), 6000),
+            if recent_output.is_empty() { "（暂无输出）".into() }
+                else { truncate_chars(&recent_output, 2000) },
+        )
+    }
+    /// 发送一轮 AI 对话：后台线程请求用户配置的接口，结果经 channel 回 UI。
+    fn send_ai_message(&mut self, prompt: String) {
+        let prompt = prompt.trim().to_string();
+        if prompt.is_empty() || self.ai_rx.is_some() { return; }
+        if !self.ai_settings.enabled {
+            self.show_ai_settings = true;
+            self.ai_config_msg =
+                "AI 助手尚未开启：先选预设或填接口/模型，再打开启用开关。".into();
+            return;
+        }
+        if let Err(e) = self.ai_settings.validate() {
+            self.show_ai_settings = true;
+            self.ai_config_msg = format!("AI 配置不完整：{e}");
+            return;
+        }
+        self.ai_messages.push((true, prompt));
+        // 只带最近几轮，避免上下文无限变长
+        let history: Vec<(String, String)> = self.ai_messages.iter()
+            .rev().take(8).collect::<Vec<_>>().into_iter().rev()
+            .map(|(is_user, text)| (
+                if *is_user { "user".into() } else { "assistant".into() },
+                text.clone()))
+            .collect();
+        let mut messages = vec![("system".into(), format!(
+            "你是 RobotBlocks 图形化机器人编程软件里的 AI 助手，面向学生和老师。\
+             定位是辅助学习：解释积木、分析报错、给练习提示和思考方向，\
+             不要直接替学生写完整答案；需要示例时给最小片段并讲清为什么。\
+             用简体中文回答，简洁、分点，优先指出具体积木和参数。\
+             以下是当前程序上下文（可能为空或有空值占位）：\n{}",
+            self.ai_context()))];
+        messages.extend(history);
+        let (provider, model) = match self.ai_settings.active() {
+            Ok(active) => active,
+            Err(e) => {
+                self.show_ai_settings = true;
+                self.ai_config_msg = format!("AI 配置不完整：{e}");
+                self.ai_messages.pop();
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ai_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(ai_chat(provider, model, messages));
         });
     }
     fn snapshot(&mut self) {
@@ -4611,7 +5071,8 @@ impl App {
     }
     fn save_all_settings(&self) {
         save_settings(self.auto_update, &self.enabled_extensions,
-                      &self.favorite_extensions, &self.recent_extensions);
+                      &self.favorite_extensions, &self.recent_extensions,
+                      &self.ai_settings);
     }
     fn set_extension_enabled(&mut self, id: &str, on: bool) {
         // 未开通开发板：拒绝启用（将来 available=true 后自动放行）
@@ -4850,6 +5311,64 @@ impl eframe::App for App {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.update_status = "检查更新失败：线程异常结束".into();
                     self.update_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(
+                        std::time::Duration::from_millis(200));
+                }
+            }
+        }
+        // AI 助手结果回 UI（后台线程请求，不卡界面）
+        if let Some(rx) = &self.ai_rx {
+            match rx.try_recv() {
+                Ok(Ok(answer)) => {
+                    self.ai_messages.push((false, answer));
+                    self.ai_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.ai_messages.push((false, format!("出错了：{err}")));
+                    self.ai_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ai_messages.push((false,
+                        "出错了：AI 请求线程异常结束，请重试。".into()));
+                    self.ai_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(
+                        std::time::Duration::from_millis(200));
+                }
+            }
+        }
+        // 拉取模型列表结果回 UI
+        if let Some(rx) = &self.ai_models_rx {
+            match rx.try_recv() {
+                Ok(Ok((provider_id, models))) => {
+                    let count = models.len();
+                    if let Some(provider) = self.ai_settings.providers
+                        .iter_mut().find(|p| p.id == provider_id) {
+                        // 合并：保留手填模型，启用/默认只保留仍存在的
+                        for model in models {
+                            if !provider.models.contains(&model) {
+                                provider.models.push(model);
+                            }
+                        }
+                        provider.models.sort();
+                        provider.models.dedup();
+                        let name = provider.name.clone();
+                        self.ai_config_msg = format!(
+                            "已从 {name} 拉取 {count} 个模型，勾选启用并选默认后保存。");
+                    }
+                    self.ai_models_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.ai_config_msg = err;
+                    self.ai_models_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ai_config_msg =
+                        "拉取模型失败：线程异常结束，可手填模型名。".into();
+                    self.ai_models_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(
@@ -5447,12 +5966,11 @@ impl eframe::App for App {
             let mut delete_var: Option<String> = None;
             let mut create_module = false;
             let mut delete_module: Option<String> = None;
-            let mut open_ext_manager = false;
             let flyout_ready = self.flyout_spring.value > 0.9;
             egui::SidePanel::left("flyout").exact_width(panel_w).resizable(false).show(ctx, |ui| {
                 // 展开/收起动画期间面板不可交互，防截断积木误触生成
                 ui.set_enabled(flyout_ready);
-                let scroll_h = (ui.available_height() - 68.0).max(100.0);
+                let scroll_h = ui.available_height().max(100.0);
                 egui::ScrollArea::vertical().id_salt("flyout_scroll")
                     .max_height(scroll_h).show(ui, |ui| {
                     let mut bi = 0usize;
@@ -5565,19 +6083,7 @@ impl eframe::App for App {
                     }
                     } // 全部大类依次衔接
                 });
-                ui.separator();
-                ui.add_space(4.0);
-                let entry_clicked = ui.vertical_centered(|ui| {
-                    module_panel_entry(ui)
-                }).inner;
-                if entry_clicked {
-                    open_ext_manager = true;
-                }
-                ui.add_space(4.0);
             });
-            if open_ext_manager {
-                self.show_extension_manager = true;
-            }
             if let Some(d) = drag_block {
                 self.flyout_drag = Some(d);
             }
@@ -5672,22 +6178,79 @@ impl eframe::App for App {
                 shown.sort_by_key(|e| recent.iter().position(|id| id == &e.id)
                     .unwrap_or(usize::MAX));
             }
-            egui::Window::new("模块面板").open(&mut open)
+            // 面板拖动自管：原生 Window 标题拖动会被后绘制的中央画布
+            // click_and_drag 抢走（面板不跟鼠标、画布反而平移）。
+            // 改 movable(false)+current_pos，抓取偏移绝对定位 1:1 跟随，
+            // 不用增量 delta（松手/快拖丢帧即偏移卡顿）。
+            let screen = ctx.screen_rect();
+            if self.ext_panel_pos.is_none() {
+                self.ext_panel_pos = Some(egui::pos2(
+                    (screen.center().x - 410.0).max(screen.left() + 8.0),
+                    (screen.center().y - 350.0).max(screen.top() + 8.0)));
+            }
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                if let (Some(pointer), Some(rect), Some(pos)) = (
+                    ctx.pointer_latest_pos(), self.ext_panel_rect,
+                    self.ext_panel_pos) {
+                    if ext_panel_drag_zone(pointer, rect,
+                                           &self.ext_panel_blank) {
+                        self.ext_panel_drag = Some(pointer - pos);
+                    }
+                }
+            }
+            if let Some(grab) = self.ext_panel_drag {
+                if ctx.input(|i| i.pointer.primary_down()) {
+                    if let Some(pointer) = ctx.pointer_latest_pos() {
+                        let size = self.ext_panel_rect
+                            .map(|r| r.size()).unwrap_or(egui::vec2(820.0, 700.0));
+                        self.ext_panel_pos = Some(clamp_ext_panel_pos(
+                            pointer - grab, size, screen));
+                    }
+                    ctx.request_repaint();
+                }
+                if ctx.input(|i| i.pointer.primary_released()) {
+                    self.ext_panel_drag = None;
+                }
+            }
+            let panel_pos = self.ext_panel_pos.unwrap();
+            let mut blank_rects: Vec<egui::Rect> = Vec::new();
+            let win_resp = egui::Window::new("模块面板").open(&mut open)
+                .order(egui::Order::Foreground)
+                .movable(false)
+                .current_pos(panel_pos)
                 .resizable(true)
                 .default_size([820.0, 700.0])
                 .min_size([560.0, 420.0])
                 .show(ctx, |ui| {
+                    // 拖动条：空白区拖动入口（标题栏同样可拖）
+                    let (bar_rect, bar_resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 18.0),
+                        egui::Sense::click_and_drag());
+                    let bar_resp = bar_resp
+                        .on_hover_cursor(egui::CursorIcon::Grab);
+                    blank_rects.push(bar_rect);
+                    let bar_colour = if bar_resp.hovered()
+                        || self.ext_panel_drag.is_some() {
+                        ui.visuals().text_color()
+                    } else { ui.visuals().weak_text_color() };
+                    for k in -1..=1 {
+                        ui.painter().circle_filled(
+                            bar_rect.center() + egui::vec2(k as f32 * 12.0, 0.0),
+                            2.2, bar_colour);
+                    }
                     ui.horizontal(|ui| {
                         for (tab, label) in [("modules", "模块面板"),
                                              ("ai", "AI 生成扩展"),
                                              ("code", "代码反向生成")] {
-                            if ui.selectable_label(
-                                self.ext_tab == tab, label).clicked() {
+                            let selected = self.ext_tab == tab;
+                            if ui.add_sized([132.0, 30.0],
+                                egui::Button::new(label)
+                                    .selected(selected)).clicked() {
                                 self.ext_tab = tab.into();
                             }
                         }
                     });
-                    ui.separator();
+                    blank_rects.push(ui.separator().rect);
                     if self.ext_tab == "modules" {
                     ui.horizontal(|ui| {
                         ui.label("搜索");
@@ -5715,11 +6278,11 @@ impl eframe::App for App {
                             }
                         }
                     });
-                    ui.label(egui::RichText::new(
+                    blank_rects.push(ui.label(egui::RichText::new(
                         "开发板/模块列表：未开通的敬请期待、暂不可导入（可收藏）；已开通示例导入后功能列表新增分类，试运行模拟值非真机数据。")
-                        .size(12.0).color(ui.visuals().weak_text_color()));
+                        .size(12.0).color(ui.visuals().weak_text_color())).rect);
                     }
-                    ui.separator();
+                    blank_rects.push(ui.separator().rect);
                     if self.ext_tab == "ai" {
                         ui.label(egui::RichText::new("AI 生成扩展").strong().size(16.0));
                         ui.label(egui::RichText::new(
@@ -5733,11 +6296,21 @@ impl eframe::App for App {
                                 egui::Button::new("AI 生成扩展（未开通）"))
                                 .on_disabled_hover_text(
                                     "敬请期待：AI 服务尚未接入");
-                            if ui.button("预览 JSON 接口结构").clicked() {
-                                self.ai_ext_preview =
-                                    ai_extension_json_template(&self.ai_ext_prompt);
-                                self.ai_ext_msg =
-                                    "未开通：以下仅为接口结构预览，未调用 AI、未生成可用积木。未来流程：描述 -> AI -> Extension JSON -> 校验 kind 以 ext_ 开头 -> 注册扩展。".into();
+                            let preview_open = !self.ai_ext_preview.is_empty();
+                            if ui.button(if preview_open {
+                                "关闭 JSON 预览"
+                            } else {
+                                "预览 JSON 接口结构"
+                            }).clicked() {
+                                if preview_open {
+                                    self.ai_ext_preview.clear();
+                                    self.ai_ext_msg.clear();
+                                } else {
+                                    self.ai_ext_preview =
+                                        ai_extension_json_template(&self.ai_ext_prompt);
+                                    self.ai_ext_msg =
+                                        "未开通：以下仅为接口结构预览，未调用 AI、未生成可用积木。未来流程：描述 -> AI -> Extension JSON -> 校验 kind 以 ext_ 开头 -> 注册扩展。".into();
+                                }
                             }
                         });
                         if !self.ai_ext_msg.is_empty() {
@@ -5871,6 +6444,13 @@ impl eframe::App for App {
                         });
                     }
                 });
+            if let Some(win) = win_resp {
+                self.ext_panel_rect = Some(win.response.rect);
+                if self.ext_panel_drag.is_none() {
+                    self.ext_panel_pos = Some(win.response.rect.min);
+                }
+            }
+            self.ext_panel_blank = blank_rects;
             // 悬停预览：置顶浮层列出该扩展全部积木，不注册交互不遮挡操作
             if let Some(ext) = hover_preview {
                 if let Some(pointer) = ctx.pointer_latest_pos() {
@@ -5915,6 +6495,11 @@ impl eframe::App for App {
                 }
             }
             self.show_extension_manager = open;
+            if !open {
+                self.ext_panel_drag = None;
+                self.ext_panel_rect = None;
+                self.ext_panel_blank.clear();
+            }
             if code_reverse_generate {
                 match parse_python_to_blocks(&self.code_reverse_input.clone()) {
                     Ok((mut chain, new_vars, new_modules)) => {
@@ -5968,7 +6553,18 @@ impl eframe::App for App {
             let (canvas_rect, bg_resp) = ui.allocate_exact_size(
                 ui.available_size(), egui::Sense::click_and_drag());
             self.canvas_rect = Some(canvas_rect);
-            let bg_pan = if bg_resp.dragged() { bg_resp.drag_delta() } else { egui::Vec2::ZERO };
+            // 指针在模块面板上/拖面板时，画布不平移不缩放不抢积木拖拽
+            let pointer_over_panel = (self.show_extension_manager
+                && (self.ext_panel_drag.is_some()
+                    || ctx.pointer_latest_pos().map(|pointer|
+                        self.ext_panel_rect.map(|r| r.contains(pointer))
+                            .unwrap_or(false)).unwrap_or(false)))
+                || ctx.pointer_latest_pos().map(|pointer|
+                    self.ai_assistant_rect.map(|r| r.contains(pointer))
+                        .unwrap_or(false)).unwrap_or(false);
+            let bg_pan = if bg_resp.dragged() && !pointer_over_panel {
+                bg_resp.drag_delta()
+            } else { egui::Vec2::ZERO };
             if bg_resp.clicked() { self.selected = None; }
             if bg_resp.secondary_clicked() {
                 // 工作区空白右键菜单（点在积木上则走积木菜单，不开工作区菜单）
@@ -5993,14 +6589,16 @@ impl eframe::App for App {
             }
             let scroll = ctx.input(|i| i.raw_scroll_delta.y);
             let pinch = ctx.input(|i| i.zoom_delta());
-            if pinch != 1.0 && ui.rect_contains_pointer(canvas_rect) {
+            if pinch != 1.0 && !pointer_over_panel
+                && ui.rect_contains_pointer(canvas_rect) {
                 if let Some(pointer) = ctx.pointer_latest_pos() {
                     let before = (pointer - canvas_rect.min - self.pan) / self.zoom;
                     self.zoom = (self.zoom * pinch).clamp(0.4, 2.5);
                     self.pan = pointer - canvas_rect.min - before * self.zoom;
                 }
             }
-            if scroll != 0.0 && ui.rect_contains_pointer(canvas_rect) {
+            if scroll != 0.0 && !pointer_over_panel
+                && ui.rect_contains_pointer(canvas_rect) {
                 // 以鼠标为锚点缩放：指针下的画布点保持不动，不跳位
                 if let Some(pointer) = ctx.pointer_latest_pos() {
                     let before = (pointer - canvas_rect.min - self.pan) / self.zoom;
@@ -6145,7 +6743,8 @@ impl eframe::App for App {
             // 链包围盒不抢占：只有指针真正命中积木的最上层链才注册
             // click_and_drag，其余链只 hover。否则上层链包围盒的空白区
             // （C腔右侧/宽窄链错位处）会挡住下层积木的点击拖拽右键。
-            let hit_top: Option<usize> = ctx.input(|inp| inp.pointer.press_origin())
+            let hit_top: Option<usize> = if pointer_over_panel { None } else {
+                ctx.input(|inp| inp.pointer.press_origin())
                 .or_else(|| ctx.pointer_latest_pos())
                 .and_then(|press| {
                     let point = ((press - canvas_rect.min - pan) / zoom).to_pos2();
@@ -6153,7 +6752,8 @@ impl eframe::App for App {
                         .find(|(_, b)| hit_path(b, egui::pos2(b.x, b.y),
                                                 point, &mut Vec::new()).is_some())
                         .map(|(i, _)| i)
-                });
+                )
+            };
             for i in 0..self.canvas.len() {
                 let (bx, by, bw, bh) = {
                     let b = &self.canvas[i];
@@ -7163,6 +7763,447 @@ impl eframe::App for App {
             }
         }
 
+        // AI 助手悬浮帮助：右下角按钮 + 聊天面板（类似网页悬浮客服）
+        {
+            let screen = ctx.screen_rect();
+            let panel_w = (screen.width() - 36.0).clamp(280.0, 380.0);
+            let chat_h = (screen.height() - 300.0).clamp(200.0, 420.0);
+            let area = egui::Area::new(egui::Id::new("ai_assistant"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -18.0))
+                .show(ctx, |ui| {
+                    ui.set_width(if self.show_ai_assistant {
+                        panel_w
+                    } else { 104.0 });
+                    if self.show_ai_assistant {
+                        egui::Frame::window(&ctx.style())
+                            .inner_margin(egui::Margin::same(12.0))
+                            .show(ui, |ui| {
+                                ui.set_width(panel_w - 24.0);
+                                ui.horizontal(|ui| {
+                                    ui.heading("AI 助手");
+                                    ui.label(egui::RichText::new(
+                                        if self.ai_settings.enabled {
+                                            self.ai_settings.provider()
+                                                .map(|p| format!("{} · {}",
+                                                    p.name, p.default_model))
+                                                .unwrap_or_else(|| "未配置".into())
+                                        } else { "未开启".into() })
+                                        .size(11.0)
+                                        .color(ui.visuals().weak_text_color()));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(
+                                            egui::Align::Center), |ui| {
+                                        if ui.small_button("关闭").clicked() {
+                                            self.show_ai_assistant = false;
+                                        }
+                                        if ui.small_button("配置").clicked() {
+                                            self.show_ai_settings =
+                                                !self.show_ai_settings;
+                                        }
+                                        if ui.small_button("清空").clicked() {
+                                            self.ai_messages.clear();
+                                        }
+                                    });
+                                });
+                                ui.label(egui::RichText::new(
+                                    "辅助学习：解释积木、查错、练习提示。\
+                                     开启后会把当前代码上下文发送到你配置的接口；\
+                                     第三方/免费模型可能用对话训练，请勿发送隐私信息。")
+                                    .size(11.0)
+                                    .color(ui.visuals().weak_text_color()));
+
+                                if self.show_ai_settings
+                                    || !self.ai_settings.enabled {
+                                    ui.add_space(6.0);
+                                    egui::Frame::none()
+                                        .fill(ui.visuals().faint_bg_color)
+                                        .rounding(10.0)
+                                        .inner_margin(egui::Margin::same(10.0))
+                                        .show(ui, |ui| {
+                                        ui.set_width(panel_w - 68.0);
+                                        ui.strong("模型导入");
+                                        ui.label(egui::RichText::new(
+                                            "默认关闭。选服务商，填 Base URL + API Key，\
+                                             拉取或手填模型，勾选启用并选默认模型。")
+                                            .size(11.0)
+                                            .color(ui.visuals().weak_text_color()));
+                                        let mut enabled =
+                                            self.ai_settings.enabled;
+                                        if ui.checkbox(&mut enabled,
+                                                "启用 AI 助手").changed() {
+                                            if enabled {
+                                                match self.ai_settings
+                                                    .validate() {
+                                                    Ok(()) => {
+                                                        self.ai_settings
+                                                            .enabled = true;
+                                                        self.show_ai_settings =
+                                                            false;
+                                                        self.ai_config_msg =
+                                                            "AI 助手已开启并保存到本地。".into();
+                                                    }
+                                                    Err(e) => {
+                                                        self.ai_settings
+                                                            .enabled = false;
+                                                        self.ai_config_msg =
+                                                            format!("还不能开启：{e}");
+                                                    }
+                                                }
+                                            } else {
+                                                self.ai_settings.enabled = false;
+                                                self.ai_config_msg =
+                                                    "AI 助手已关闭并保存到本地。".into();
+                                            }
+                                            self.save_all_settings();
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.label("服务商");
+                                        let providers: Vec<(String, String,
+                                            bool)> = self.ai_settings.providers
+                                            .iter().map(|p| (p.id.clone(),
+                                                p.name.clone(),
+                                                !p.default_model.is_empty()
+                                                && p.enabled_models
+                                                    .contains(&p.default_model)))
+                                            .collect();
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (id, name, ready) in providers {
+                                                let selected = self.ai_settings
+                                                    .selected_provider == id;
+                                                let label = if ready {
+                                                    format!("{name} ✓")
+                                                } else { name };
+                                                if ui.selectable_label(
+                                                        selected, label)
+                                                    .clicked() {
+                                                    self.ai_settings
+                                                        .selected_provider = id;
+                                                    self.ai_config_msg.clear();
+                                                }
+                                            }
+                                        });
+                                        ui.separator();
+                                        let fetching =
+                                            self.ai_models_rx.is_some();
+                                        if let Some(provider) =
+                                            self.ai_settings.provider_mut() {
+                                            ui.label(format!("{} · Base URL",
+                                                provider.name));
+                                            ui.add(egui::TextEdit::singleline(
+                                                    &mut provider.base_url)
+                                                .hint_text("https://api.example.com/v1")
+                                                .desired_width(panel_w - 68.0));
+                                            ui.label("API Key（可空）");
+                                            ui.add(egui::TextEdit::singleline(
+                                                    &mut provider.api_key)
+                                                .password(true)
+                                                .hint_text("只存本地，不回显明文")
+                                                .desired_width(panel_w - 68.0));
+                                        }
+                                        ui.horizontal(|ui| {
+                                            if ui.add_enabled(!fetching,
+                                                    egui::Button::new(
+                                                        if fetching {
+                                                            "拉取中..."
+                                                        } else {
+                                                            "拉取模型列表"
+                                                        })).clicked() {
+                                                if let Some(provider) =
+                                                    self.ai_settings.provider()
+                                                        .cloned() {
+                                                    match provider
+                                                        .validate_base() {
+                                                        Ok(()) => {
+                                                            let (tx, rx) =
+                                                                std::sync::mpsc
+                                                                    ::channel();
+                                                            self.ai_models_rx =
+                                                                Some(rx);
+                                                            self.ai_config_msg =
+                                                                format!("正在从 {} 拉取 /models...",
+                                                                    provider.name);
+                                                            std::thread::spawn(
+                                                                move || {
+                                                                let _ = tx.send(
+                                                                    fetch_ai_models(
+                                                                        provider));
+                                                            });
+                                                        }
+                                                        Err(e) => {
+                                                            self.ai_config_msg = e;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if ui.button("保存配置").clicked() {
+                                                if self.ai_settings.enabled {
+                                                    match self.ai_settings
+                                                        .validate() {
+                                                        Ok(()) => {
+                                                            self.save_all_settings();
+                                                            self.ai_config_msg =
+                                                                "配置已保存到本地。".into();
+                                                        }
+                                                        Err(e) => {
+                                                            self.ai_config_msg =
+                                                                format!("配置不完整：{e}");
+                                                        }
+                                                    }
+                                                } else {
+                                                    self.save_all_settings();
+                                                    self.ai_config_msg =
+                                                        "配置已保存到本地（助手仍关闭）。".into();
+                                                }
+                                            }
+                                        });
+                                        ui.label(egui::RichText::new(
+                                            "拉取失败会显示真实错误，也可手填模型名。\
+                                             Key 只保存在本机 settings.json，界面遮罩显示。")
+                                            .size(11.0)
+                                            .color(ui.visuals().weak_text_color()));
+                                        ui.horizontal(|ui| {
+                                            ui.add(egui::TextEdit::singleline(
+                                                    &mut self.ai_model_input)
+                                                .hint_text("手填模型名")
+                                                .desired_width(panel_w - 150.0));
+                                            if ui.button("添加模型").clicked() {
+                                                let model = self.ai_model_input
+                                                    .trim().to_string();
+                                                if model.is_empty() {
+                                                    self.ai_config_msg =
+                                                        "先填模型名再添加。".into();
+                                                } else if let Some(provider) =
+                                                    self.ai_settings
+                                                        .provider_mut() {
+                                                    if !provider.models
+                                                        .contains(&model) {
+                                                        provider.models
+                                                            .push(model.clone());
+                                                        provider.models.sort();
+                                                    }
+                                                    if !provider.enabled_models
+                                                        .contains(&model) {
+                                                        provider.enabled_models
+                                                            .push(model.clone());
+                                                    }
+                                                    if provider.default_model
+                                                        .is_empty() {
+                                                        provider.default_model =
+                                                            model;
+                                                    }
+                                                    self.ai_model_input.clear();
+                                                    self.ai_config_msg =
+                                                        "已添加并启用该模型，记得保存配置。".into();
+                                                }
+                                            }
+                                        });
+                                        // 模型列表：勾选启用 + 单选默认
+                                        let models = self.ai_settings
+                                            .provider().map(|p| p.models.clone())
+                                            .unwrap_or_default();
+                                        if models.is_empty() {
+                                            ui.label(egui::RichText::new(
+                                                "暂无模型：点「拉取模型列表」，或手填添加。")
+                                                .size(11.0)
+                                                .color(ui.visuals()
+                                                    .weak_text_color()));
+                                        } else {
+                                            ui.label("启用模型 / 默认模型");
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("ai_models")
+                                                .max_height(180.0)
+                                                .show(ui, |ui| {
+                                                for model in models {
+                                                    ui.horizontal(|ui| {
+                                                        let (mut on,
+                                                             is_default) =
+                                                            self.ai_settings
+                                                            .provider()
+                                                            .map(|p| (
+                                                                p.enabled_models
+                                                                    .contains(&model),
+                                                                p.default_model
+                                                                    == model))
+                                                            .unwrap_or((false,
+                                                                        false));
+                                                        if ui.checkbox(&mut on, "")
+                                                            .changed() {
+                                                            if let Some(provider)
+                                                                = self.ai_settings
+                                                                    .provider_mut() {
+                                                                if on {
+                                                                    if !provider
+                                                                        .enabled_models
+                                                                        .contains(&model) {
+                                                                        provider
+                                                                            .enabled_models
+                                                                            .push(model.clone());
+                                                                    }
+                                                                } else {
+                                                                    provider
+                                                                        .enabled_models
+                                                                        .retain(|m| m != &model);
+                                                                    if provider
+                                                                        .default_model
+                                                                        == model {
+                                                                        provider
+                                                                            .default_model
+                                                                            .clear();
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        if ui.radio(is_default,
+                                                                &model)
+                                                            .clicked() {
+                                                            if let Some(provider)
+                                                                = self.ai_settings
+                                                                    .provider_mut() {
+                                                                if !provider
+                                                                    .enabled_models
+                                                                    .contains(&model) {
+                                                                    provider
+                                                                        .enabled_models
+                                                                        .push(model.clone());
+                                                                }
+                                                                provider
+                                                                    .default_model =
+                                                                    model.clone();
+                                                            }
+                                                        }
+                                                        if is_default {
+                                                            ui.label(
+                                                                egui::RichText::new("默认")
+                                                                .size(11.0)
+                                                                .color(egui::Color32::from_rgb(52, 199, 89)));
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                        }
+                                        if !self.ai_config_msg.is_empty() {
+                                            ui.label(egui::RichText::new(
+                                                &self.ai_config_msg)
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(
+                                                    255, 149, 0)));
+                                        }
+                                    });
+                                }
+                                ui.add_space(6.0);
+                                let pending = self.ai_rx.is_some()
+                                    || !self.ai_settings.enabled
+                                    || self.show_ai_settings;
+                                ui.horizontal_wrapped(|ui| {
+                                    for (label, prompt) in [
+                                        ("解释积木",
+                                         "请解释我当前选中（或整个程序）的积木在做什么，\
+                                          用学生能懂的话说明每一块的作用。"),
+                                        ("帮我查错",
+                                         "请根据当前代码和最近输出/报错，指出最可能的问题\
+                                          在哪块积木、为什么，并给修改方向，不要直接给完整答案。"),
+                                        ("练习提示",
+                                         "请根据当前程序给我一个下一步练习提示，\
+                                          只给思考方向和一小步目标，不要直接给完整答案。"),
+                                    ] {
+                                        if ui.add_enabled(!pending,
+                                                egui::Button::new(label)).clicked() {
+                                            self.send_ai_message(prompt.into());
+                                        }
+                                    }
+                                });
+                                if self.ai_settings.enabled
+                                    && !self.show_ai_settings {
+                                ui.add_space(6.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("ai_chat")
+                                    .max_height(chat_h)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        for (is_user, text)
+                                            in self.ai_messages.clone() {
+                                            let fill = if is_user {
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    10, 132, 255, 42)
+                                            } else {
+                                                ui.visuals().faint_bg_color
+                                            };
+                                            egui::Frame::none()
+                                                .fill(fill)
+                                                .rounding(10.0)
+                                                .inner_margin(
+                                                    egui::Margin::same(8.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(
+                                                        panel_w - 56.0);
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            if is_user {
+                                                                "我"
+                                                            } else { "AI" })
+                                                        .size(11.0).strong()
+                                                        .color(ui.visuals()
+                                                            .weak_text_color()));
+                                                    ui.label(&text);
+                                                });
+                                            ui.add_space(6.0);
+                                        }
+                                        if pending {
+                                            ui.label(egui::RichText::new(
+                                                "AI 思考中...")
+                                                .color(ui.visuals()
+                                                    .weak_text_color()));
+                                        }
+                                    });
+                                ui.add_space(6.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::multiline(
+                                        &mut self.ai_input)
+                                    .hint_text("问问 AI：这块积木什么意思？为什么报错？")
+                                    .desired_rows(2)
+                                    .desired_width(panel_w - 24.0));
+                                let ctrl_enter = resp.has_focus()
+                                    && ui.input(|i| i.modifiers.ctrl
+                                        && i.key_pressed(egui::Key::Enter));
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(
+                                        "Ctrl+Enter 发送")
+                                        .size(11.0)
+                                        .color(ui.visuals().weak_text_color()));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(
+                                            egui::Align::Center), |ui| {
+                                        let can_send = !pending
+                                            && !self.ai_input.trim().is_empty();
+                                        if ui.add_enabled(can_send,
+                                                egui::Button::new("发送"))
+                                            .clicked() || (ctrl_enter && can_send) {
+                                            let prompt =
+                                                std::mem::take(&mut self.ai_input);
+                                            self.send_ai_message(prompt);
+                                        }
+                                    });
+                                });
+                                }
+                            });
+                        ui.add_space(10.0);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(
+                            egui::Align::Center), |ui| {
+                        let label = if self.show_ai_assistant {
+                            "收起助手"
+                        } else { "AI 助手" };
+                        if ui.add_sized([104.0, 46.0],
+                                egui::Button::new(label).rounding(23.0))
+                            .clicked() {
+                            self.show_ai_assistant = !self.show_ai_assistant;
+                        }
+                    });
+                });
+            self.ai_assistant_rect = Some(area.response.rect);
+        }
+
         // 面板拖出生成：松手落在画布内才生成，面板内/画布外取消
         if self.flyout_drag.is_some() {
             let released = ctx.input(|i| i.pointer.primary_released());
@@ -7766,6 +8807,33 @@ mod tests {
 
 
     #[test]
+    fn ext_panel_drag_follows_mouse() {
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(100.0, 100.0), egui::vec2(820.0, 700.0));
+        let blank = vec![egui::Rect::from_min_size(
+            egui::pos2(110.0, 140.0), egui::vec2(800.0, 18.0))];
+        // 标题栏可拖，关闭按钮区不拖
+        assert!(ext_panel_drag_zone(egui::pos2(300.0, 115.0), rect, &blank));
+        assert!(!ext_panel_drag_zone(egui::pos2(900.0, 115.0), rect, &blank));
+        // 空白拖动条可拖，列表控件区不拖，面板外不拖
+        assert!(ext_panel_drag_zone(egui::pos2(400.0, 149.0), rect, &blank));
+        assert!(!ext_panel_drag_zone(egui::pos2(400.0, 400.0), rect, &blank));
+        assert!(!ext_panel_drag_zone(egui::pos2(50.0, 115.0), rect, &blank));
+        // 绝对抓取偏移：指针移到哪面板左上跟到哪，无增量丢失
+        let grab = egui::pos2(300.0, 115.0) - rect.min;
+        let screen = egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
+        assert_eq!(clamp_ext_panel_pos(
+            egui::pos2(700.0, 500.0) - grab, rect.size(), screen),
+            egui::pos2(500.0, 485.0));
+        // 拖出屏幕钳制，标题栏可抓回
+        let clamped = clamp_ext_panel_pos(
+            egui::pos2(-5000.0, -5000.0), rect.size(), screen);
+        assert!(clamped.x >= screen.left() - rect.width() + 90.0);
+        assert_eq!(clamped.y, screen.top());
+    }
+
+    #[test]
     fn module_panel_ai_and_code_reverse() {
         // AI 占位：JSON 结构预览，未开通标记
         let json = ai_extension_json_template("巡线小车主控");
@@ -8258,6 +9326,56 @@ mod tests {
         assert!(find_snap(&ts3, &hat2,
                           egui::pos2(INDENT, BLOCK_H)).is_none(),
                 "帽子不应进 C腔");
+    }
+
+    #[test]
+    fn ai_assistant_user_configured() {
+        // 默认关闭、服务商列表齐全、无任何模型预置启用
+        let mut settings = AiSettings::default();
+        assert!(!settings.enabled);
+        let names: Vec<&str> = settings.providers.iter()
+            .map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Kilo Code", "DeepSeek", "通义千问",
+                                "OpenAI", "Ollama", "自定义"]);
+        assert!(settings.providers.iter().all(|p| p.models.is_empty()
+            && p.enabled_models.is_empty() && p.default_model.is_empty()));
+        assert!(settings.validate().is_err());
+        // Base URL 拼 /models 与 /chat/completions，容忍填完整地址
+        assert_eq!(ai_endpoint("http://localhost:11434/v1/", "models"),
+                   "http://localhost:11434/v1/models");
+        assert_eq!(ai_endpoint(
+            "https://api.kilo.ai/api/gateway/chat/completions", "models"),
+            "https://api.kilo.ai/api/gateway/models");
+        // 拉取/手填后勾选启用 + 选默认才可开启
+        let provider = settings.provider_mut().unwrap();
+        provider.models = vec!["kilo-auto/free".into()];
+        assert!(settings.validate().is_err());
+        let provider = settings.provider_mut().unwrap();
+        provider.enabled_models = vec!["kilo-auto/free".into()];
+        provider.default_model = "kilo-auto/free".into();
+        assert!(settings.validate().is_ok());
+        // /models 解析：data[].id / models[] / 错误如实返回
+        assert_eq!(parse_ai_models(
+            r#"{"data":[{"id":"b"},{"id":"a"},{"id":"a"}]}"#).unwrap(),
+            vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(parse_ai_models(
+            r#"{"models":[{"name":"llama3.1"}]}"#).unwrap(),
+            vec!["llama3.1".to_string()]);
+        assert!(parse_ai_models(r#"{"error":{"message":"bad key"}}"#)
+            .unwrap_err().contains("bad key"));
+        // 请求体用默认模型；聊天响应字符串/分段/错误都如实解析
+        let payload = ai_payload("my-model",
+            &[("user".into(), "你好".into())]);
+        assert_eq!(payload["model"], "my-model");
+        assert_eq!(parse_ai_response(
+            r#"{"choices":[{"message":{"content":" 答案 "}}]}"#).unwrap(),
+            "答案");
+        assert_eq!(parse_ai_response(
+            r#"{"choices":[{"message":{"content":[{"text":"你"},{"text":"好"}]}}]}"#)
+            .unwrap(), "你好");
+        assert!(parse_ai_response(
+            r#"{"error":{"message":"bad key"}}"#).unwrap_err()
+            .contains("bad key"));
     }
 
     #[test]
