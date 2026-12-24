@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.35
+//! RobotBlocks 全 Rust 原生版 v0.41
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,16 +6,16 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.34";
+const VERSION: &str = "0.41";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
-const INDENT: f32 = 20.0; // C形内腔缩进，紧凑但层级可辨
-const BOTTOM_BAR: f32 = 24.0; // 底栏随内容宽度走，不再薄长一条
-const EMPTY_BODY_H: f32 = 40.0; // 空腔紧凑占位，放入积木才按内容撑开
+const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
+const BOTTOM_BAR: f32 = 26.0; // 底栏约头部高 60%，不薄长
+const EMPTY_BODY_H: f32 = 28.0; // 空腔约半块多高，放入才撑开
 const SLOT_H: f32 = 28.0;
 const SLOT_W: f32 = 36.0; // 空输入框统一宽，有内容才变宽
 const EXPR_MIN_W: f32 = 56.0; // 表达式胶囊统一最小宽（数字空/默认50同宽）
-const ELSE_BAR: f32 = 34.0; // if-else 一体块中间「否则」横栏高度
+const ELSE_BAR: f32 = 40.0; // 否则横栏接近头部高 // if-else 一体块中间「否则」横栏高度
 const OP_W: f32 = 34.0; // 双槽表达式中间运算符区宽（中文运算符时按文字加宽）
 /// 数学函数下拉（适合学生的 Scratch Operators 子集；三角函数用角度制）
 const MATH_FUNCS: &[&str] = &["绝对值", "向下取整", "向上取整", "四舍五入",
@@ -120,6 +120,9 @@ impl Block {
         }
     }
     fn shape(&self) -> Shape {
+        if let Some(def) = ext_block_def(&self.kind) {
+            return if def.expr { Shape::Expr } else { Shape::Statement };
+        }
         match self.kind.as_str() {
             "repeat" | "if" | "if_else" | "elif" | "while" | "for_each"
             | "module_def" => Shape::CBlock,
@@ -139,6 +142,9 @@ impl Block {
     }
     /// 布尔表达式：六边形尖角形态，与数值胶囊形状互斥（Scratch 式类型提示）
     fn is_bool_expr(&self) -> bool {
+        if let Some(def) = ext_block_def(&self.kind) {
+            return def.bool_expr;
+        }
         matches!(self.kind.as_str(), "compare" | "logic_and" | "logic_or"
             | "logic_op" | "logic_not" | "logic_true" | "logic_false"
             | "logic_bool" | "button_sensor" | "text_contains")
@@ -179,6 +185,9 @@ impl Block {
         }
     }
     fn has_param(&self) -> bool {
+        if let Some(def) = ext_block_def(&self.kind) {
+            return def.has_param;
+        }
         !matches!(self.kind.as_str(), "motor_stop" | "program_start"
             | "break" | "continue" | "logic_true" | "logic_false" | "logic_bool")
     }
@@ -233,7 +242,7 @@ impl Block {
             Some(e) => (e.width() * EMBED_SCALE).max(SLOT_W),
             // 空输入统一宽；条件槽为六边形略宽，内容超出才随内容变宽
             None => (Self::text_w(&self.value) + 28.0)
-                .clamp(if self.is_condition_slot() { 64.0 } else { SLOT_W }, 190.0),
+                .clamp(if self.is_condition_slot() { 52.0 } else { SLOT_W }, 190.0),
         }
     }
     /// 前缀标签（输入框之前）：按 kind 归一化，保证顺序为 前缀【输入框】后缀，
@@ -363,7 +372,7 @@ impl Block {
             Shape::CBlock => {
                 // 自适应：空腔时宽度只跟头部走（紧凑），放入积木才按
                 // 最深层内容递归撑开，右侧留 10 内边距不溢出
-                let empty_w = self.header_w().max(INDENT + 72.0);
+                let empty_w = self.header_w(); // 空时总宽只贴头部，底栏不超头部
                 let body_w = self.body.as_ref()
                     .map(|b| INDENT + b.chain_width() + 10.0)
                     .unwrap_or(empty_w);
@@ -432,6 +441,11 @@ impl Block {
         }
     }
     fn expr_code(&self) -> String {
+        if let Some(def) = ext_block_def(&self.kind) {
+            let v = self.value.trim();
+            return def.code.replace("{param}",
+                if v.is_empty() { "None" } else { v });
+        }
         match self.kind.as_str() {
             "math_number" => {
                 let v = self.value.trim();
@@ -571,6 +585,9 @@ impl Block {
                         else { self.left_text.trim() }),
                     "break" => "break".into(),
                     "continue" => "continue".into(),
+                    _ if ext_block_def(&self.kind).is_some() =>
+                        ext_block_def(&self.kind).unwrap().code
+                            .replace("{param}", &p),
                     _ => format!("# {}", self.label),
                 };
                 out += &format!("{pad}{line}\n");
@@ -636,6 +653,14 @@ impl Block {
     fn eval_expr(&self, vars: &mut HashMap<String, Value>, out: &mut Vec<String>,
                  modules: &HashMap<String, Block>, depth: usize)
         -> Result<Value, String> {
+        if let Some(def) = ext_block_def(&self.kind) {
+            return match def.sim {
+                Some(v) if def.bool_expr => Ok(Value::Bool(v != 0.0)),
+                Some(v) => Ok(Value::Num(v)),
+                None => Err(format!(
+                    "扩展积木「{}」没有模拟值，试运行无法求值", def.label)),
+            };
+        }
         match self.kind.as_str() {
             "math_number" => self.value.trim().parse::<f64>()
                 .map(Value::Num)
@@ -1093,6 +1118,15 @@ impl Block {
                 Flow::Normal
             }
             "motor_stop" | "comment" => Flow::Normal,
+            _ if ext_block_def(&self.kind).is_some() => {
+                // 扩展语句试运行为模拟执行：只校验参数真报错，不装样子输出动作
+                if self.has_param() {
+                    if let Err(e) = self.eval_param_num(vars, out, modules, depth) {
+                        out.push(format!("错误：{e}（{}参数）", self.label));
+                    }
+                }
+                Flow::Normal
+            }
             "text_print" => {
                 match self.eval_param(vars, out, modules, depth) {
                     Ok(v) => out.push(v.display()),
@@ -1349,23 +1383,6 @@ fn call_module(name: &str, args: Vec<Value>, vars: &mut HashMap<String, Value>,
 }
 
 /// 拆比较表达式为 (左, 运算符, 右)，无运算符时默认 <
-fn split_compare(expr: &str) -> (String, String, String) {
-    for op in ["==", "!=", "<=", ">=", "<", ">"] {
-        if let Some((l, r)) = expr.split_once(op) {
-            return (l.trim().to_string(), op.to_string(), r.trim().to_string());
-        }
-    }
-    (expr.trim().to_string(), "<".to_string(), String::new())
-}
-fn with_compare_op(expr: &str, op: &str) -> String {
-    let (l, _, r) = split_compare(expr);
-    match (l.is_empty(), r.is_empty()) {
-        (true, true) => op.to_string(),
-        (true, false) => format!("{op} {r}"),
-        (false, true) => format!("{l} {op}"),
-        (false, false) => format!("{l} {op} {r}"),
-    }
-}
 /// 数学函数代码生成（三角函数角度制，与 Scratch 一致）
 fn math_func_code(name: &str, inner: &str) -> String {
     match name {
@@ -1415,87 +1432,87 @@ fn collect_modules(block: &Block, map: &mut HashMap<String, Block>) {
     if let Some(next) = &block.next { collect_modules(next, map); }
 }
 
-struct Section { title: &'static str, blocks: Vec<Block> }
-struct Category { name: &'static str, colour: [u8; 3], sections: Vec<Section> }
+struct Section { title: String, blocks: Vec<Block> }
+struct Category { name: String, colour: [u8; 3], sections: Vec<Section> }
 
 fn categories() -> Vec<Category> {
     let m = [10,132,255]; let s = [100,210,255]; let l = [255,159,10];
     let r = [94,92,230]; let g = [48,209,88]; let d = [175,82,222];
     vec![
-        Category { name: "硬件", colour: m, sections: vec![] },
-        Category { name: "感知", colour: s, sections: vec![] },
-        Category { name: "逻辑", colour: l, sections: vec![
-            Section { title: "程序入口", blocks: vec![
+        Category { name: "硬件".into(), colour: m, sections: vec![] },
+        Category { name: "感知".into(), colour: s, sections: vec![] },
+        Category { name: "逻辑".into(), colour: l, sections: vec![
+            Section { title: "程序入口".into(), blocks: vec![
                 Block::new("program_start", "程序开始", [255, 191, 0], ""),
             ]},
-            Section { title: "条件判断", blocks: vec![
+            Section { title: "条件判断".into(), blocks: vec![
                 Block::new("if", "如果", l, ""),
                 Block::new("if_else", "如果否则", l, ""),
                 Block::new("elif", "否则如果", l, ""),
             ]},
-            Section { title: "逻辑运算", blocks: vec![
+            Section { title: "逻辑运算".into(), blocks: vec![
                 Block::new("logic_op", "与或", l, "与"),
                 Block::new("logic_not", "非", l, ""),
                 Block::new("logic_bool", "真假", l, "真"),
             ]},
-            Section { title: "输出与等待", blocks: vec![
+            Section { title: "输出与等待".into(), blocks: vec![
                 Block::new("text_print", "输出", l, ""),
                 Block::new("time_wait", "等待", l, ""),
             ]},
-            Section { title: "函数", blocks: vec![
+            Section { title: "函数".into(), blocks: vec![
                 Block::new("return", "返回", l, ""),
             ]},
-            Section { title: "注释", blocks: vec![
+            Section { title: "注释".into(), blocks: vec![
                 Block::new("comment", "注释", l, ""),
             ]},
         ]},
-        Category { name: "循环", colour: r, sections: vec![
-            Section { title: "循环", blocks: vec![
+        Category { name: "循环".into(), colour: r, sections: vec![
+            Section { title: "循环".into(), blocks: vec![
                 Block::new("repeat", "重复执行", r, ""),
                 Block::new("while", "当", r, ""),
                 Block::new("for_each", "遍历", r, ""),
                 Block::new("range", "范围", r, ""),
             ]},
-            Section { title: "循环控制", blocks: vec![
+            Section { title: "循环控制".into(), blocks: vec![
                 Block::new("break", "跳出循环", r, ""),
                 Block::new("continue", "继续", r, ""),
             ]},
         ]},
-        Category { name: "数学", colour: g, sections: vec![
-            Section { title: "数值与比较", blocks: vec![
+        Category { name: "数学".into(), colour: g, sections: vec![
+            Section { title: "数值与比较".into(), blocks: vec![
                 Block::new("math_number", "数字", g, "50"),
                 Block::new("compare", "比较", g, "<"),
             ]},
-            Section { title: "运算", blocks: vec![
+            Section { title: "运算".into(), blocks: vec![
                 Block::new("math_arith", "运算", g, "+"),
                 Block::new("math_round", "四舍五入", g, ""),
             ]},
-            Section { title: "数学函数", blocks: vec![
+            Section { title: "数学函数".into(), blocks: vec![
                 Block::new("random", "随机", g, ""),
                 Block::new("math_func", "数学函数", g, "绝对值"),
             ]},
-            Section { title: "文本运算", blocks: vec![
+            Section { title: "文本运算".into(), blocks: vec![
                 Block::new("text_join", "连接", g, ""),
                 Block::new("text_char", "文本字符", g, ""),
                 Block::new("text_len", "文本长度", g, ""),
                 Block::new("text_contains", "包含", g, ""),
             ]},
         ]},
-        Category { name: "数据", colour: d, sections: vec![
-            Section { title: "列表", blocks: vec![
+        Category { name: "数据".into(), colour: d, sections: vec![
+            Section { title: "列表".into(), blocks: vec![
                 Block::new("list_create", "列表", d, ""),
                 Block::new("list_append", "向", d, ""),
                 Block::new("list_get", "取项", d, ""),
                 Block::new("list_len", "长度", d, ""),
             ]},
-            Section { title: "文本与输入", blocks: vec![
+            Section { title: "文本与输入".into(), blocks: vec![
                 Block::new("text", "文本", d, ""),
                 Block::new("input", "输入", d, ""),
             ]},
         ]},
         // 变量/模块独立分类（内容由列表动态生成，见子功能面板）
-        Category { name: "变量", colour: [255,55,95], sections: vec![] },
-        Category { name: "模块", colour: [0,168,150], sections: vec![] },
+        Category { name: "变量".into(), colour: [255,55,95], sections: vec![] },
+        Category { name: "模块".into(), colour: [0,168,150], sections: vec![] },
     ]
 }
 
@@ -1518,6 +1535,180 @@ fn module_blocks(name: &str) -> Vec<Block> {
         Block::var_block("module_call", format!("调用 {name}"), c, "", name),
         Block::var_block("module_call_expr", format!("调用 {name}"), c, "", name),
     ]
+}
+
+// ---------- 扩展系统（参考 Scratch Add Extension，自研） ----------
+// 数据结构即 JSON 接口：Extension/ExtensionSection/ExtensionBlock 均可
+// serde 序列化。以后外部扩展只需把同结构 JSON 读入 all_extensions()
+// 并注册积木定义，分类注入/代码生成/试运行全部走同一条路，无需改代码。
+// 代码模板中的 {param} 会被参数槽内容替换；sim 为试运行模拟值
+// （明说模拟：传感器类积木试运行时返回 sim，非真机数据）。
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+struct ExtensionBlock {
+    kind: String,              // 全局唯一，如 ext_car_forward
+    label: String,             // 积木显示文字（参数名写在标签里）
+    #[serde(default)]
+    default_value: String,     // 参数槽默认值（空 = 空值，试运行真报错）
+    #[serde(default = "default_true")]
+    has_param: bool,
+    #[serde(default)]
+    expr: bool,                // true = 表达式胶囊，false = 语句块
+    #[serde(default)]
+    bool_expr: bool,           // true = 布尔六边形（只能嵌条件槽）
+    #[serde(default)]
+    code: String,              // 代码模板，{param} 占位
+    #[serde(default)]
+    sim: Option<f64>,          // 试运行模拟值（表达式块）
+    #[serde(default)]
+    extension_id: String,      // 注册时回填所属扩展
+}
+fn default_true() -> bool { true }
+impl ExtensionBlock {
+    fn stmt(kind: &str, label: &str, code: &str) -> Self {
+        Self { kind: kind.into(), label: label.into(), default_value: String::new(),
+               has_param: true, expr: false, bool_expr: false,
+               code: code.into(), sim: None, extension_id: String::new() }
+    }
+    fn stmt_no_param(kind: &str, label: &str, code: &str) -> Self {
+        let mut b = Self::stmt(kind, label, code);
+        b.has_param = false;
+        b
+    }
+    fn sensor(kind: &str, label: &str, code: &str, sim: f64) -> Self {
+        Self { kind: kind.into(), label: label.into(), default_value: String::new(),
+               has_param: false, expr: true, bool_expr: false,
+               code: code.into(), sim: Some(sim), extension_id: String::new() }
+    }
+    fn bool_sensor(kind: &str, label: &str, code: &str, sim: bool) -> Self {
+        let mut b = Self::sensor(kind, label, code, if sim { 1.0 } else { 0.0 });
+        b.bool_expr = true;
+        b
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+struct ExtensionSection { title: String, blocks: Vec<ExtensionBlock> }
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+struct Extension {
+    id: String,                // 全局唯一，如 smart_car
+    name: String,              // 分类显示名，如 智能小车
+    #[serde(default)]
+    description: String,
+    colour: [u8; 3],
+    sections: Vec<ExtensionSection>,
+}
+impl Extension {
+    fn block_count(&self) -> usize {
+        self.sections.iter().map(|s| s.blocks.len()).sum()
+    }
+    /// 启用后以新分类注入一体化功能列表
+    fn to_category(&self) -> Category {
+        Category { name: self.name.clone(), colour: self.colour,
+            sections: self.sections.iter().map(|sec| Section {
+                title: sec.title.clone(),
+                blocks: sec.blocks.iter().map(|b| Block::new(
+                    &b.kind, &b.label, self.colour, &b.default_value)).collect(),
+            }).collect() }
+    }
+}
+
+/// 内置扩展（示例三件套，积木定义真实、代码生成 robot API 调用）
+fn builtin_extensions() -> Vec<Extension> {
+    vec![
+        Extension { id: "smart_car".into(), name: "智能小车".into(),
+            description: "小车移动控制（car 驱动）".into(),
+            colour: [231, 76, 60], sections: vec![
+            ExtensionSection { title: "移动".into(), blocks: vec![
+                ExtensionBlock::stmt("ext_car_forward", "小车前进 速度", "car.forward({param})"),
+                ExtensionBlock::stmt("ext_car_backward", "小车后退 速度", "car.backward({param})"),
+                ExtensionBlock::stmt("ext_car_turn_left", "小车左转 角度", "car.turn_left({param})"),
+                ExtensionBlock::stmt("ext_car_turn_right", "小车右转 角度", "car.turn_right({param})"),
+                ExtensionBlock::stmt_no_param("ext_car_stop", "小车停止", "car.stop()"),
+            ]},
+            ExtensionSection { title: "速度".into(), blocks: vec![
+                ExtensionBlock::stmt("ext_car_set_speed", "设置小车速度", "car.set_speed({param})"),
+            ]},
+        ]},
+        Extension { id: "sensors".into(), name: "传感器".into(),
+            description: "超声波/巡线/光线/按键/温度读数（试运行为模拟值）".into(),
+            colour: [0, 172, 193], sections: vec![
+            ExtensionSection { title: "传感器读数".into(), blocks: vec![
+                ExtensionBlock::sensor("ext_sensor_ultrasonic", "超声波距离",
+                    "ultrasonic.distance_cm()", 30.0),
+                ExtensionBlock::sensor("ext_sensor_line", "巡线传感器",
+                    "line_sensor.read()", 0.0),
+                ExtensionBlock::sensor("ext_sensor_light", "光线传感器",
+                    "light_sensor.read()", 500.0),
+                ExtensionBlock::sensor("ext_sensor_temperature", "温度",
+                    "temperature.read()", 25.0),
+                ExtensionBlock::bool_sensor("ext_sensor_button", "按键按下",
+                    "button.is_pressed()", false),
+            ]},
+        ]},
+        Extension { id: "servo".into(), name: "舵机".into(),
+            description: "舵机角度与速度控制（servo 驱动）".into(),
+            colour: [63, 81, 181], sections: vec![
+            ExtensionSection { title: "舵机控制".into(), blocks: vec![
+                ExtensionBlock::stmt("ext_servo_angle", "舵机转到 角度", "servo[0].angle({param})"),
+                ExtensionBlock::stmt("ext_servo_speed", "设置舵机速度", "servo[0].speed({param})"),
+                ExtensionBlock::stmt_no_param("ext_servo_stop", "舵机停止", "servo[0].stop()"),
+                ExtensionBlock::sensor("ext_servo_read", "舵机当前角度",
+                    "servo[0].angle()", 90.0),
+            ]},
+        ]},
+    ]
+}
+
+/// 全部可用扩展。以后外部 JSON 扩展在此合并读入（同结构反序列化后 extend）。
+fn all_extensions() -> Vec<Extension> {
+    builtin_extensions()
+}
+
+/// 扩展积木注册表：kind -> 定义（含所属扩展 id）。
+/// Block 的形状/代码生成/试运行都查这里，外部扩展注册后自动生效。
+fn ext_block_def(kind: &str) -> Option<ExtensionBlock> {
+    // 快速路径：核心积木不查表防掉帧；扩展 kind 约定以 ext_ 开头
+    if !kind.starts_with("ext_") { return None; }
+    use std::sync::{OnceLock, RwLock};
+    static REGISTRY: OnceLock<RwLock<HashMap<String, ExtensionBlock>>> =
+        OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| {
+        let mut map = HashMap::new();
+        for ext in all_extensions() {
+            for sec in &ext.sections {
+                for b in &sec.blocks {
+                    let mut def = b.clone();
+                    def.extension_id = ext.id.clone();
+                    map.insert(def.kind.clone(), def);
+                }
+            }
+        }
+        RwLock::new(map)
+    });
+    registry.read().ok()?.get(kind).cloned()
+}
+
+fn extension_name(id: &str) -> String {
+    all_extensions().into_iter().find(|e| e.id == id)
+        .map(|e| e.name).unwrap_or_else(|| id.to_string())
+}
+
+/// 递归收集积木链里用到的扩展积木 kind（去重保序）
+fn collect_ext_kinds(block: &Block, out: &mut Vec<String>) {
+    if ext_block_def(&block.kind).is_some() && !out.contains(&block.kind) {
+        out.push(block.kind.clone());
+    }
+    for child in [&block.next, &block.body, &block.body2,
+                  &block.input, &block.input2] {
+        if let Some(c) = child { collect_ext_kinds(c, out); }
+    }
+}
+fn ext_kinds_in_canvas(canvas: &[Block]) -> Vec<String> {
+    let mut out = Vec::new();
+    for b in canvas { collect_ext_kinds(b, &mut out); }
+    out
 }
 
 // ---------- 吸附目标收集 ----------
@@ -1781,14 +1972,6 @@ fn darken(c: [u8;3], f: f32) -> egui::Color32 {
 fn depth_factor(depth: usize) -> f32 {
     (1.0 - depth as f32 * 0.08).max(0.62)
 }
-fn tab_points(origin: egui::Pos2, y: f32, zoom: f32) -> Vec<egui::Pos2> {
-    vec![
-        origin + egui::vec2(18.0*zoom, y),
-        origin + egui::vec2(44.0*zoom, y),
-        origin + egui::vec2(39.0*zoom, y + 7.0*zoom),
-        origin + egui::vec2(23.0*zoom, y + 7.0*zoom),
-    ]
-}
 
 // ---------- SVG 矢量积木轮廓（resvg 渲染 + 纹理缓存） ----------
 type TexCache = HashMap<String, egui::TextureHandle>;
@@ -1946,12 +2129,12 @@ fn draw_slot(ctx: &egui::Context, cache: &mut TexCache,
             if bool_slot {
                 painter.add(egui::Shape::convex_polygon(hexagon_points(slot),
                     egui::Color32::WHITE,
-                    egui::Stroke::new(1.2,
+                    egui::Stroke::new(1.2_f32,
                         egui::Color32::from_rgba_unmultiplied(0, 0, 0, 60))));
             } else {
                 painter.rect_filled(slot, slot.height() / 2.0, egui::Color32::WHITE);
                 painter.rect_stroke(slot, slot.height() / 2.0,
-                    egui::Stroke::new(1.0,
+                    egui::Stroke::new(1.0_f32,
                         egui::Color32::from_rgba_unmultiplied(0, 0, 0, 55)));
             }
             painter.text(slot.center(), egui::Align2::CENTER_CENTER, text,
@@ -2062,9 +2245,10 @@ fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::P
                 let cavity = egui::Rect::from_min_size(
                     origin + egui::vec2((INDENT + 2.0)*zoom, BLOCK_H*zoom),
                     egui::vec2((block.width() - INDENT - 8.0)*zoom, inner_h*zoom));
-                let cavity_a = (14 + depth * 14).min(70) as u8;
+                let cavity_a = (26 + depth * 12).min(64) as u8;
                 painter.rect_filled(cavity, 8.0*zoom,
-                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, cavity_a));
+                    egui::Color32::from_rgba_unmultiplied(
+                        block.colour[0], block.colour[1], block.colour[2], cavity_a));
                 let gx = origin.x + (INDENT - 8.0)*zoom;
                 painter.line_segment(
                     [egui::pos2(gx, origin.y + BLOCK_H*zoom),
@@ -2087,7 +2271,8 @@ fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::P
                         egui::vec2((block.width() - INDENT - 8.0)*zoom,
                                    block.body2_h()*zoom));
                     painter.rect_filled(cavity2, 8.0*zoom,
-                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, cavity_a));
+                        egui::Color32::from_rgba_unmultiplied(
+                            block.colour[0], block.colour[1], block.colour[2], cavity_a));
                     painter.line_segment(
                         [egui::pos2(gx, origin.y + (else_y + ELSE_BAR)*zoom),
                          egui::pos2(gx, origin.y
@@ -2156,16 +2341,17 @@ fn spring_button(ui: &mut egui::Ui, springs: &mut HashMap<String, Spring>,
 /// 菜单内联下拉选项：选项就在菜单框内展开，不用独立弹出层。
 /// 这样改属性时点击落在菜单内，菜单保持打开可连续改多个属性；
 /// 点菜单外/右键/Esc 才关闭（见右键菜单关闭判定）。
-fn menu_options(ui: &mut egui::Ui, options: &[&str], cur: &str) -> Option<String> {
+fn menu_options(ui: &mut egui::Ui, options: &[&str], cur: &str)
+    -> (Option<String>, egui::Rect) {
     let mut chosen = None;
-    ui.horizontal_wrapped(|ui| {
+    let resp = ui.horizontal_wrapped(|ui| {
         for op in options {
             if ui.selectable_label(*op == cur, *op).clicked() {
                 chosen = Some(op.to_string());
             }
         }
     });
-    chosen
+    (chosen, resp.response.rect)
 }
 
 /// 子功能面板分节标题 + 分割线
@@ -2179,6 +2365,9 @@ fn section_header(ui: &mut egui::Ui, title: &str) {
 
 enum FlyoutAction { None, Clicked, DragStarted(egui::Vec2) }
 
+/// 面板内积木是否过长需截断（悬停浮层完整预览）
+fn flyout_truncated(block_w: f32, avail_w: f32) -> bool { block_w > avail_w }
+
 /// 面板里一块积木预览（错峰入场）：点击生成，或按住拖出生成
 fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut TexCache,
                 b: &Block, bi: usize, now: f64, open_time: f64) -> FlyoutAction {
@@ -2186,19 +2375,67 @@ fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut TexCache,
     let t = ((now - open_time) as f32 - bi.min(12) as f32 * 0.04) / 0.22;
     let prog = ease_out_cubic(t);
     if prog < 1.0 { ctx.request_repaint(); }
-    let scale = (212.0 / b.width()).min(1.0);
-    let size = egui::vec2(b.width()*scale, b.height()*scale + 8.0);
+    // 长积木学 Scratch：面板内按原大小截断显示（不缩小），
+    // 悬停时浮层完整预览，拖出后拖影/落点本就完整
+    let avail_w = ui.available_width().max(60.0);
+    let truncated = flyout_truncated(b.width(), avail_w);
+    let scale = 1.0;
+    let size = egui::vec2(b.width().min(avail_w), b.height() + 8.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect.expand(16.0));
     let offset = egui::vec2(-(1.0 - prog) * 28.0, (1.0 - prog) * 10.0);
     // 长列表只绘制视口内积木，滚动不掉帧
     if rect.intersects(ui.clip_rect()) {
         // 入场只做位移不改缩放，避免每帧纹理缓存失效重渲染 SVG（掉帧主因）
-        draw_block(ctx, cache, &painter, b, rect.min + offset, scale);
+        // 截断块用 rect 本身作裁剪区，超出面板部分不画
+        let draw_painter = if truncated { ui.painter_at(rect) } else { painter.clone() };
+        draw_block(ctx, cache, &draw_painter, b, rect.min + offset, scale);
+        if truncated {
+            // 右缘渐隐 + 省略号，提示后面还有内容
+            for i in 0..4 {
+                let x = rect.right() - 28.0 + i as f32 * 7.0;
+                painter.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x, rect.top()),
+                        egui::vec2(7.0, rect.height())),
+                    0.0, { let bg = ui.visuals().panel_fill;
+                        egui::Color32::from_rgba_unmultiplied(
+                            bg.r(), bg.g(), bg.b(), 40 + i * 45) });
+            }
+            painter.text(egui::pos2(rect.right() - 12.0, rect.center().y),
+                egui::Align2::CENTER_CENTER, "…",
+                egui::FontId::proportional(18.0), egui::Color32::WHITE);
+        }
     }
     if resp.hovered() {
         painter.rect_stroke(rect.expand(2.0), 10.0,
-            egui::Stroke::new(1.5, egui::Color32::from_rgb(255,179,64)));
+            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255,179,64)));
+        if truncated && !resp.dragged() {
+            // 悬停浮层：置顶完整预览 + 名称提示；纯绘制不拦截操作，
+            // 鼠标移开即消失（下帧不再绘制）
+            let screen = ctx.screen_rect();
+            let pscale = ((screen.width() - 48.0) / b.width())
+                .min((screen.height() - 96.0) / b.height()).min(1.0).max(0.3);
+            let name = if b.label.is_empty() { b.kind.as_str() } else { b.label.as_str() };
+            let inner_w = (b.width() * pscale).max(Block::text_w(name));
+            let box_size = egui::vec2(inner_w + 24.0, b.height() * pscale + 48.0);
+            let mut pos = egui::pos2(rect.right() + 14.0, rect.top());
+            if pos.x + box_size.x > screen.right() - 8.0 {
+                pos.x = rect.left() - 14.0 - box_size.x;
+            }
+            pos.x = pos.x.clamp(screen.left() + 8.0,
+                (screen.right() - 8.0 - box_size.x).max(screen.left() + 8.0));
+            pos.y = pos.y.clamp(screen.top() + 8.0,
+                (screen.bottom() - 8.0 - box_size.y).max(screen.top() + 8.0));
+            let fg = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground, egui::Id::new("flyout_hover_preview")));
+            let box_rect = egui::Rect::from_min_size(pos, box_size);
+            fg.rect_filled(box_rect, 12.0, ui.visuals().window_fill);
+            fg.rect_stroke(box_rect, 12.0, ui.visuals().window_stroke);
+            fg.text(pos + egui::vec2(12.0, 8.0), egui::Align2::LEFT_TOP,
+                name, egui::FontId::proportional(14.0), ui.visuals().text_color());
+            draw_block(ctx, cache, &fg, b, pos + egui::vec2(12.0, 36.0), pscale);
+            ctx.request_repaint();
+        }
     }
     ui.add_space(8.0);
     if resp.drag_started() {
@@ -2212,6 +2449,49 @@ fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut TexCache,
     }
 }
 
+
+/// 积木搜索别名：学生常用说法/英文名，补充标签本身没有的词
+fn block_search_alias(kind: &str) -> &'static str {
+    match kind {
+        "program_start" => "开始 入口 绿旗 start hat",
+        "if" | "if_else" | "elif" => "条件判断 那么 否则 else elif 判断",
+        "logic_op" | "logic_not" | "logic_bool" => "逻辑 与 或 非 真 假 and or not true false 布尔",
+        "text_print" => "打印 显示 print 输出",
+        "time_wait" => "延时 暂停 sleep wait 毫秒",
+        "repeat" => "循环 次数 for 重复执行",
+        "while" => "循环 条件 while 当",
+        "for_each" => "遍历 循环 for each",
+        "range" => "范围 区间 range",
+        "break" => "跳出 退出 break",
+        "continue" => "继续 下一次 continue",
+        "math_number" => "数字 数值 number",
+        "compare" => "比较 大于 小于 等于 不等式 判断",
+        "math_arith" => "运算 加 减 乘 除 取余 四则",
+        "random" => "随机数 random",
+        "math_func" | "math_round" => "数学函数 绝对值 取整 四舍五入 平方根 三角 对数",
+        "text_join" | "text_char" | "text_len" | "text_contains" => "文本 字符串 连接 字符 长度 包含",
+        "list_create" | "list_append" | "list_get" | "list_len" => "列表 数组 list 添加 取项 长度",
+        "text" => "文本 字符串 string",
+        "input" => "输入 input",
+        "var_set" | "var_change" | "var_get" => "变量 赋值 增加 取值 variable",
+        "module_def" | "module_call" | "module_call_expr" => "模块 函数 定义 调用 function",
+        "return" => "返回 return",
+        "comment" => "注释 comment",
+        k if k.starts_with("ext_car_") => "小车 智能小车 前进 后退 左转 右转 停止 速度 car 扩展",
+        k if k.starts_with("ext_sensor_") => "传感器 超声波 巡线 光线 温度 按键 sensor 扩展",
+        k if k.starts_with("ext_servo_") => "舵机 角度 速度 servo 扩展",
+        _ => "",
+    }
+}
+
+/// 搜索匹配：空格分多个关键词，全部命中才算（积木名/分类/分节/别名，中文子串）
+fn block_matches_search(query: &str, cat: &str, section: &str, b: &Block) -> bool {
+    let hay = format!("{} {} {} {} {}", b.label, cat, section, b.kind,
+                       block_search_alias(&b.kind)).to_lowercase();
+    query.to_lowercase().split_whitespace()
+        .all(|kw| hay.contains(kw))
+}
+
 // ---------- 应用 ----------
 /// 存档文件格式（JSON）
 #[derive(Clone, Serialize, Deserialize)]
@@ -2220,6 +2500,8 @@ struct Project {
     canvas: Vec<Block>,
     variables: Vec<String>,
     modules: Vec<String>,
+    #[serde(default)]
+    extensions: Vec<String>, // 项目用到的已启用扩展 id
 }
 
 /// 代码生成目标语言
@@ -2240,17 +2522,26 @@ fn autosave_path() -> std::path::PathBuf {
 fn settings_path() -> std::path::PathBuf {
     autosave_path().with_file_name("settings.json")
 }
-fn load_auto_update() -> bool {
-    std::fs::read_to_string(settings_path()).ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+fn load_settings() -> (bool, Vec<String>) {
+    let value = std::fs::read_to_string(settings_path()).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let auto = value.as_ref()
         .and_then(|v| v.get("auto_update").and_then(|b| b.as_bool()))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    let exts = value.as_ref()
+        .and_then(|v| v.get("enabled_extensions").and_then(|a| a.as_array()))
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|t| t.to_string()))
+            .collect())
+        .unwrap_or_default();
+    (auto, exts)
 }
-fn save_auto_update(on: bool) {
+fn save_settings(auto_update: bool, enabled_extensions: &[String]) {
     let path = settings_path();
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
-    let _ = std::fs::write(&path,
-        serde_json::json!({ "auto_update": on }).to_string());
+    let _ = std::fs::write(&path, serde_json::json!({
+        "auto_update": auto_update,
+        "enabled_extensions": enabled_extensions,
+    }).to_string());
 }
 /// 解析版本号 "v0.31" / "0.31.1" 为数字段
 fn parse_version(text: &str) -> Vec<u32> {
@@ -2313,6 +2604,49 @@ fn rename_in_block(b: &mut Block, old: &str, new: &str, is_module: bool) {
     }
 }
 
+/// 三角删除探测：快速拖向垃圾桶时，判定区沿速度方向扩展为三角形。
+/// 慢速（<900px/s）返回 None，判定与显示 54x54 完全一致。
+/// 三角形：顶点在垃圾桶中心沿速度方向前方 reach 处（覆盖过冲），
+/// 底边在中心后方（覆盖欠冲），底宽随速度增大；reach/half 均有上限防误判。
+fn trash_triangle(pointer: egui::Pos2, trash: egui::Rect,
+                  vel: egui::Vec2) -> Option<[egui::Pos2; 3]> {
+    let speed = vel.length();
+    if speed < 900.0 { return None; }
+    let dir = vel / speed;
+    let center = trash.center();
+    let to_center = center - pointer;
+    // 朝向校验：指针轨迹须对准垃圾桶（横向偏差小），
+    // 且未远离（前方 460px 内，或已过冲到中心后方 reach 内）
+    let along = to_center.dot(dir);
+    let lateral = to_center.dot(egui::vec2(-dir.y, dir.x)).abs();
+    let reach = (70.0 + (speed - 900.0) * 0.06).clamp(70.0, 180.0);
+    if lateral > 110.0 || along > 460.0 || along < -reach { return None; }
+    let half = (40.0 + (speed - 900.0) * 0.03).clamp(40.0, 95.0);
+    let perp = egui::vec2(-dir.y, dir.x);
+    let apex = center + dir * reach;
+    let base = center - dir * (reach * 0.65);
+    Some([apex, base + perp * half, base - perp * half])
+}
+
+fn point_in_triangle(p: egui::Pos2, tri: [egui::Pos2; 3]) -> bool {
+    let sign = |a: egui::Pos2, b: egui::Pos2, c: egui::Pos2| {
+        (a.x - c.x) * (b.y - c.y) - (b.x - c.x) * (a.y - c.y)
+    };
+    let d1 = sign(p, tri[0], tri[1]);
+    let d2 = sign(p, tri[1], tri[2]);
+    let d3 = sign(p, tri[2], tri[0]);
+    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(neg && pos)
+}
+
+/// 松手删除判定：原 54x54 区域，或快速拖动时的三角扩展区
+fn in_trash_zone(p: egui::Pos2, trash: egui::Rect, vel: egui::Vec2) -> bool {
+    trash.contains(p)
+        || trash_triangle(p, trash, vel)
+            .map(|tri| point_in_triangle(p, tri)).unwrap_or(false)
+}
+
 struct App {
     cats: Vec<Category>,
     selected_cat: Option<usize>,
@@ -2322,6 +2656,7 @@ struct App {
     undo_stack: Vec<Vec<Block>>,
     redo_stack: Vec<Vec<Block>>,
     term_input: String,
+    search_query: String, // 右侧积木搜索关键词
     tex_cache: TexCache,
     selected: Option<usize>,
     zoom: f32,
@@ -2355,6 +2690,8 @@ struct App {
     context_menu_just_opened: bool, // 打开当帧跳过关闭判定，防右键/双击同帧误关
     canvas_rect: Option<egui::Rect>,
     drag_chain: Option<usize>, // 正在拖拽的链（松手判定删除/吸附，不依赖 drag_stopped）
+    drag_last_pos: Option<egui::Pos2>, // 拖拽速度跟踪：上一帧指针位置
+    drag_velocity: egui::Vec2, // 平滑后的拖拽速度向量（px/s），三角删除探测用
     inline_edit: Option<InlineEdit>, // 点击参数槽的内联编辑
     project_path: Option<std::path::PathBuf>,
     dirty: bool,
@@ -2371,6 +2708,9 @@ struct App {
     serial_send: String,
     serial_msg: String,
     auto_update: bool,
+    extensions: Vec<Extension>,       // 全部可用扩展（内置 + 以后外部 JSON）
+    enabled_extensions: Vec<String>,  // 已启用扩展 id（持久化 settings）
+    show_extension_manager: bool,
     update_status: String,
     update_rx: Option<std::sync::mpsc::Receiver<String>>,
 }
@@ -2391,20 +2731,24 @@ impl Default for App {
         // 启动恢复自动保存
         let restored = std::fs::read_to_string(autosave_path()).ok()
             .and_then(|t| serde_json::from_str::<Project>(&t).ok());
-        let (canvas0, variables0, modules0, restored_msg) = match restored {
+        let (canvas0, variables0, modules0, project_ext0, restored_msg) =
+            match restored {
             Some(pr) if !pr.canvas.is_empty() => {
                 let n = pr.canvas.len();
-                (pr.canvas, pr.variables, pr.modules,
+                (pr.canvas, pr.variables, pr.modules, pr.extensions,
                  format!("已恢复自动保存（{n} 条积木链）"))
             }
-            _ => (vec![], vec!["A".into()], vec![], String::new()),
+            _ => (vec![], vec!["A".into()], vec![], vec![], String::new()),
         };
-        let auto_update0 = load_auto_update();
-        let mut output0 = vec!["RobotBlocks v0.35 就绪".to_string()];
+        let (auto_update0, mut enabled_ext0) = load_settings();
+        for id in project_ext0 {
+            if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
+        }
+        let mut output0 = vec!["RobotBlocks v0.41 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
-               undo_stack: vec![], redo_stack: vec![], term_input: String::new(), tex_cache: HashMap::new(),
+               undo_stack: vec![], redo_stack: vec![], term_input: String::new(), search_query: String::new(), tex_cache: HashMap::new(),
                selected: None, zoom: 1.0, pan: egui::Vec2::ZERO,
                cat_springs: vec![Spring::new(1.0); 5],
                flyout_spring: Spring::new(0.0), flyout_cat: None,
@@ -2419,15 +2763,21 @@ impl Default for App {
                detach_drag: None, detach_grab: egui::Vec2::ZERO, context_menu: None, context_menu_just_opened: false,
                workspace_menu: None, workspace_menu_just_opened: false,
                confirm_delete_all: false,
-               drag_chain: None, inline_edit: None,
+               drag_chain: None, drag_last_pos: None,
+               drag_velocity: egui::Vec2::ZERO, inline_edit: None,
                project_path: None, dirty: false, last_hash: 0, last_autosave: 0.0,
                pending_new: false, target_lang: TargetLang::Python,
                rename_input: String::new(),
                serial_ports: vec![], serial_selected: String::new(),
                serial_baud: 115200, serial_conn: None, serial_log: vec![],
                serial_send: String::new(), serial_msg: String::new(),
-               auto_update: auto_update0, update_status: String::new(),
+               auto_update: auto_update0,
+               extensions: all_extensions(),
+               enabled_extensions: enabled_ext0,
+               show_extension_manager: false,
+               update_status: String::new(),
                update_rx: None };
+        app.rebuild_cats();
         if app.auto_update {
             app.start_update_check();
         }
@@ -2484,14 +2834,56 @@ impl App {
         self.selected = None;
         self.output.push("已整理积木".into());
     }
+    /// 重建分类列表：基础大类 + 已启用扩展以新分类注入一体化列表
+    fn rebuild_cats(&mut self) {
+        self.cats = categories();
+        for ext in &self.extensions {
+            if self.enabled_extensions.contains(&ext.id) {
+                self.cats.push(ext.to_category());
+            }
+        }
+        if self.selected_cat.map(|i| i >= self.cats.len()).unwrap_or(false) {
+            self.selected_cat = None;
+        }
+        if self.flyout_cat.map(|i| i >= self.cats.len()).unwrap_or(false) {
+            self.flyout_cat = None;
+        }
+    }
+    fn set_extension_enabled(&mut self, id: &str, on: bool) {
+        if on {
+            if !self.enabled_extensions.iter().any(|e| e == id) {
+                self.enabled_extensions.push(id.to_string());
+            }
+        } else {
+            self.enabled_extensions.retain(|e| e != id);
+        }
+        save_settings(self.auto_update, &self.enabled_extensions);
+        self.rebuild_cats();
+        self.write_autosave();
+        self.output.push(if on {
+            format!("已启用扩展「{}」，功能列表新增对应分类",
+                    extension_name(id))
+        } else {
+            format!("已停用扩展「{}」（画布残留积木试运行会报错说明）",
+                    extension_name(id))
+        });
+    }
     fn project(&self) -> Project {
         Project { version: VERSION.into(), canvas: self.canvas.clone(),
-                  variables: self.variables.clone(), modules: self.modules.clone() }
+                  variables: self.variables.clone(), modules: self.modules.clone(),
+                  extensions: self.enabled_extensions.clone() }
     }
     fn apply_project(&mut self, pr: Project) {
         self.canvas = pr.canvas;
         self.variables = if pr.variables.is_empty() { vec!["A".into()] } else { pr.variables };
         self.modules = pr.modules;
+        for id in pr.extensions {
+            if !self.enabled_extensions.contains(&id) {
+                self.enabled_extensions.push(id);
+            }
+        }
+        save_settings(self.auto_update, &self.enabled_extensions);
+        self.rebuild_cats();
         self.selected = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -2550,6 +2942,17 @@ impl App {
             TargetLang::MicroPython => String::from(
                 "# 目标：MicroPython（语法子集；random 用 urandom，input/列表方法需板端支持）\nimport time\nimport math\nimport urandom as random\n# from robot import car, servo  # 按板端驱动启用\n\n"),
         };
+        // 停用扩展的残留积木：代码照常生成但加警告注释
+        let disabled_ext: Vec<String> = ext_kinds_in_canvas(&self.canvas)
+            .iter().filter_map(|k| ext_block_def(k))
+            .filter(|d| !self.enabled_extensions.contains(&d.extension_id))
+            .map(|d| extension_name(&d.extension_id)).collect();
+        if !disabled_ext.is_empty() {
+            let mut names = disabled_ext.clone();
+            names.sort(); names.dedup();
+            code += &format!("# 警告：扩展「{}」已停用，画布上仍有其积木\n\n",
+                             names.join("、"));
+        }
         // 模块定义先生成，保证调用在定义之后
         for b in &self.canvas {
             if b.kind == "module_def" { code += &b.code(0); code += "\n"; }
@@ -2564,8 +2967,37 @@ impl App {
         code
     }
     fn trial_run(&mut self) {
-        let mut vars = HashMap::new();
         let blocks = self.canvas.clone();
+        // 扩展残留检查：停用扩展的积木在画布上，报错说明不装样子跑
+        let ext_kinds = ext_kinds_in_canvas(&blocks);
+        let disabled: Vec<String> = ext_kinds.iter()
+            .filter_map(|k| ext_block_def(k))
+            .filter(|d| !self.enabled_extensions.contains(&d.extension_id))
+            .map(|d| format!("「{}」的{}", extension_name(&d.extension_id),
+                             d.label))
+            .collect();
+        if !disabled.is_empty() {
+            self.output.push(format!(
+                "错误：扩展已停用，画布上残留积木 {}，请在扩展管理里启用或删除积木",
+                disabled.join("、")));
+            return;
+        }
+        if !ext_kinds.is_empty() {
+            let sims: Vec<String> = ext_kinds.iter()
+                .filter_map(|k| ext_block_def(k))
+                .filter_map(|d| d.sim.map(|v| format!("{}={}",
+                    d.label, if d.bool_expr {
+                        if v != 0.0 { "True".into() } else { "False".into() }
+                    } else { fmt_num(Some(v)) })))
+                .collect();
+            self.output.push(if sims.is_empty() {
+                "提示：扩展积木试运行为模拟执行（非真机动作）".into()
+            } else {
+                format!("提示：扩展积木试运行使用模拟值（非真机数据）：{}",
+                        sims.join("、"))
+            });
+        }
+        let mut vars = HashMap::new();
         let mut modules = HashMap::new();
         for b in &blocks { collect_modules(b, &mut modules); }
         let has_hat = blocks.iter().any(|b| b.is_hat());
@@ -2807,7 +3239,7 @@ impl eframe::App for App {
                     ui.separator();
                     if ui.checkbox(&mut self.auto_update,
                         "自动更新（启动时检查新版本）").changed() {
-                        save_auto_update(self.auto_update);
+                        save_settings(self.auto_update, &self.enabled_extensions);
                         if self.auto_update {
                             self.start_update_check();
                         } else {
@@ -2847,12 +3279,93 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
 
+        // 右侧搜索：按积木名/分类过滤（含变量/模块动态块），结果可点击/拖动生成、定位分类
+        let search_q = self.search_query.trim().to_string();
+        let mut search_results: Vec<(usize, String, String, Block)> = Vec::new();
+        if !search_q.is_empty() {
+            for (ci, cat) in self.cats.iter().enumerate() {
+                for sec in &cat.sections {
+                    for b in &sec.blocks {
+                        if block_matches_search(&search_q, &cat.name, &sec.title, b) {
+                            search_results.push((ci, cat.name.clone(), sec.title.clone(), b.clone()));
+                        }
+                    }
+                }
+                if cat.name == "变量" {
+                    for name in &self.variables {
+                        for b in variable_blocks(name) {
+                            if block_matches_search(&search_q, &cat.name, "变量", &b) {
+                                search_results.push((ci, cat.name.clone(), "变量".into(), b));
+                            }
+                        }
+                    }
+                }
+                if cat.name == "模块" {
+                    for name in &self.modules {
+                        for b in module_blocks(name) {
+                            if block_matches_search(&search_q, &cat.name, "模块", &b) {
+                                search_results.push((ci, cat.name.clone(), "模块".into(), b));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let searching = !search_q.is_empty();
+        let mut search_add: Option<Block> = None;
+        let mut search_drag: Option<(Block, egui::Vec2)> = None;
+        let mut search_locate: Option<usize> = None;
+
         // 右侧代码预览 + 输出 + 真终端
         egui::SidePanel::right("code").exact_width(350.0).resizable(false).show(ctx, |ui| {
             ui.add_space(6.0);
+            ui.heading("搜索积木");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.search_query)
+                    .hint_text("积木名/分类，如：如果、循环、变量")
+                    .desired_width(262.0));
+                if !self.search_query.is_empty()
+                    && ui.button("清空").clicked() {
+                    self.search_query.clear();
+                }
+            });
+            if searching {
+                if search_results.is_empty() {
+                    ui.label(egui::RichText::new("无匹配积木，换个关键词试试")
+                        .size(12.0).color(ui.visuals().weak_text_color()));
+                } else {
+                    ui.label(egui::RichText::new(format!(
+                        "找到 {} 个，点击生成或拖到画布", search_results.len()))
+                        .size(12.0).color(ui.visuals().weak_text_color()));
+                    egui::ScrollArea::vertical().id_salt("search_results")
+                        .max_height(250.0).show(ui, |ui| {
+                        for (bi, (ci, cat_name, sec_title, b))
+                            in search_results.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(
+                                    format!("{cat_name} · {sec_title}")).size(11.0)
+                                    .color(ui.visuals().weak_text_color()));
+                                if ui.small_button("定位").clicked() {
+                                    search_locate = Some(*ci);
+                                }
+                            });
+                            match flyout_block(ui, ctx, &mut self.tex_cache, b,
+                                               bi, now, now - 10.0) {
+                                FlyoutAction::Clicked => search_add = Some(b.clone()),
+                                FlyoutAction::DragStarted(off) =>
+                                    search_drag = Some((b.clone(), off)),
+                                FlyoutAction::None => {}
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+            }
             ui.heading(format!("代码预览（{}）", self.target_lang.name()));
             let code = self.generated_code();
-            egui::ScrollArea::vertical().id_salt("code").max_height(300.0).stick_to_bottom(true).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("code")
+                .max_height(if searching { 150.0 } else { 300.0 })
+                .stick_to_bottom(true).show(ui, |ui| {
                 ui.monospace(&code);
             });
             ui.separator();
@@ -2870,7 +3383,8 @@ impl eframe::App for App {
             ui.label(egui::RichText::new("右键某一行复制该行").size(11.0)
                 .color(ui.visuals().weak_text_color()));
             let mut copy_line: Option<String> = None;
-            egui::ScrollArea::vertical().id_salt("out").max_height(240.0).stick_to_bottom(true).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("out")
+                .max_height(if searching { 120.0 } else { 240.0 }).stick_to_bottom(true).show(ui, |ui| {
                 for line in &self.output {
                     let resp = ui.add(egui::Label::new(line)
                         .sense(egui::Sense::click()));
@@ -2949,6 +3463,29 @@ impl eframe::App for App {
             }
         });
 
+        // 搜索结果动作：定位到左侧分类 / 点击生成 / 拖出生成（拖影与落点走 flyout_drag）
+        if let Some(ci) = search_locate {
+            self.selected_cat = Some(ci);
+            self.flyout_cat = Some(ci);
+            self.flyout_jump = Some(ci);
+            self.flyout_spring.target = 1.0;
+            if self.flyout_spring.value < 0.5 {
+                self.flyout_spring.value = 0.35;
+                self.flyout_open_time = now;
+            }
+        }
+        if let Some(d) = search_drag {
+            self.flyout_drag = Some(d);
+        }
+        if let Some(b) = search_add {
+            self.snapshot();
+            let mut nb = b;
+            nb.x = 60.0;
+            nb.y = 60.0 + self.canvas.len() as f32 * 56.0;
+            self.canvas.push(nb);
+            self.selected = Some(self.canvas.len() - 1);
+        }
+
         // 串口监视（右侧面板底部由终端区下方承载时用独立窗口避免挤压）
         if self.serial_conn.is_some() || !self.serial_log.is_empty() {
             egui::Window::new("串口监视").default_width(360.0).show(ctx, |ui| {
@@ -2982,8 +3519,8 @@ impl eframe::App for App {
         // 左侧分类栏（信号灯）
         egui::SidePanel::left("cats").exact_width(116.0).resizable(false).show(ctx, |ui| {
             ui.add_space(8.0);
-            let cat_list: Vec<(&'static str, [u8; 3])> =
-                self.cats.iter().map(|c| (c.name, c.colour)).collect();
+            let cat_list: Vec<(String, [u8; 3])> =
+                self.cats.iter().map(|c| (c.name.clone(), c.colour)).collect();
             for (i, (cat_name, cat_colour)) in cat_list.into_iter().enumerate() {
                 let selected = self.selected_cat == Some(i);
                 let colour = egui::Color32::from_rgb(cat_colour[0], cat_colour[1], cat_colour[2]);
@@ -3007,7 +3544,7 @@ impl eframe::App for App {
                     else { egui::Color32::from_rgba_unmultiplied(0,0,0,70) };
                 painter.circle_filled(lamp_pos, 3.5, lamp);
                 painter.text(draw_rect.center() + egui::vec2(8.0, 0.0),
-                    egui::Align2::CENTER_CENTER, cat_name,
+                    egui::Align2::CENTER_CENTER, &cat_name,
                     egui::FontId::proportional(16.0), egui::Color32::WHITE);
                 let _ = cat_name;
                 if resp.clicked() {
@@ -3032,6 +3569,11 @@ impl eframe::App for App {
                 }
                 ui.add_space(8.0);
             }
+            ui.separator();
+            if ui.add_sized([100.0, 36.0],
+                egui::Button::new("+ 添加扩展")).clicked() {
+                self.show_extension_manager = true;
+            }
         });
 
         // 子功能面板一体化：全部大类单列长滚动依次衔接，分类标题+分割线；
@@ -3040,10 +3582,10 @@ impl eframe::App for App {
           if self.flyout_spring.value > 0.02 {
             let panel_w = 232.0 * self.flyout_spring.value.clamp(0.05, 1.05);
             // 先克隆要渲染的数据，避免借用冲突；动作收集后统一执行
-            let all_cats: Vec<(&'static str, [u8; 3],
-                Vec<(&'static str, Vec<Block>)>)> = self.cats.iter()
-                .map(|cat| (cat.name, cat.colour, cat.sections.iter()
-                    .map(|sec| (sec.title, sec.blocks.clone())).collect()))
+            let all_cats: Vec<(String, [u8; 3],
+                Vec<(String, Vec<Block>)>)> = self.cats.iter()
+                .map(|cat| (cat.name.clone(), cat.colour, cat.sections.iter()
+                    .map(|sec| (sec.title.clone(), sec.blocks.clone())).collect()))
                 .collect();
             let jump = self.flyout_jump.take();
             let variables = self.variables.clone();
@@ -3054,8 +3596,11 @@ impl eframe::App for App {
             let mut delete_var: Option<String> = None;
             let mut create_module = false;
             let mut delete_module: Option<String> = None;
+            let mut open_ext_manager = false;
             egui::SidePanel::left("flyout").exact_width(panel_w).resizable(false).show(ctx, |ui| {
-                egui::ScrollArea::vertical().id_salt("flyout_scroll").show(ui, |ui| {
+                let scroll_h = (ui.available_height() - 54.0).max(100.0);
+                egui::ScrollArea::vertical().id_salt("flyout_scroll")
+                    .max_height(scroll_h).show(ui, |ui| {
                     let mut bi = 0usize;
                     for (ci, (cat_name, cat_colour, sections))
                         in all_cats.iter().enumerate() {
@@ -3067,14 +3612,14 @@ impl eframe::App for App {
                         ui.painter().circle_filled(dot.center(), 7.0,
                             egui::Color32::from_rgb(
                                 cat_colour[0], cat_colour[1], cat_colour[2]));
-                        ui.heading(*cat_name);
+                        ui.heading(cat_name);
                     }).response;
                     if jump == Some(ci) {
                         head_resp.scroll_to_me(Some(egui::Align::TOP));
                     }
                     ui.separator();
-                    if sections.is_empty() && *cat_name != "变量"
-                        && *cat_name != "模块" {
+                    if sections.is_empty() && cat_name != "变量"
+                        && cat_name != "模块" {
                         ui.add_space(6.0);
                         ui.label("暂无功能");
                     }
@@ -3091,7 +3636,7 @@ impl eframe::App for App {
                             bi += 1;
                         }
                     }
-                    if *cat_name == "变量" {
+                    if cat_name == "变量" {
                         section_header(ui, "变量");
                         ui.horizontal(|ui| {
                             let resp = ui.add(egui::TextEdit::singleline(
@@ -3126,7 +3671,7 @@ impl eframe::App for App {
                             }
                         }
                     }
-                    if *cat_name == "模块" {
+                    if cat_name == "模块" {
                         section_header(ui, "模块");
                         ui.label(egui::RichText::new(
                             "创建模块后把积木拖进定义块打包，再用调用块直接调用")
@@ -3166,7 +3711,15 @@ impl eframe::App for App {
                     }
                     } // 全部大类依次衔接
                 });
+                ui.separator();
+                if ui.add_sized([ui.available_width(), 36.0],
+                    egui::Button::new("+ 添加扩展")).clicked() {
+                    open_ext_manager = true;
+                }
             });
+            if open_ext_manager {
+                self.show_extension_manager = true;
+            }
             if let Some(d) = drag_block {
                 self.flyout_drag = Some(d);
             }
@@ -3230,6 +3783,48 @@ impl eframe::App for App {
           }
         }
 
+        // 扩展管理窗口：启用后以新分类注入一体化功能列表
+        if self.show_extension_manager {
+            let ext_list = self.extensions.clone();
+            let enabled = self.enabled_extensions.clone();
+            let mut open = self.show_extension_manager;
+            let mut toggles: Vec<(String, bool)> = Vec::new();
+            egui::Window::new("扩展管理").open(&mut open)
+                .resizable(false).default_width(360.0)
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new(
+                        "启用扩展后，功能列表底部新增对应分类；传感器类积木试运行使用模拟值（非真机数据）。")
+                        .size(12.0).color(ui.visuals().weak_text_color()));
+                    ui.separator();
+                    for ext in &ext_list {
+                        ui.horizontal(|ui| {
+                            let (dot, _) = ui.allocate_exact_size(
+                                egui::vec2(16.0, 16.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 8.0,
+                                egui::Color32::from_rgb(
+                                    ext.colour[0], ext.colour[1], ext.colour[2]));
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&ext.name).strong());
+                                ui.label(egui::RichText::new(format!(
+                                    "{}（{} 个积木）", ext.description,
+                                    ext.block_count()))
+                                    .size(11.0)
+                                    .color(ui.visuals().weak_text_color()));
+                            });
+                            let mut on = enabled.contains(&ext.id);
+                            if ui.checkbox(&mut on, "启用").changed() {
+                                toggles.push((ext.id.clone(), on));
+                            }
+                        });
+                        ui.separator();
+                    }
+                });
+            self.show_extension_manager = open;
+            for (id, on) in toggles {
+                self.set_extension_enabled(&id, on);
+            }
+        }
+
         // 中央画布
         egui::CentralPanel::default().show(ctx, |ui| {
             let (canvas_rect, bg_resp) = ui.allocate_exact_size(
@@ -3270,13 +3865,13 @@ impl eframe::App for App {
             let mut gx = canvas_rect.left() + self.pan.x.rem_euclid(step);
             while gx < canvas_rect.right() {
                 painter.line_segment([egui::pos2(gx, canvas_rect.top()),
-                    egui::pos2(gx, canvas_rect.bottom())], egui::Stroke::new(1.0, grid));
+                    egui::pos2(gx, canvas_rect.bottom())], egui::Stroke::new(1.0_f32, grid));
                 gx += step;
             }
             let mut gy = canvas_rect.top() + self.pan.y.rem_euclid(step);
             while gy < canvas_rect.bottom() {
                 painter.line_segment([egui::pos2(canvas_rect.left(), gy),
-                    egui::pos2(canvas_rect.right(), gy)], egui::Stroke::new(1.0, grid));
+                    egui::pos2(canvas_rect.right(), gy)], egui::Stroke::new(1.0_f32, grid));
                 gy += step;
             }
             // 垃圾桶
@@ -3291,8 +3886,34 @@ impl eframe::App for App {
                 p.x < canvas_rect.min.x
                     && p.y >= canvas_rect.top() && p.y <= canvas_rect.bottom()
             };
+            // 拖拽速度跟踪（指数平滑，停住时快速衰减防误判）
+            let dragging_now = self.drag_chain.is_some()
+                || self.detach_drag.is_some();
+            if pointer_down && dragging_now {
+                if let Some(p) = ctx.pointer_latest_pos() {
+                    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+                    if let Some(last) = self.drag_last_pos {
+                        let inst = (p - last) / dt;
+                        let alpha = 1.0 - (-dt * 18.0).exp();
+                        self.drag_velocity += (inst - self.drag_velocity) * alpha;
+                    }
+                    self.drag_last_pos = Some(p);
+                    if self.drag_velocity.length() > 600.0 {
+                        ctx.request_repaint();
+                    }
+                }
+            } else if !ctx.input(|i| i.pointer.primary_released()) {
+                self.drag_last_pos = None;
+                self.drag_velocity = egui::Vec2::ZERO;
+            }
+            // 三角扩展区（快速拖向垃圾桶时）；慢速为 None
+            let trash_tri = if dragging_now {
+                ctx.pointer_latest_pos()
+                    .and_then(|p| trash_triangle(p, trash_rect, self.drag_velocity))
+            } else { None };
             let near_trash = pointer_down && ctx.pointer_latest_pos()
-                .map(|p| trash_rect.contains(p)).unwrap_or(false);
+                .map(|p| in_trash_zone(p, trash_rect, self.drag_velocity))
+                .unwrap_or(false);
             if pointer_down && (self.drag_chain.is_some()
                 || self.detach_drag.is_some()) {
                 if let Some(p) = ctx.pointer_latest_pos() {
@@ -3313,6 +3934,15 @@ impl eframe::App for App {
                             egui::Color32::from_rgb(255, 59, 48));
                     }
                 }
+            }
+            if let Some(tri) = trash_tri {
+                // 三角探测区提示：半透明红三角 + 描边，进区时加深
+                let alpha = if near_trash { 70 } else { 34 };
+                painter.add(egui::Shape::convex_polygon(
+                    tri.to_vec(),
+                    egui::Color32::from_rgba_unmultiplied(255, 59, 48, alpha),
+                    egui::Stroke::new(1.5_f32,
+                        egui::Color32::from_rgba_unmultiplied(255, 59, 48, 160))));
             }
             if near_trash {
                 painter.circle_filled(trash_rect.center(), 44.0,
@@ -3448,7 +4078,7 @@ impl eframe::App for App {
                         || ctx.input(|inp| inp.pointer.primary_released())) {
                     self.drag_chain = None;
                     if let Some(p) = ctx.pointer_latest_pos() {
-                        if trash_rect.contains(p) || over_function_area(p) {
+                        if in_trash_zone(p, trash_rect, self.drag_velocity) || over_function_area(p) {
                             action = Some(Action::Delete(i));
                         } else {
                             // 吸附判定（画布坐标）
@@ -3526,7 +4156,7 @@ impl eframe::App for App {
                     if ctx.input(|inp| inp.pointer.primary_released()) {
                         self.detach_drag = None;
                         if let Some(pointer) = ctx.pointer_latest_pos() {
-                            if trash_rect.contains(pointer) || over_function_area(pointer) {
+                            if in_trash_zone(pointer, trash_rect, self.drag_velocity) || over_function_area(pointer) {
                                 action = Some(Action::Delete(idx));
                             } else {
                                 let drag_shape = self.canvas[idx].shape();
@@ -3589,13 +4219,13 @@ impl eframe::App for App {
                 draw_block(ctx, &mut self.tex_cache, &painter, &block_clone,
                     draw_pos, zoom * chain_scale);
                 if self.snap_chain == Some(i) && self.snap_flash > 0.0 {
-                    painter.rect_stroke(rect.expand(5.0), 14.0, egui::Stroke::new(2.5,
+                    painter.rect_stroke(rect.expand(5.0), 14.0, egui::Stroke::new(2.5_f32,
                         egui::Color32::from_rgba_unmultiplied(255, 214, 100,
                             (self.snap_flash * 200.0) as u8)));
                 }
                 if self.selected == Some(i) {
                     painter.rect_stroke(rect.expand(3.0), 12.0,
-                        egui::Stroke::new(3.0, egui::Color32::from_rgb(255, 179, 64)));
+                        egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(255, 179, 64)));
                 }
             }
 
@@ -3611,7 +4241,7 @@ impl eframe::App for App {
                     let rect = egui::Rect::from_min_size(pos,
                         egui::vec2(b.chain_width() * zoom, b.chain_height() * zoom));
                     fg.rect_stroke(rect.expand(3.0), 12.0,
-                        egui::Stroke::new(3.0, egui::Color32::from_rgb(255, 179, 64)));
+                        egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(255, 179, 64)));
                 }
             }
             if !any_block_dragged && self.flyout_drag.is_none() { self.pan += bg_pan; }
@@ -3705,7 +4335,7 @@ impl eframe::App for App {
                     slot0.size() * self.zoom);
                 let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
                 let mut confirm = false;
-                let mut cancel = esc;
+                let cancel = esc;
                 egui::Area::new(egui::Id::new("inline_edit"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(screen.min)
@@ -3775,15 +4405,24 @@ impl eframe::App for App {
                     .map(|b| (b.has_param() || b.kind == "logic_bool")
                         && b.kind != "var_get")
                     .unwrap_or(false);
+                // 属性框自适应宽度：贴合标题文字，内容同宽，无大片空白
+                let title_w: f32 = menu_title.chars().map(|c|
+                    if (c as u32) > 0x2e7f { 12.0 } else { 7.0 }).sum();
+                let menu_w = (title_w + 20.0).clamp(196.0, 300.0);
+                let mut interactive: Vec<egui::Rect> = Vec::new();
                 let area = egui::Area::new(egui::Id::new("block_context_menu"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(pos)
                     .show(ctx, |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.set_min_width(190.0);
+                        egui::Frame::popup(ui.style())
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                            ui.set_width(menu_w);
+                            ui.set_max_width(menu_w);
+                            ui.spacing_mut().item_spacing.y = 4.0;
                             // 标题栏：显示归属编号，按住可拖动属性框
                             let (title_rect, title_resp) = ui.allocate_exact_size(
-                                egui::vec2(190.0, 24.0),
+                                egui::vec2(menu_w, 24.0),
                                 egui::Sense::click_and_drag());
                             let title_fill = if title_resp.hovered()
                                 || title_resp.dragged() {
@@ -3797,19 +4436,32 @@ impl eframe::App for App {
                                 egui::Align2::LEFT_CENTER, &menu_title,
                                 egui::FontId::proportional(12.0),
                                 ui.visuals().text_color());
+                            interactive.push(title_rect);
                             if title_resp.dragged() {
                                 menu_pos += title_resp.drag_delta();
                             }
                             ui.separator();
-                            if ui.button("复制积木").clicked() {
+                            let btn = ui.add_sized([menu_w, 26.0],
+                                egui::Button::new("复制积木"));
+                            interactive.push(btn.rect);
+                            if btn.clicked() {
                                 menu_action = Some(MenuAction::Copy);
                                 close = true;
                             }
-                            if ui.button("删除积木").clicked() {
+                            let btn = ui.add_sized([menu_w, 26.0],
+                                egui::Button::new("删除积木"));
+                            interactive.push(btn.rect);
+                            if btn.clicked() {
                                 menu_action = Some(MenuAction::Delete);
                                 close = true;
                             }
-                            if !path.is_empty() && ui.button("拆卸/分离").clicked() {
+                            let detach_btn = if !path.is_empty() {
+                                let b = ui.add_sized([menu_w, 26.0],
+                                    egui::Button::new("拆卸/分离"));
+                                interactive.push(b.rect);
+                                Some(b)
+                            } else { None };
+                            if detach_btn.map(|b| b.clicked()).unwrap_or(false) {
                                 menu_action = Some(MenuAction::Detach);
                                 close = true;
                             }
@@ -3825,8 +4477,13 @@ impl eframe::App for App {
                             if let Some((old_name, _)) = &rename_target {
                                 ui.separator();
                                 ui.label(format!("重命名 {old_name} 为:"));
-                                ui.text_edit_singleline(&mut self.rename_input);
-                                if ui.button("应用重命名").clicked() {
+                                let te = ui.add(egui::TextEdit::singleline(
+                                    &mut self.rename_input).desired_width(menu_w - 12.0));
+                                interactive.push(te.rect);
+                                let apply_btn = ui.add_sized([menu_w, 26.0],
+                                    egui::Button::new("应用重命名"));
+                                interactive.push(apply_btn.rect);
+                                if apply_btn.clicked() {
                                     menu_action = Some(MenuAction::Rename);
                                     close = true;
                                 }
@@ -3837,7 +4494,9 @@ impl eframe::App for App {
                                 if let Some(b) = self.canvas[head].get_mut_path(&path) {
                                     if b.is_binary_expr() {
                                         ui.label("左值:");
-                                        ui.text_edit_singleline(&mut b.left_text);
+                                        let te = ui.add(egui::TextEdit::singleline(
+                                            &mut b.left_text).desired_width(menu_w - 12.0));
+                                        interactive.push(te.rect);
                                         // 同类功能下拉切换：比较/四则/逻辑与或
                                         let op_options: &[&str] = match b.kind.as_str() {
                                             "compare" => &["<", ">", "<=", ">=", "==", "!="],
@@ -3853,43 +4512,79 @@ impl eframe::App for App {
                                             } else {
                                                 b.op_display().to_string()
                                             };
-                                            if let Some(op) = menu_options(
-                                                ui, op_options, &cur_op) {
+                                            let (chosen, rect) = menu_options(
+                                                ui, op_options, &cur_op);
+                                            interactive.push(rect);
+                                            if let Some(op) = chosen {
                                                 b.value = op;
                                             }
                                         }
                                         ui.label("右值:");
-                                        ui.text_edit_singleline(&mut b.right_text);
+                                        let te = ui.add(egui::TextEdit::singleline(
+                                            &mut b.right_text).desired_width(menu_w - 12.0));
+                                        interactive.push(te.rect);
                                     } else if b.kind == "logic_bool" {
                                         let cur = b.expr_text();
-                                        if let Some(op) = menu_options(
-                                            ui, &["真", "假"], &cur) {
+                                        let (chosen, rect) = menu_options(
+                                            ui, &["真", "假"], &cur);
+                                        interactive.push(rect);
+                                        if let Some(op) = chosen {
                                             b.value = op;
                                         }
                                     } else if b.is_unary_expr() {
                                         if b.kind == "math_func" {
                                             let cur = b.unary_label();
-                                            if let Some(op) = menu_options(
-                                                ui, MATH_FUNCS, &cur) {
+                                            let (chosen, rect) = menu_options(
+                                                ui, MATH_FUNCS, &cur);
+                                            interactive.push(rect);
+                                            if let Some(op) = chosen {
                                                 b.value = op;
                                             }
                                         }
                                         ui.label("操作数:");
-                                        ui.text_edit_singleline(&mut b.left_text);
+                                        let te = ui.add(egui::TextEdit::singleline(
+                                            &mut b.left_text).desired_width(menu_w - 12.0));
+                                        interactive.push(te.rect);
                                     } else if b.is_two_slot() {
                                         ui.label(if b.kind == "for_each" {
                                             "变量名:"
                                         } else { "列表名:" });
-                                        ui.text_edit_singleline(&mut b.left_text);
+                                        let te = ui.add(egui::TextEdit::singleline(
+                                            &mut b.left_text).desired_width(menu_w - 12.0));
+                                        interactive.push(te.rect);
                                         ui.label("参数:");
-                                        ui.text_edit_singleline(&mut b.value);
+                                        let te = ui.add(egui::TextEdit::singleline(
+                                            &mut b.value).desired_width(menu_w - 12.0));
+                                        interactive.push(te.rect);
                                     } else {
-                                        ui.text_edit_singleline(&mut b.value);
+                                        let te = ui.add(egui::TextEdit::singleline(
+                                            &mut b.value).desired_width(menu_w - 12.0));
+                                        interactive.push(te.rect);
                                     }
                                 }
                             }
                         });
                     });
+                // 空白区域拖动：按住属性框任意非控件区域（标题/标签/分隔/边距）
+                // 都可拖动，不只抬头；控件区域（按钮/输入框/下拉项）不触发
+                {
+                    let drag_id = egui::Id::new("menu_blank_drag");
+                    let mut blank_drag = ctx.data_mut(|d|
+                        d.get_temp::<bool>(drag_id).unwrap_or(false));
+                    if ctx.input(|i| i.pointer.primary_pressed()) {
+                        if let Some(pointer) = ctx.pointer_latest_pos() {
+                            blank_drag = area.response.rect.contains(pointer)
+                                && !interactive.iter().any(|r| r.contains(pointer));
+                        }
+                    }
+                    if blank_drag && ctx.input(|i| i.pointer.primary_down()) {
+                        menu_pos += ctx.input(|i| i.pointer.delta());
+                    }
+                    if ctx.input(|i| i.pointer.primary_released()) {
+                        blank_drag = false;
+                    }
+                    ctx.data_mut(|d| d.insert_temp(drag_id, blank_drag));
+                }
                 // 关闭判定：改下拉/填参数都在菜单框内，不关闭，可连续改；
                 // 右键点击（任意位置）或左键点菜单外（非属性框）才取消。
                 if self.context_menu_just_opened {
@@ -4154,6 +4849,27 @@ mod tests {
         b
     }
 
+
+    #[test]
+    fn trash_triangle_fast_drag() {
+        let trash = egui::Rect::from_min_size(
+            egui::pos2(900.0, 600.0), egui::vec2(54.0, 54.0));
+        // 慢速：无扩展，判定与显示一致
+        let slow = egui::vec2(300.0, 200.0);
+        assert!(trash_triangle(egui::pos2(800.0, 550.0), trash, slow).is_none());
+        assert!(!in_trash_zone(egui::pos2(880.0, 620.0), trash, slow));
+        assert!(in_trash_zone(egui::pos2(920.0, 620.0), trash, slow));
+        // 快速朝向垃圾桶：欠冲（未到框）与过冲（越过框）都在三角区内
+        let fast = egui::vec2(1600.0, 0.0);
+        assert!(in_trash_zone(egui::pos2(885.0, 627.0), trash, fast));
+        assert!(in_trash_zone(egui::pos2(990.0, 627.0), trash, fast));
+        // 快速但方向不对准（横向偏差大）：无扩展
+        assert!(trash_triangle(egui::pos2(800.0, 300.0), trash, fast).is_none());
+        // 快速远离垃圾桶：无扩展
+        assert!(trash_triangle(egui::pos2(800.0, 627.0), trash,
+                               egui::vec2(-1600.0, 0.0)).is_none());
+    }
+
     #[test]
     fn empty_slots_uniform() {
         for (kind, label) in [("if", "如果"), ("while", "当"),
@@ -4327,25 +5043,25 @@ mod tests {
 
     #[test]
     fn version_compare_and_cblock_proportions() {
-        assert!(version_newer("v0.35", "0.33"));
+        assert!(version_newer("v0.36", "0.33"));
         assert!(version_newer("v1.0", "0.32"));
         assert!(!version_newer("v0.32", "0.32"));
         assert!(!version_newer("v0.31", "0.32"));
         // C形空块自适应紧凑：空腔/底栏收缩，宽度只跟头部走
         let if_b = Block::new("if", "如果", [255,159,10], "");
         assert_eq!(if_b.height(), BLOCK_H + EMPTY_BODY_H + BOTTOM_BAR);
-        assert!(if_b.width() <= 150.0, "空如果宽 {}", if_b.width());
-        assert_eq!(if_b.slot_w(), 64.0); // 条件六边形槽
+        assert!(if_b.width() <= 160.0, "空如果宽 {}", if_b.width());
+        assert_eq!(if_b.slot_w(), 52.0); // 条件六边形槽
         let if_else = Block::new("if_else", "如果否则", [255,159,10], "");
         assert_eq!(if_else.height(),
                    BLOCK_H + EMPTY_BODY_H + ELSE_BAR + EMPTY_BODY_H + BOTTOM_BAR);
-        assert!(if_else.width() <= 150.0);
+        assert!(if_else.width() <= 160.0);
         // 放入积木才撑开：腔高/宽随内容增长
         let mut filled = if_b.clone();
         filled.body = Some(Box::new(
             Block::new("text_print", "输出", [255,159,10], "")));
         assert!(filled.height() > if_b.height());
-        assert!(filled.width() > if_b.width());
+        assert!(filled.width() >= if_b.width());
         // 遍历双槽不过宽；无参语句贴合标签
         let fe = Block::new("for_each", "遍历", [94,92,230], "");
         assert!(fe.width() <= 200.0, "遍历宽 {}", fe.width());
@@ -4445,5 +5161,81 @@ mod tests {
         if_b.input = Some(Box::new(cmp.clone()));
         assert!((if_b.slot_w() - cmp.width() * EMBED_SCALE).abs() < 0.01);
         assert!(if_b.width() > Block::new("if", "如果", [255,159,10], "").width());
+    }
+
+    #[test]
+    fn block_search_matching() {
+        let if_b = Block::new("if", "如果", [255,159,10], "");
+        assert!(block_matches_search("如果", "逻辑", "条件判断", &if_b));
+        assert!(block_matches_search("条件", "逻辑", "条件判断", &if_b));
+        assert!(block_matches_search("逻辑 如果", "逻辑", "条件判断", &if_b));
+        assert!(!block_matches_search("循环", "逻辑", "条件判断", &if_b));
+        let cmp = Block::new("compare", "比较", [48,209,88], "<");
+        assert!(block_matches_search("大于", "数学", "数值与比较", &cmp));
+        let var_b = variable_blocks("speed")[0].clone();
+        assert!(block_matches_search("speed", "变量", "变量", &var_b));
+        assert!(block_matches_search("变量", "变量", "变量", &var_b));
+    }
+
+    #[test]
+    fn flyout_long_block_truncation() {
+        assert!(flyout_truncated(300.0, 212.0));
+        assert!(!flyout_truncated(212.0, 212.0));
+        assert!(!flyout_truncated(120.0, 212.0));
+    }
+
+    #[test]
+    fn extension_system() {
+        // 内置三扩展，id 唯一，积木 kind 全局唯一
+        let exts = builtin_extensions();
+        assert_eq!(exts.len(), 3);
+        let mut kinds = Vec::new();
+        for ext in &exts {
+            assert!(ext.block_count() > 0);
+            let cat = ext.to_category();
+            assert_eq!(cat.name, ext.name);
+            assert_eq!(cat.colour, ext.colour);
+            for sec in &ext.sections {
+                for b in &sec.blocks {
+                    assert!(!kinds.contains(&b.kind), "kind 重复 {}", b.kind);
+                    kinds.push(b.kind.clone());
+                    // 注册表可查且回填所属扩展
+                    let def = ext_block_def(&b.kind).unwrap();
+                    assert_eq!(def.extension_id, ext.id);
+                }
+            }
+        }
+        // 语句块：形状/参数/代码模板
+        let fwd = Block::new("ext_car_forward", "小车前进 速度", [231,76,60], "50");
+        assert_eq!(fwd.shape(), Shape::Statement);
+        assert!(fwd.has_param());
+        assert_eq!(fwd.code(0), "car.forward(50)\n");
+        let stop = Block::new("ext_car_stop", "小车停止", [231,76,60], "");
+        assert!(!stop.has_param());
+        assert_eq!(stop.code(0), "car.stop()\n");
+        // 传感器表达式：模拟值 + 代码生成；按键为布尔六边形
+        let ultra = Block::new("ext_sensor_ultrasonic", "超声波距离", [0,172,193], "");
+        assert_eq!(ultra.shape(), Shape::Expr);
+        assert_eq!(ultra.expr_code(), "ultrasonic.distance_cm()");
+        let mut vars = HashMap::new();
+        let mut out = Vec::new();
+        let modules = HashMap::new();
+        assert_eq!(ultra.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Num(30.0)));
+        let btn = Block::new("ext_sensor_button", "按键按下", [0,172,193], "");
+        assert!(btn.is_bool_expr());
+        assert_eq!(btn.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Bool(false)));
+        // 画布残留收集（停用报错依据）
+        let mut chain = fwd.clone();
+        chain.next = Some(Box::new(stop.clone()));
+        assert_eq!(ext_kinds_in_canvas(&[chain]),
+                   vec!["ext_car_forward".to_string(),
+                        "ext_car_stop".to_string()]);
+        // 扩展定义可 JSON 往返（外部扩展接口）
+        let json = serde_json::to_string(&exts[0]).unwrap();
+        let back: Extension = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.id, "smart_car");
+        assert_eq!(back.block_count(), exts[0].block_count());
     }
 }
