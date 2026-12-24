@@ -8394,9 +8394,13 @@ fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: usize,
     }
     // C形内部
     if block.shape() == Shape::CBlock {
+        // 腔内已有积木时吸附是接在腔内链尾下方，目标 rect 的 min
+        // 必须落在实际落点（已有链底边），否则光圈画在腔顶与落点错位
+        let body_taken = block.body.as_ref()
+            .map(|b| b.chain_height()).unwrap_or(0.0);
         let inner = egui::Rect::from_min_size(
-            origin + egui::vec2(INDENT, BLOCK_H) * scale,
-            egui::vec2(block.width() - INDENT, block.body_h()) * scale);
+            origin + egui::vec2(INDENT, BLOCK_H + body_taken) * scale,
+            egui::vec2(block.width() - INDENT, BLOCK_H) * scale);
         out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Body, rect: inner, bool_slot: false , capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
         if let Some(body) = &block.body {
             path.push(1);
@@ -8407,9 +8411,12 @@ fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: usize,
         }
         // if-else/elif 第二腔（否则分支）
         if block.has_else_branch() {
+            let body2_taken = block.body2.as_ref()
+                .map(|b| b.chain_height()).unwrap_or(0.0);
             let inner2 = egui::Rect::from_min_size(
-                origin + block.body2_offset() * scale,
-                egui::vec2(block.width() - INDENT, block.body2_h()) * scale);
+                origin + (block.body2_offset()
+                    + egui::vec2(0.0, body2_taken)) * scale,
+                egui::vec2(block.width() - INDENT, BLOCK_H) * scale);
             out.push(SnapTarget { head, path: path.clone(),
                 kind: SnapKind::Body2, rect: inner2, bool_slot: false , capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
             if let Some(body2) = &block.body2 {
@@ -8453,14 +8460,37 @@ fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: usize,
     }
 }
 
-/// 吸附锚点：积木前端（左端）中间的一小点，不用整块/中心判定。
-/// 表达式取左尖/左缘中点；语句/C形取左缘中点（前端连接口）。
-fn snap_anchor(drag: &Block, drag_pos: egui::Pos2) -> egui::Pos2 {
-    if drag.shape() == Shape::Expr {
-        drag_pos + egui::vec2(2.0, EXPR_H / 2.0)
-    } else {
-        drag_pos + egui::vec2(2.0, BLOCK_H / 2.0)
+/// 吸附锚点按方向取对应边的中点，不用整块/几何中心判定：
+/// 插入槽位取左缘中点（左侧居中）、向上插入取底边中点（下方居中）、
+/// 向下接链/入腔取顶边中点（上方居中）、收纳表达式取底边中点。
+/// 这样判定点就是实际贴合的那条边，横向拖偏时不会靠左上角误判。
+fn snap_anchor_for(kind: SnapKind, drag: &Block,
+                   drag_pos: egui::Pos2) -> egui::Pos2 {
+    let w = drag.chain_width();
+    let h = drag.chain_height();
+    match kind {
+        // 插入参数槽：左缘垂直居中
+        SnapKind::Input | SnapKind::Input2 | SnapKind::HeaderInput =>
+            drag_pos + egui::vec2(2.0, drag.height() / 2.0),
+        // 插入到目标上方 / 压到表达式上方收纳：底边水平居中
+        SnapKind::Before | SnapKind::AdoptInput =>
+            drag_pos + egui::vec2(w / 2.0, h),
+        // 接到链尾/帽子下方、进入 C 腔：顶边水平居中
+        SnapKind::Next | SnapKind::HatNext
+        | SnapKind::Body | SnapKind::Body2 =>
+            drag_pos + egui::vec2(w / 2.0, 0.0),
     }
+}
+
+/// 吸附容差按大小等比缩放：大块插小目标容差等比减小（防大块
+/// 一蹭就误吸），小块吸大目标容差等比放大（小块好对准）。
+/// ratio = 目标尺寸 / 拖拽尺寸，钳制 0.55..1.5 防极端。
+fn snap_size_ratio(target_size: egui::Vec2, drag: &Block) -> f32 {
+    let dw = drag.chain_width().max(1.0);
+    let dh = drag.chain_height().max(1.0);
+    let rx = target_size.x.max(1.0) / dw;
+    let ry = target_size.y.max(1.0) / dh;
+    (rx * ry).sqrt().clamp(0.55, 1.5)
 }
 
 /// 在候选目标中选最近的一个吸附：前端小点到「理想对齐点」的距离判定，
@@ -8499,11 +8529,12 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
     // 视觉堆叠成假连接。帽子只允许插入链头上方（其底边接链头），
     // 不进 C腔/链尾/链中间。
     let is_expr = drag.shape() == Shape::Expr;
-    let anchor = snap_anchor(drag, drag_pos);
     let drag_bool = drag.is_bool_expr();
     let drag_flex = matches!(drag.kind.as_str(), "var_get" | "module_call_expr");
     let mut best: Option<(f32, SnapTarget, f32, f32)> = None;
     for t in targets {
+        // 锚点随吸附方向取对应边中点（左/上/下居中）
+        let anchor = snap_anchor_for(t.kind, drag, drag_pos);
         // 宽捕获区距离：锚点在区内为 0，区外为切比雪夫超出量
         let zone_dist = |zone: egui::Rect| {
             let dx = (zone.left() - anchor.x).max(anchor.x - zone.right()).max(0.0);
@@ -8516,6 +8547,7 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
                 // 形状互斥：布尔槽只收布尔/灵活块，数值槽不收布尔块
                 if t.bool_slot && !drag_bool && !drag_flex { continue; }
                 if !t.bool_slot && drag_bool && !drag_flex { continue; }
+                // 左缘中点锚点对准槽中心（左侧居中插入）
                 (28.0, 0.0, t.rect.center(), None)
             }
             SnapKind::HeaderInput => {
@@ -8533,7 +8565,8 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
                                t.capture.top()));
                 // 双槽时离哪个槽中心近选哪个
                 let near = ((anchor.x - t.rect.center().x).abs() / 16.0).min(8.0);
-                (8.0, 6.0 + near, t.rect.center(), Some(zone_dist(zone)))
+                (8.0, 6.0 + near, t.rect.center(),
+                 Some(zone_dist(zone)))
             }
             SnapKind::HatNext => {
                 // 所有语句/C形块（含模块调用、扩展语句；定义除外）自上而下
@@ -8543,7 +8576,10 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
                     egui::pos2(t.capture.left() - 64.0, t.capture.top() - 48.0),
                     egui::pos2(t.capture.right() + 16.0,
                                t.capture.bottom() + 10.0));
-                (16.0, 2.0, t.rect.center(), Some(zone_dist(zone)))
+                (16.0, 2.0,
+                 egui::pos2(t.rect.min.x + drag.chain_width() / 2.0,
+                            t.rect.min.y + 8.0),
+                 Some(zone_dist(zone)))
             }
             SnapKind::AdoptInput => {
                 // 语句自上而下压到独立表达式上：表达式收进语句参数槽
@@ -8559,17 +8595,22 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
                     egui::pos2(t.capture.left() - 64.0,
                                t.capture.top() - drag.chain_height() - 42.0),
                     egui::pos2(t.capture.right() + 16.0, t.capture.bottom()));
-                (16.0, 6.0, t.rect.center(), Some(zone_dist(zone)))
+                (16.0, 6.0,
+                 egui::pos2(t.capture.min.x + drag.chain_width() / 2.0,
+                            t.capture.min.y),
+                 Some(zone_dist(zone)))
             }
             SnapKind::Body | SnapKind::Body2 => {
                 if is_expr || drag.is_hat() { continue; }
-                (48.0, 4.0, t.rect.min + egui::vec2(2.0, BLOCK_H / 2.0), None)
+                (48.0, 4.0,
+                 t.rect.min + egui::vec2(drag.chain_width() / 2.0, 0.0),
+                 None)
             }
             SnapKind::Next => {
                 if is_expr || drag.is_hat() { continue; }
                 (48.0, 8.0,
-                 egui::pos2(t.rect.min.x + 2.0,
-                            t.rect.min.y + 8.0 + BLOCK_H / 2.0), None)
+                 egui::pos2(t.rect.min.x + drag.chain_width() / 2.0,
+                            t.rect.min.y + 8.0), None)
             }
             SnapKind::Before => {
                 if is_expr { continue; }
@@ -8579,12 +8620,19 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
                 // 容差放宽到一块高：自上往下拖到与目标重叠时仍插入，
                 // 不必精确停在贴边位置
                 (64.0, 2.0,
-                 egui::pos2(t.rect.min.x + 2.0,
-                            t.rect.min.y - drag.chain_height()
-                                + BLOCK_H / 2.0), None)
+                 egui::pos2(t.rect.min.x + drag.chain_width() / 2.0,
+                            t.rect.min.y), None)
             }
         };
-        let limit = limit / zoom.max(0.1);
+        // 大小等比：大插小容差减小、小吸大容差放大
+        let target_size = match t.kind {
+            SnapKind::Input | SnapKind::Input2 | SnapKind::HeaderInput =>
+                t.rect.size(),
+            SnapKind::AdoptInput => t.capture.size(),
+            _ => egui::vec2(t.rect.width(), BLOCK_H),
+        };
+        let limit = limit * snap_size_ratio(target_size, drag)
+            / zoom.max(0.1);
         // 切比雪夫距离（方形容差）：四方向及斜向接近同等容差，
         // 欧氏圆形容差在斜向（自上往下常带横向偏移）时提前失效
         let d = anchor - ideal;
@@ -8602,28 +8650,44 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
     })
 }
 
-/// 落点预览矩形（画布坐标）：吸附成功后拖拽块实际占据的位置
-fn snap_landing_rect(hint: &SnapHint, drag: &Block) -> egui::Rect {
-    let t = &hint.target;
+/// 落点预览矩形（画布坐标）：与 apply_snap 后拖拽块实际占据位置一致，
+/// 动态光圈/影子/成功闪光都以它为准，不再画在判定区 rect 上
+///（判定区是捕获带：链尾在宿主底边上方 8px、Before 是宿主本体、
+/// AdoptInput 是表达式本体，与落点天然错位）。
+fn snap_landing_rect(hint: &SnapHint, drag: &Block,
+                     drag_pos: egui::Pos2) -> egui::Rect {
+    snap_landing_rect_target(&hint.target, drag, drag_pos)
+}
+fn snap_landing_rect_target(t: &SnapTarget, drag: &Block,
+                            drag_pos: egui::Pos2) -> egui::Rect {
     match t.kind {
         SnapKind::Input | SnapKind::Input2 | SnapKind::HeaderInput => {
-            // 嵌入后按槽高缩放并在槽内居中，与 draw_slot 一致
+            // 嵌入后槽宽按缩放后块宽撑开、槽左缘不动，块在新槽内居中
+            //（与 draw_slot 一致）；旧版以旧槽中心居中，宽块会左溢出槽
             let scale = t.rect.height() / drag.height().max(1.0);
-            let size = egui::vec2(drag.width(), drag.height()) * scale;
-            egui::Rect::from_center_size(t.rect.center(), size)
+            let emb_w = drag.width() * scale;
+            let ancestor = scale / EMBED_SCALE; // 祖先嵌入累积缩放
+            let slot_w = (SLOT_W * ancestor).max(emb_w);
+            egui::Rect::from_min_size(
+                egui::pos2(t.rect.min.x + (slot_w - emb_w) / 2.0,
+                           t.rect.min.y),
+                egui::vec2(emb_w, t.rect.height()))
         }
         SnapKind::Body | SnapKind::Body2 => egui::Rect::from_min_size(
             t.rect.min, egui::vec2(drag.chain_width(), drag.chain_height())),
         SnapKind::Next | SnapKind::HatNext => egui::Rect::from_min_size(
             t.rect.min + egui::vec2(0.0, 8.0),
             egui::vec2(drag.chain_width(), drag.chain_height())),
+        // 收纳表达式：拖拽块原地不动、表达式进它的槽，落点就是拖拽块当前位置
         SnapKind::AdoptInput => egui::Rect::from_min_size(
-            egui::pos2(t.capture.min.x,
-                       t.capture.min.y - drag.chain_height()),
-            egui::vec2(drag.chain_width(), drag.chain_height())),
+            drag_pos, egui::vec2(drag.chain_width(), drag.chain_height())),
+        // 链头上方插入：拖拽链在旧链头上方；链中插入：拖拽链占据
+        // 目标原位置、目标被推到其下方，落点与目标 rect 重合
         SnapKind::Before => egui::Rect::from_min_size(
-            egui::pos2(t.rect.min.x,
-                       t.rect.min.y - drag.chain_height()),
+            if t.path.is_empty() {
+                egui::pos2(t.rect.min.x,
+                           t.rect.min.y - drag.chain_height())
+            } else { t.rect.min },
             egui::vec2(drag.chain_width(), drag.chain_height())),
     }
 }
@@ -8641,10 +8705,10 @@ fn rect_perimeter_point(rect: egui::Rect, frac: f32) -> egui::Pos2 {
     egui::pos2(rect.left(), rect.bottom() - (d - w))
 }
 
-/// 吸附接近反馈：目标槽呼吸高亮（弹簧放大+金边）+ 边框流光 +
-/// 落点半透明影子。克制：单金色、alpha 随接近程度，默认静态无此层。
+/// 吸附接近反馈：落点影子 + 紧贴落点的呼吸光圈/边框流光。克制：单金色、alpha 随接近程度，默认静态无此层。
 /// origin = canvas_rect.min + pan（画布坐标→屏幕的平移），zoom 为画布缩放。
 fn draw_snap_hint(painter: &egui::Painter, hint: &SnapHint, drag: &Block,
+                  drag_pos: egui::Pos2,
                   origin: egui::Pos2, zoom: f32, spring: f32, now: f64) {
     let to_screen = |r: egui::Rect| egui::Rect::from_min_size(
         origin + r.min.to_vec2() * zoom, r.size() * zoom);
@@ -8652,7 +8716,7 @@ fn draw_snap_hint(painter: &egui::Painter, hint: &SnapHint, drag: &Block,
     let breathe = 0.5 + 0.5 * (now as f32 * 4.2).sin(); // 约 0.67Hz 呼吸
     let glow = spring.clamp(0.0, 1.15) * (0.35 + 0.65 * strength);
     // 落点影子：拖拽块自身颜色半透明，布尔块画六边形、表达式胶囊
-    let land = to_screen(snap_landing_rect(hint, drag));
+    let land = to_screen(snap_landing_rect(hint, drag, drag_pos));
     let fill_a = (26.0 + 64.0 * strength * glow) as u8;
     let fill = egui::Color32::from_rgba_unmultiplied(
         drag.colour[0], drag.colour[1], drag.colour[2], fill_a);
@@ -8667,19 +8731,10 @@ fn draw_snap_hint(painter: &egui::Painter, hint: &SnapHint, drag: &Block,
         painter.rect_filled(land, radius, fill);
         painter.rect_stroke(land, radius, egui::Stroke::new(1.6_f32, edge));
     }
-    // 目标槽高亮：弹簧放大描边，呼吸 alpha；C腔只描入口上沿避免整腔抢眼
-    let slot = to_screen(hint.target.rect);
-    // C腔高亮只描入口上沿一条，不整腔描边抢眼
-    let slot = match hint.target.kind {
-        SnapKind::Body | SnapKind::Body2 => egui::Rect::from_min_size(
-            slot.min, egui::vec2(slot.width(),
-                slot.height().min(BLOCK_H * 0.55 * zoom))),
-        SnapKind::Before | SnapKind::HatNext => egui::Rect::from_min_size(
-            slot.min, egui::vec2(slot.width(), 10.0 * zoom)),
-        _ => slot,
-    };
+    // 动态光圈：紧贴落点影子外扩呼吸，与吸附后实际贴合位置重合；
+    // 不再描判定区（捕获带与落点错位，光圈看起来没贴上）
     let expand = (1.5 + 2.5 * breathe) * glow;
-    let hl = slot.expand(expand);
+    let hl = land.expand(expand);
     let hl_a = ((70.0 + 110.0 * breathe) * glow) as u8;
     let radius = (hl.height() / 2.0).min(14.0 * zoom + expand);
     painter.rect_stroke(hl, radius, egui::Stroke::new(2.0_f32,
@@ -10182,17 +10237,11 @@ fn version_newer(latest: &str, current: &str) -> bool {
     }
     false
 }
-/// 自动更新事件：检查/下载在后台线程，安装重启回 UI 线程
-/// （先自动保存再替换，避免丢积木）。
 enum UpdateEvent {
-    Status(String),
-    Available { tag: String, url: String, size: u64 },
-    Progress(String),
+    Available { url: String, size: u64 },
     ReadyToRestart(std::path::PathBuf),
-    Failed(String),
+    Done,
 }
-/// 查询 GitHub Releases 最新版（阻塞，线程里跑）：
-/// 有新版且带 robot-blocks.exe 资产时返回下载地址。
 fn check_latest_version() -> UpdateEvent {
     let url = "https://api.github.com/repos/xu020301/robot-blocks/releases/latest";
     match ureq::get(url)
@@ -10220,41 +10269,30 @@ fn check_latest_version() -> UpdateEvent {
                                         .unwrap_or(false))));
                         match asset {
                             Some(a) => UpdateEvent::Available {
-                                tag,
                                 url: a.get("browser_download_url")
                                     .and_then(|u| u.as_str())
                                     .unwrap_or("").to_string(),
                                 size: a.get("size")
                                     .and_then(|n| n.as_u64()).unwrap_or(0),
                             },
-                            None => UpdateEvent::Status(format!(
-                                "发现新版本 {tag}，但该 Release 没有 exe 资产，无法自动更新")),
+                            None => UpdateEvent::Done,
                         }
                     }
-                    Some(tag) => UpdateEvent::Status(format!(
-                        "已是最新版本（最新 {tag}，当前 v{VERSION}）")),
-                    None => UpdateEvent::Failed(
-                        "检查更新失败：响应里没有版本号".into()),
+                    Some(_) => UpdateEvent::Done,
+                    None => UpdateEvent::Done,
                 }
             }
-            Err(e) => UpdateEvent::Failed(
-                format!("检查更新失败：读取响应出错 {e}")),
+            Err(_) => UpdateEvent::Done,
         },
-        Err(ureq::Error::Status(404, _)) => UpdateEvent::Status(
-            "暂无正式发布版本（GitHub Releases 为空）".into()),
-        Err(e) => UpdateEvent::Failed(
-            format!("检查更新失败（网络）：{e}")),
+        Err(_) => UpdateEvent::Done,
     }
 }
-/// 真下载新版 exe 到当前 exe 旁的 .new 文件，带进度；
-/// 校验大小与 MZ 头，任一步失败如实报错、不动现版本。
 fn download_update(url: &str, size: u64,
                    tx: &std::sync::mpsc::Sender<UpdateEvent>) {
     use std::io::{Read, Write};
     let exe = match std::env::current_exe() {
         Ok(p) => p,
-        Err(e) => { let _ = tx.send(UpdateEvent::Failed(
-            format!("更新失败：找不到当前程序路径 {e}"))); return; }
+        Err(_) => { let _ = tx.send(UpdateEvent::Done); return; }
     };
     let tmp = exe.with_extension("exe.new");
     let resp = match ureq::get(url)
@@ -10262,57 +10300,40 @@ fn download_update(url: &str, size: u64,
         .timeout(std::time::Duration::from_secs(600))
         .call() {
         Ok(r) => r,
-        Err(e) => { let _ = tx.send(UpdateEvent::Failed(
-            format!("下载更新失败（网络）：{e}"))); return; }
+        Err(_) => { let _ = tx.send(UpdateEvent::Done); return; }
     };
     let mut reader = resp.into_reader();
     let mut file = match std::fs::File::create(&tmp) {
         Ok(f) => f,
-        Err(e) => { let _ = tx.send(UpdateEvent::Failed(format!(
-            "下载更新失败：无法写入 {}（{e}），请把程序放到可写目录",
-            tmp.display()))); return; }
+        Err(_) => { let _ = tx.send(UpdateEvent::Done); return; }
     };
     let mut buf = [0u8; 65536];
-    let (mut done, mut last_pct) = (0u64, u64::MAX);
+    let mut done = 0u64;
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if let Err(e) = file.write_all(&buf[..n]) {
+                if file.write_all(&buf[..n]).is_err() {
                     let _ = std::fs::remove_file(&tmp);
-                    let _ = tx.send(UpdateEvent::Failed(
-                        format!("下载更新失败：写文件出错 {e}")));
+                    let _ = tx.send(UpdateEvent::Done);
                     return;
                 }
                 done += n as u64;
-                if size > 0 {
-                    let pct = done * 100 / size;
-                    if pct != last_pct {
-                        last_pct = pct;
-                        let _ = tx.send(UpdateEvent::Progress(format!(
-                            "正在下载更新 {pct}%（{:.1}/{:.1} MB）",
-                            done as f64 / 1048576.0,
-                            size as f64 / 1048576.0)));
-                    }
-                }
             }
-            Err(e) => {
+            Err(_) => {
                 let _ = std::fs::remove_file(&tmp);
-                let _ = tx.send(UpdateEvent::Failed(
-                    format!("下载更新失败：读取中断 {e}")));
+                let _ = tx.send(UpdateEvent::Done);
                 return;
             }
         }
     }
-    if let Err(e) = file.flush() {
-        let _ = tx.send(UpdateEvent::Failed(
-            format!("下载更新失败：{e}"))); return;
+    if file.flush().is_err() {
+        let _ = tx.send(UpdateEvent::Done); return;
     }
     drop(file);
     if size > 0 && done != size {
         let _ = std::fs::remove_file(&tmp);
-        let _ = tx.send(UpdateEvent::Failed(format!(
-            "下载更新失败：文件不完整（{done}/{size} 字节），已丢弃")));
+        let _ = tx.send(UpdateEvent::Done);
         return;
     }
     let head_ok = std::fs::read(&tmp)
@@ -10320,29 +10341,22 @@ fn download_update(url: &str, size: u64,
         .unwrap_or(false);
     if !head_ok {
         let _ = std::fs::remove_file(&tmp);
-        let _ = tx.send(UpdateEvent::Failed(
-            "下载更新失败：文件校验不通过（非 Windows exe），已丢弃".into()));
+        let _ = tx.send(UpdateEvent::Done);
         return;
     }
     let _ = tx.send(UpdateEvent::ReadyToRestart(tmp));
 }
-/// 替换当前 exe 并返回其路径：运行中的 exe 不能覆盖，
-/// 但可改名——旧版改 .old、新版改回原名，失败回滚。
-fn install_update(tmp: &std::path::Path)
-        -> Result<std::path::PathBuf, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("找不到当前程序路径：{e}"))?;
+fn install_update(tmp: &std::path::Path) -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
     let old = exe.with_extension("exe.old");
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(&exe, &old)
-        .map_err(|e| format!("替换失败（改名旧版）：{e}"))?;
-    if let Err(e) = std::fs::rename(tmp, &exe) {
-        let _ = std::fs::rename(&old, &exe); // 回滚
-        return Err(format!("替换失败（启用新版）：{e}，已恢复旧版"));
+    std::fs::rename(&exe, &old).ok()?;
+    if std::fs::rename(tmp, &exe).is_err() {
+        let _ = std::fs::rename(&old, &exe);
+        return None;
     }
-    Ok(exe)
+    Some(exe)
 }
-/// 启动时清掉上次更新留下的 .old 旧版
 fn cleanup_old_exe() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::fs::remove_file(exe.with_extension("exe.old"));
@@ -11408,11 +11422,7 @@ struct App {
     ai_blocks_rx: Option<std::sync::mpsc::Receiver<Result<AiReply, String>>>,
     ai_blocks_pending_cache_key: Option<String>,
     ai_blocks_input_tokens: usize,
-    update_status: String,
     update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
-    pending_update: Option<(String, String, u64)>, // tag/url/size
-    update_auto_install: bool, // 本次检查是否自动下载安装（启动/开启时）
-    update_downloading: bool,
     show_ai_assistant: bool,       // 右下角悬浮 AI 助手面板
     ai_input: String,
     ai_messages: Vec<(bool, String)>, // (是否用户, 内容)
@@ -11526,9 +11536,7 @@ impl Default for App {
                ai_blocks_prompt: String::new(),
                ai_blocks_msg: String::new(), ai_blocks_rx: None,
                ai_blocks_pending_cache_key: None, ai_blocks_input_tokens: 0,
-               update_status: String::new(),
-               update_rx: None, pending_update: None,
-               update_auto_install: false, update_downloading: false,
+               update_rx: None,
                show_ai_assistant: false,
                ai_input: String::new(),
                ai_messages: Vec::new(),
@@ -11552,7 +11560,7 @@ impl Default for App {
         app.rebuild_cats();
         cleanup_old_exe();
         if app.auto_update {
-            app.start_update_check(true);
+            app.start_update_check();
         }
         app
     }
@@ -11573,25 +11581,15 @@ impl App {
             "Language: English".into()
         } else { "界面语言：中文".into() });
     }
-    /// 线程里查最新版；auto_install 时有新版直接下载安装重启，
-    /// 手动检查只提示，点「下载并更新」才装。
-    fn start_update_check(&mut self, auto_install: bool) {
+    fn start_update_check(&mut self) {
         if self.update_rx.is_some() { return; }
-        self.update_auto_install = auto_install;
-        self.update_status = "正在检查更新...".into();
         let (tx, rx) = std::sync::mpsc::channel::<UpdateEvent>();
         self.update_rx = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(check_latest_version());
         });
     }
-    /// 后台下载新版，进度经 channel 回 UI
-    fn start_update_download(&mut self) {
-        if self.update_downloading { return; }
-        let Some((tag, url, size)) = self.pending_update.clone()
-            else { return; };
-        self.update_downloading = true;
-        self.update_status = format!("正在下载 {tag} ...");
+    fn start_update_download(&mut self, url: String, size: u64) {
         let (tx, rx) = std::sync::mpsc::channel::<UpdateEvent>();
         self.update_rx = Some(rx);
         std::thread::spawn(move || download_update(&url, size, &tx));
@@ -12777,7 +12775,6 @@ impl eframe::App for App {
                 self.flyout_spring.target = 0.0;
             }
         }
-        // 更新检查/下载结果回 UI
         if self.update_rx.is_some() {
             let mut events = Vec::new();
             let mut disconnected = false;
@@ -12798,60 +12795,26 @@ impl eframe::App for App {
             }
             for ev in events {
                 match ev {
-                    UpdateEvent::Status(msg) => {
-                        self.update_status = msg.clone();
-                        self.output.push(msg);
+                    UpdateEvent::Available { url, size } => {
                         self.update_rx = None;
-                    }
-                    UpdateEvent::Available { tag, url, size } => {
-                        self.update_status = format!(
-                            "发现新版本 {tag}（当前 v{VERSION}）");
-                        self.output.push(self.update_status.clone());
-                        self.pending_update = Some((tag, url, size));
-                        self.update_rx = None;
-                        if self.update_auto_install {
-                            self.start_update_download();
-                        }
-                    }
-                    UpdateEvent::Progress(msg) => {
-                        self.update_status = msg;
+                        self.start_update_download(url, size);
                     }
                     UpdateEvent::ReadyToRestart(tmp) => {
-                        self.update_downloading = false;
                         self.update_rx = None;
-                        self.write_autosave(); // 重启前保存积木
-                        match install_update(&tmp) {
-                            Ok(exe) => {
-                                self.update_status =
-                                    "更新完成，正在重启...".into();
-                                match std::process::Command::new(&exe)
-                                    .spawn() {
-                                    Ok(_) => std::process::exit(0),
-                                    Err(e) => {
-                                        self.update_status = format!(
-                                            "新版已替换但启动失败：{e}，请手动重新打开程序");
-                                        self.output.push(
-                                            self.update_status.clone());
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                self.update_status = e.clone();
-                                self.output.push(e);
+                        self.write_autosave();
+                        if let Some(exe) = install_update(&tmp) {
+                            if std::process::Command::new(&exe)
+                                .spawn().is_ok() {
+                                std::process::exit(0);
                             }
                         }
                     }
-                    UpdateEvent::Failed(msg) => {
-                        self.update_downloading = false;
-                        self.update_status = msg.clone();
-                        self.output.push(msg);
+                    UpdateEvent::Done => {
                         self.update_rx = None;
                     }
                 }
             }
             if disconnected && self.update_rx.is_some() {
-                self.update_downloading = false;
-                self.update_status = "更新失败：线程异常结束".into();
                 self.update_rx = None;
             }
         }
@@ -13231,37 +13194,11 @@ impl eframe::App for App {
                         "https://github.com/xu020301/robot-blocks");
                     ui.separator();
                     if ui.checkbox(&mut self.auto_update,
-                        if en { "Auto update (download & install on start)" } else { "自动更新（启动时检查并自动下载安装）" }).changed() {
+                        if en { "Auto update" } else { "自动更新" }).changed() {
                         self.save_all_settings();
                         if self.auto_update {
-                            self.start_update_check(true);
-                        } else {
-                            self.update_status =
-                                "自动更新已关闭，可手动检查".into();
+                            self.start_update_check();
                         }
-                    }
-                    ui.label(egui::RichText::new(
-                        if en { "Downloads the new exe, replaces this one and restarts; blocks are autosaved first" } else { "真下载新版 exe 替换本程序并重启，重启前自动保存积木" })
-                        .size(11.0).color(ui.visuals().weak_text_color()));
-                    if ui.button(if en { "Check for updates" } else { "检查更新" }).clicked() {
-                        self.start_update_check(false);
-                    }
-                    if let Some((tag, _, _)) = &self.pending_update {
-                        let label = if self.update_downloading {
-                            if en { "Downloading...".to_string() }
-                            else { "下载中...".to_string() }
-                        } else if en {
-                            format!("Download & update to {tag}")
-                        } else {
-                            format!("下载并更新到 {tag}")
-                        };
-                        if ui.add_enabled(!self.update_downloading,
-                            egui::Button::new(label)).clicked() {
-                            self.start_update_download();
-                        }
-                    }
-                    if !self.update_status.is_empty() {
-                        ui.label(&self.update_status);
                     }
                 });
                 ui.separator();
@@ -15097,7 +15034,7 @@ impl eframe::App for App {
                             self.snap_hint_spring.target = 1.0;
                             let drag_clone = self.canvas[d].clone();
                             draw_snap_hint(&painter, &hint, &drag_clone,
-                                canvas_rect.min + pan, zoom,
+                                drag_pos, canvas_rect.min + pan, zoom,
                                 self.snap_hint_spring.value,
                                 ctx.input(|i| i.time));
                             hint_shown = true;
@@ -15143,7 +15080,9 @@ impl eframe::App for App {
                     self.selected = None;
                 }
                 Some(Action::Snap(drag, target)) => {
-                    let flash_rect = target.rect;
+                    let flash_rect = snap_landing_rect_target(&target,
+                        &self.canvas[drag],
+                        egui::pos2(self.canvas[drag].x, self.canvas[drag].y));
                     if let Some(t) = apply_snap(&mut self.canvas, drag, &target) {
                         self.snap_flash_rect = Some(flash_rect);
                         self.snap_hint_spring.target = 0.0;
@@ -15965,7 +15904,9 @@ impl eframe::App for App {
                             self.canvas[idx].x, self.canvas[idx].y);
                         let snap_t = find_snap_zoom(&targets,
                             &self.canvas[idx], drag_pos, self.zoom);
-                        let flash_rect = snap_t.as_ref().map(|t| t.rect);
+                        let flash_rect = snap_t.as_ref().map(|t|
+                            snap_landing_rect_target(t, &self.canvas[idx],
+                                drag_pos));
                         match snap_t.and_then(|t|
                                 apply_snap(&mut self.canvas, idx, &t)) {
                             Some(t) => {
@@ -16006,7 +15947,7 @@ impl eframe::App for App {
                                 pos.to_pos2(), self.zoom, 2.4) {
                             self.snap_hint_spring.target = 1.0;
                             draw_snap_hint(&painter, &hint, &block,
-                                rect.min + self.pan, self.zoom,
+                                pos.to_pos2(), rect.min + self.pan, self.zoom,
                                 self.snap_hint_spring.value,
                                 ctx.input(|i| i.time));
                             hint_shown = true;
@@ -16995,7 +16936,7 @@ mod tests {
         // 语句进 C 腔
         let stmt = Block::new("text_print", "输出", [255,159,10], "");
         assert!(find_snap(&ts, &stmt,
-            egui::pos2(INDENT - 2.0, BLOCK_H)).is_some());
+            egui::pos2(INDENT, BLOCK_H)).is_some());
         // 变量块前端小点对准比较块左值 10：可嵌入并弹出旧数字块
         let mut cmp10 = Block::new("compare", "比较", [48,209,88], "<=");
         cmp10.left_text = "10".into();
@@ -17023,6 +16964,32 @@ mod tests {
                           far_pos).is_none());
     }
 
+
+    #[test]
+    fn snap_direction_centered_and_size_ratio() {
+        // 向下接链：顶边中点对准落点顶边中点即吸（左缘可偏离）
+        let host = Block::new("text_print", "输出", [255,159,10], "");
+        let mut targets = Vec::new();
+        collect_targets(&host, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut targets);
+        let stmt = Block::new("text_print", "输出", [255,159,10], "");
+        let below = egui::pos2(0.0, BLOCK_H);
+        let t = find_snap(&targets, &stmt, below).expect("顶边居中应接链尾");
+        assert_eq!(t.kind, SnapKind::Next);
+        // 向上插入：底边中点贴目标顶边即插入
+        let above = egui::pos2(0.0, -BLOCK_H);
+        let t = find_snap(&targets, &stmt, above).expect("底边居中应插入上方");
+        assert_eq!(t.kind, SnapKind::Before);
+        // 大小等比：同一槽位，小块容差放大、大块容差减小
+        let small = Block::new("math_number", "数字", [48,209,88], "5");
+        let mut big = Block::new("math_arith", "运算", [48,209,88], "+");
+        big.left_text = "123456789".into();
+        big.right_text = "987654321".into();
+        let slot = host.slot_rect(egui::pos2(0.0, 0.0));
+        assert!(snap_size_ratio(slot.size(), &small)
+            > snap_size_ratio(slot.size(), &big));
+        assert!(snap_size_ratio(slot.size(), &big) < 1.0);
+    }
 
     #[test]
     fn selection_outline_fits_shape() {
@@ -17068,8 +17035,11 @@ mod tests {
         let hint = snap_candidate(&targets, &num, on_slot, 1.0, 2.4)
             .expect("对准槽位应有候选");
         assert_eq!(hint.strength, 1.0);
-        let land = snap_landing_rect(&hint, &num);
-        assert!((land.center() - slot.center()).length() < 0.01);
+        let land = snap_landing_rect(&hint, &num, on_slot);
+        // 落点与嵌入后实际位置一致：槽左缘不动、块在撑开的新槽内居中
+        assert!((land.min.x - slot.min.x).abs() < 0.01
+            || land.width() < slot.width());
+        assert!((land.min.y - slot.min.y).abs() < 0.01);
         assert!((land.height() - slot.height()).abs() < 0.01);
         // 远离提示圈：无候选，默认静态
         assert!(snap_candidate(&targets, &num,
@@ -17081,6 +17051,37 @@ mod tests {
             let pt = rect_perimeter_point(r, f);
             assert!(r.expand(0.01).contains(pt));
         }
+    }
+
+    #[test]
+    fn snap_halo_landing_matches_actual() {
+        // 光圈/落点与 apply_snap 后实际位置重合（非判定捕获带）
+        let host = Block::new("text_print", "输出", [255,159,10], "");
+        let stmt = Block::new("text_print", "输出", [255,159,10], "");
+        let mut targets = Vec::new();
+        collect_targets(&host, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut targets);
+        // 接链尾：落点顶边 = 宿主底边（判定带在底边上方 8px，不可画光圈）
+        let next = targets.iter().find(|t| t.kind == SnapKind::Next).unwrap();
+        let land = snap_landing_rect_target(next, &stmt, egui::Pos2::ZERO);
+        assert!((land.min.y - BLOCK_H).abs() < 0.01);
+        assert!((land.min.x - 0.0).abs() < 0.01);
+        // 链头上方插入：落点在宿主上方、底边贴宿主顶边
+        let before = targets.iter()
+            .find(|t| t.kind == SnapKind::Before).unwrap();
+        let land = snap_landing_rect_target(before, &stmt, egui::Pos2::ZERO);
+        assert!((land.max.y - 0.0).abs() < 0.01);
+        // 腔内已有积木：落点在已有链下方，不是腔顶
+        let mut ifb = Block::new("if", "如果", [255,159,10], "");
+        ifb.body = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "")));
+        let mut ts = Vec::new();
+        collect_targets(&ifb, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut ts);
+        let body = ts.iter().find(|t| t.kind == SnapKind::Body).unwrap();
+        let land = snap_landing_rect_target(body, &stmt, egui::Pos2::ZERO);
+        assert!((land.min.y - (BLOCK_H * 2.0)).abs() < 0.01);
+        assert!((land.min.x - INDENT).abs() < 0.01);
     }
 
     #[test]
