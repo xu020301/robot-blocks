@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.67
+//! RobotBlocks 全 Rust 原生版 v0.68
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.67";
+const VERSION: &str = "0.68";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -1962,11 +1962,44 @@ fn ext_kinds_in_canvas(canvas: &[Block]) -> Vec<String> {
 fn ext_panel_drag_zone(pointer: egui::Pos2, rect: egui::Rect,
                        blank: &[egui::Rect]) -> bool {
     if !rect.contains(pointer) { return false; }
-    let title = pointer.y <= rect.top() + 30.0
+    // 标题栏可拖，但顶部 8px 是缩放带、右端是关闭按钮，都不抢拖动；
+    // 左缘同理归缩放（旧版左缘拖动抢了左缩放手柄，左/上缩放失效）。
+    let title = pointer.y > rect.top() + 8.0
+        && pointer.y <= rect.top() + 30.0
+        && pointer.x > rect.left() + 8.0
         && pointer.x <= rect.right() - 36.0;
-    let left_edge = pointer.x <= rect.left() + 10.0
-        && pointer.y <= rect.bottom() - 16.0;
-    title || left_edge || blank.iter().any(|r| r.contains(pointer))
+    title || blank.iter().any(|r| r.contains(pointer))
+}
+
+/// 面板缩放方向位：左1 右2 上4 下8。指针落在边缘 8px 带内（含外侧 4px，
+/// 画布已按 expand(8) 屏蔽，不会被画布抢走）即对应方向，角部双向。
+fn ext_panel_resize_dirs(pointer: egui::Pos2, rect: egui::Rect) -> u8 {
+    if !rect.expand(4.0).contains(pointer) { return 0; }
+    let mut dirs = 0u8;
+    if pointer.x <= rect.left() + 8.0 { dirs |= 1; }
+    if pointer.x >= rect.right() - 8.0 { dirs |= 2; }
+    if pointer.y <= rect.top() + 8.0 { dirs |= 4; }
+    if pointer.y >= rect.bottom() - 8.0 { dirs |= 8; }
+    dirs
+}
+
+/// 按起始矩形 + 指针总位移算缩放后矩形（绝对定位，不累增量不丢帧）：
+/// 左/上缩放同步移动左上，右/下只改尺寸；最小 560x420，最大不超屏幕。
+fn ext_panel_resized_rect(start: egui::Rect, dirs: u8,
+                          delta: egui::Vec2, screen: egui::Rect)
+                          -> egui::Rect {
+    let (mut min, mut max) = (start.min, start.max);
+    if dirs & 1 != 0 { min.x = (start.left() + delta.x)
+        .min(start.right() - 560.0); }
+    if dirs & 2 != 0 { max.x = (start.right() + delta.x)
+        .max(start.left() + 560.0); }
+    if dirs & 4 != 0 { min.y = (start.top() + delta.y)
+        .min(start.bottom() - 420.0); }
+    if dirs & 8 != 0 { max.y = (start.bottom() + delta.y)
+        .max(start.top() + 420.0); }
+    let size = egui::vec2((max.x - min.x).min(screen.width()),
+                          (max.y - min.y).min(screen.height()));
+    egui::Rect::from_min_size(min, size)
 }
 
 /// 面板位置钳制：标题栏始终留在屏幕内可抓回，不丢面板。
@@ -4192,9 +4225,13 @@ impl AiProviderConfig {
         ai_endpoint(&self.base_url, "models")
     }
 }
+/// AI 助教默认人格（仓库根 SOUL.md，编译时内嵌；用户可在面板改/重置）
+const DEFAULT_SOUL: &str = include_str!("../SOUL.md");
+
 #[derive(Clone)]
 struct AiSettings {
     enabled: bool,
+    soul: String,
     selected_provider: String,
     providers: Vec<AiProviderConfig>,
 }
@@ -4202,6 +4239,7 @@ impl Default for AiSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            soul: DEFAULT_SOUL.into(),
             selected_provider: "kilo".into(),
             providers: vec![
                 AiProviderConfig::new("kilo", "Kilo Code",
@@ -4280,6 +4318,9 @@ fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>,
     if let Some(ai_obj) = ai_value {
         ai.enabled = ai_obj.get("enabled")
             .and_then(|b| b.as_bool()).unwrap_or(false);
+        if let Some(soul) = ai_obj.get("soul").and_then(|t| t.as_str()) {
+            if !soul.trim().is_empty() { ai.soul = soul.to_string(); }
+        }
         if let Some(id) = ai_obj.get("selected_provider")
             .and_then(|t| t.as_str()) {
             if ai.providers.iter().any(|p| p.id == id) {
@@ -4354,6 +4395,7 @@ fn save_settings(auto_update: bool, enabled_extensions: &[String],
         "recent_extensions": recent_extensions,
         "ai_assistant": {
             "enabled": ai.enabled,
+            "soul": ai.soul,
             "selected_provider": ai.selected_provider,
             "providers": ai.providers.iter().map(|p| serde_json::json!({
                 "id": p.id,
@@ -4504,6 +4546,29 @@ fn ai_chat(provider: AiProviderConfig, model: String,
 }
 
 /// 解析 /models 响应：OpenAI 兼容 data[].id，也兼容 models[] 字符串/对象。
+/// 免费模型判定：Kilo/OpenRouter 命名惯例 xxx:free、kilo-auto/free、
+/// beam-free、free-xxx 段；普通含 free 子串的名字（如 freedom）不算
+fn model_is_free(model: &str) -> bool {
+    let m = model.to_lowercase();
+    m.contains(":free") || m.ends_with("/free")
+        || m.contains("-free") || m.contains("/free-")
+        || m.starts_with("free-") || m == "free"
+}
+
+/// 模型列表筛选（学 QwenPaw）：搜索子串（多关键词全命中）+
+/// 只看免费 + 只看已启用，三者叠加
+fn model_matches_filter(model: &str, query: &str,
+                        free_only: bool, enabled_only: bool,
+                        enabled: &[String]) -> bool {
+    if free_only && !model_is_free(model) { return false; }
+    if enabled_only && !enabled.iter().any(|m| m == model) {
+        return false;
+    }
+    let lower = model.to_lowercase();
+    query.to_lowercase().split_whitespace()
+        .all(|kw| lower.contains(kw))
+}
+
 fn parse_ai_models(text: &str) -> Result<Vec<String>, String> {
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|e| format!("模型列表不是有效 JSON：{e}"))?;
@@ -4763,12 +4828,18 @@ struct App {
     serial_log: Vec<String>,
     serial_send: String,
     serial_msg: String,
+    show_serial_monitor: bool, // 串口监视窗口开关（可关，串口菜单可重开）
+    serial_monitor_rect: Option<egui::Rect>,
+    serial_monitor_just_opened: bool, // 打开当帧跳过点外关闭，防菜单点击同帧误关
     auto_update: bool,
     extensions: Vec<Extension>,       // 全部可用扩展（内置 + 以后外部 JSON）
     enabled_extensions: Vec<String>,  // 已启用扩展 id（持久化 settings）
     show_extension_manager: bool,
+    ext_panel_just_opened: bool, // 打开当帧跳过点外关闭，防入口点击同帧误关
     ext_panel_pos: Option<egui::Pos2>,       // 模块面板位置（自管，拖动绝对跟随）
     ext_panel_drag: Option<egui::Vec2>,      // 拖动抓取偏移（指针-面板左上）
+    ext_panel_size: egui::Vec2,              // 面板尺寸（自管，fixed_size 不被内容撑）
+    ext_panel_resize: Option<(u8, egui::Pos2, egui::Rect)>, // 缩放：方向/起始指针/起始矩形
     ext_panel_rect: Option<egui::Rect>,      // 上帧面板矩形（空白区判定/画布屏蔽）
     ext_panel_blank: Vec<egui::Rect>,        // 上帧空白拖动区（拖动条/说明/分隔）
     ext_search: String,
@@ -4792,6 +4863,9 @@ struct App {
     show_ai_settings: bool,
     ai_config_msg: String,
     ai_model_input: String,        // 手填模型名
+    ai_model_search: String,       // 模型列表搜索（学 QwenPaw 筛选）
+    ai_model_free_only: bool,      // 只看免费模型
+    ai_model_enabled_only: bool,   // 只看已启用模型
     ai_models_rx: Option<std::sync::mpsc::Receiver<
         Result<(String, Vec<String>), String>>>,
 }
@@ -4828,7 +4902,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.67 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.68 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -4856,11 +4930,15 @@ impl Default for App {
                serial_ports: vec![], serial_selected: String::new(),
                serial_baud: 115200, serial_conn: None, serial_log: vec![],
                serial_send: String::new(), serial_msg: String::new(),
+               show_serial_monitor: true, serial_monitor_rect: None,
+               serial_monitor_just_opened: false,
                auto_update: auto_update0,
                extensions: all_extensions(),
                enabled_extensions: enabled_ext0,
-               show_extension_manager: false,
+               show_extension_manager: false, ext_panel_just_opened: false,
                ext_panel_pos: None, ext_panel_drag: None,
+               ext_panel_size: egui::vec2(820.0, 700.0),
+               ext_panel_resize: None,
                ext_panel_rect: None, ext_panel_blank: Vec::new(),
                ext_search: String::new(), ext_filter: "全部".into(),
                favorite_extensions: favorite_ext0,
@@ -4882,6 +4960,9 @@ impl Default for App {
                ai_settings: ai_settings0,
                ai_config_msg: String::new(),
                ai_model_input: String::new(),
+               ai_model_search: String::new(),
+               ai_model_free_only: false,
+               ai_model_enabled_only: false,
                ai_models_rx: None };
         app.rebuild_cats();
         if app.auto_update {
@@ -4955,12 +5036,11 @@ impl App {
                 if *is_user { "user".into() } else { "assistant".into() },
                 text.clone()))
             .collect();
+        let soul = if self.ai_settings.soul.trim().is_empty() {
+            DEFAULT_SOUL.to_string()
+        } else { self.ai_settings.soul.clone() };
         let mut messages = vec![("system".into(), format!(
-            "你是 RobotBlocks 图形化机器人编程软件里的 AI 助手，面向学生和老师。\
-             定位是辅助学习：解释积木、分析报错、给练习提示和思考方向，\
-             不要直接替学生写完整答案；需要示例时给最小片段并讲清为什么。\
-             用简体中文回答，简洁、分点，优先指出具体积木和参数。\
-             以下是当前程序上下文（可能为空或有空值占位）：\n{}",
+            "{soul}\n\n以下是当前程序上下文（可能为空或有空值占位）：\n{}",
             self.ai_context()))];
         messages.extend(history);
         let (provider, model) = match self.ai_settings.active() {
@@ -5300,6 +5380,36 @@ impl eframe::App for App {
             || self.cat_springs.iter().any(|sp| sp.active())
             || self.press_springs.values().any(|sp| sp.active());
         if animating { ctx.request_repaint(); }
+        // Esc 分层关闭（统一入口）：内联编辑 > 属性框 > 工作区菜单 >
+        // AI 配置 > AI 助手 > 模块面板 > 串口监视 > 分类面板。
+        // 各面板原有 Esc 判定见状态已关会自动跳过，不会同帧连关两层。
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.inline_edit.is_some() {
+                self.inline_edit = None; // 取消填值，不写回
+            } else if self.context_menu.is_some() {
+                self.context_menu = None;
+                self.context_menu_pre = None;
+            } else if self.workspace_menu.is_some() {
+                self.workspace_menu = None;
+                self.confirm_delete_all = false;
+            } else if self.show_ai_assistant && self.show_ai_settings {
+                self.show_ai_settings = false;
+            } else if self.show_ai_assistant {
+                self.show_ai_assistant = false;
+            } else if self.show_extension_manager {
+                self.show_extension_manager = false;
+                self.ext_panel_drag = None;
+                self.ext_panel_resize = None;
+                self.ext_panel_rect = None;
+                self.ext_panel_blank.clear();
+            } else if self.show_serial_monitor
+                && (self.serial_conn.is_some() || !self.serial_log.is_empty()) {
+                self.show_serial_monitor = false;
+            } else if self.flyout_spring.target > 0.5 {
+                self.selected_cat = None;
+                self.flyout_spring.target = 0.0;
+            }
+        }
         // 更新检查结果回 UI
         if let Some(rx) = &self.update_rx {
             match rx.try_recv() {
@@ -5539,6 +5649,12 @@ impl eframe::App for App {
                     }
                 });
                 ui.menu_button("串口", |ui| {
+                    if ui.checkbox(&mut self.show_serial_monitor,
+                        "串口监视窗口").changed()
+                        && self.show_serial_monitor {
+                        self.serial_monitor_just_opened = true;
+                    }
+                    ui.separator();
                     if ui.button("刷新端口").clicked() {
                         self.refresh_serial_ports();
                     }
@@ -5579,6 +5695,8 @@ impl eframe::App for App {
                                     self.serial_msg = format!(
                                         "已连接 {} @ {}", self.serial_selected, self.serial_baud);
                                     self.serial_conn = Some(conn);
+                                    self.show_serial_monitor = true;
+                                    self.serial_monitor_just_opened = true;
                                 }
                                 Err(e) => self.serial_msg = format!("连接失败：{e}"),
                             }
@@ -5848,8 +5966,12 @@ impl eframe::App for App {
         }
 
         // 串口监视（右侧面板底部由终端区下方承载时用独立窗口避免挤压）
-        if self.serial_conn.is_some() || !self.serial_log.is_empty() {
-            egui::Window::new("串口监视").default_width(360.0).show(ctx, |ui| {
+        if self.show_serial_monitor
+            && (self.serial_conn.is_some() || !self.serial_log.is_empty()) {
+            let mut serial_open = true;
+            let serial_resp = egui::Window::new("串口监视")
+                .open(&mut serial_open)
+                .default_width(360.0).show(ctx, |ui| {
                 ui.label(format!("{} @ {}", self.serial_selected, self.serial_baud));
                 egui::ScrollArea::vertical().id_salt("serial_log")
                     .max_height(200.0).stick_to_bottom(true).show(ui, |ui| {
@@ -5875,6 +5997,27 @@ impl eframe::App for App {
                     if ui.button("清空").clicked() { self.serial_log.clear(); }
                 });
             });
+            if let Some(resp) = serial_resp {
+                self.serial_monitor_rect = Some(resp.response.rect);
+            }
+            if self.serial_monitor_just_opened {
+                self.serial_monitor_just_opened = false;
+            } else if !serial_open {
+                self.show_serial_monitor = false;
+            } else if ctx.input(|i| i.pointer.primary_clicked()) {
+                // 点窗口外关闭（按下也须在窗外，防窗内拖选文本拖出误关）
+                let press_out = ctx.input(|i| i.pointer.press_origin())
+                    .map(|p| !self.serial_monitor_rect
+                        .map(|r| r.contains(p)).unwrap_or(false))
+                    .unwrap_or(false);
+                let release_out = ctx.pointer_latest_pos()
+                    .map(|p| !self.serial_monitor_rect
+                        .map(|r| r.contains(p)).unwrap_or(false))
+                    .unwrap_or(false);
+                if press_out && release_out {
+                    self.show_serial_monitor = false;
+                }
+            }
         }
 
         // 左侧分类栏（信号灯）：宽度自适应最宽分类名，收窄给画布让空间
@@ -5941,7 +6084,15 @@ impl eframe::App for App {
                 module_panel_entry(ui)
             }).inner;
             if entry_clicked {
-                self.show_extension_manager = true;
+                self.show_extension_manager = !self.show_extension_manager;
+                if self.show_extension_manager {
+                    self.ext_panel_just_opened = true;
+                } else {
+                    self.ext_panel_drag = None;
+                    self.ext_panel_resize = None;
+                    self.ext_panel_rect = None;
+                    self.ext_panel_blank.clear();
+                }
             }
             ui.add_space(6.0);
         });
@@ -6188,15 +6339,50 @@ impl eframe::App for App {
                     (screen.center().x - 410.0).max(screen.left() + 8.0),
                     (screen.center().y - 350.0).max(screen.top() + 8.0)));
             }
+            // 边缘缩放优先于拖动：左/上缩放要同步改位置，而 current_pos
+            // 每帧覆盖位置使 egui 原生左/上缩放失效，故尺寸也自管。
             if ctx.input(|i| i.pointer.primary_pressed()) {
                 if let (Some(pointer), Some(rect), Some(pos)) = (
                     ctx.pointer_latest_pos(), self.ext_panel_rect,
                     self.ext_panel_pos) {
-                    if ext_panel_drag_zone(pointer, rect,
+                    let dirs = ext_panel_resize_dirs(pointer, rect);
+                    if dirs != 0 {
+                        self.ext_panel_resize = Some((dirs, pointer, rect));
+                        self.ext_panel_drag = None;
+                    } else if ext_panel_drag_zone(pointer, rect,
                                            &self.ext_panel_blank) {
                         self.ext_panel_drag = Some(pointer - pos);
                     }
                 }
+            }
+            if let Some((dirs, start_pointer, start_rect)) =
+                self.ext_panel_resize {
+                if ctx.input(|i| i.pointer.primary_down()) {
+                    if let Some(pointer) = ctx.pointer_latest_pos() {
+                        let r = ext_panel_resized_rect(start_rect, dirs,
+                            pointer - start_pointer, screen);
+                        self.ext_panel_pos = Some(r.min);
+                        self.ext_panel_size = r.size();
+                    }
+                    ctx.request_repaint();
+                }
+                if ctx.input(|i| i.pointer.primary_released()) {
+                    self.ext_panel_resize = None;
+                }
+            }
+            // 边缘悬停缩放光标（拖动/缩放中保持对应方向）
+            if let (Some(pointer), Some(rect)) =
+                (ctx.pointer_latest_pos(), self.ext_panel_rect) {
+                let dirs = self.ext_panel_resize.map(|(d, _, _)| d)
+                    .unwrap_or_else(|| ext_panel_resize_dirs(pointer, rect));
+                let icon = match dirs {
+                    1 | 2 => Some(egui::CursorIcon::ResizeHorizontal),
+                    4 | 8 => Some(egui::CursorIcon::ResizeVertical),
+                    5 | 10 => Some(egui::CursorIcon::ResizeNwSe),
+                    9 | 6 => Some(egui::CursorIcon::ResizeNeSw),
+                    _ => None,
+                };
+                if let Some(icon) = icon { ctx.set_cursor_icon(icon); }
             }
             if let Some(grab) = self.ext_panel_drag {
                 if ctx.input(|i| i.pointer.primary_down()) {
@@ -6213,15 +6399,24 @@ impl eframe::App for App {
                 }
             }
             let panel_pos = self.ext_panel_pos.unwrap();
+            let panel_size = self.ext_panel_size;
             let mut blank_rects: Vec<egui::Rect> = Vec::new();
             let win_resp = egui::Window::new("模块面板").open(&mut open)
                 .order(egui::Order::Foreground)
                 .movable(false)
                 .current_pos(panel_pos)
-                .resizable(true)
-                .default_size([820.0, 700.0])
-                .min_size([560.0, 420.0])
+                // 尺寸自管：fixed_size 使三页签内容高低不再反撑窗口，
+                // 缩放全靠上方八向边缘判定，上下左右一致。
+                .resizable(false)
+                .fixed_size(self.ext_panel_size)
                 .show(ctx, |ui| {
+                    // 内容区强制填满 fixed_size 窗口：否则内层 ui 按内容
+                    // 自适应，窗口放大后多出的空白不显示/内容不填充，
+                    // 缩小又被内容撑住。标题栏+内边距约 48px。
+                    ui.set_min_size(egui::vec2(
+                        (panel_size.x - 16.0).max(200.0),
+                        (panel_size.y - 48.0).max(160.0)));
+                    ui.set_max_width((panel_size.x - 16.0).max(200.0));
                     // 拖动条：空白区拖动入口（标题栏同样可拖）
                     let (bar_rect, bar_resp) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 18.0),
@@ -6252,11 +6447,11 @@ impl eframe::App for App {
                     });
                     blank_rects.push(ui.separator().rect);
                     if self.ext_tab == "modules" {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("搜索");
                         ui.add(egui::TextEdit::singleline(&mut self.ext_search)
                             .hint_text("开发板/积木名，如 OpenMV、K230、ESP32、灯")
-                            .desired_width(260.0));
+                            .desired_width((ui.available_width() - 330.0).clamp(140.0, 320.0)));
                         if ui.button("清空").clicked() {
                             self.ext_search.clear();
                         }
@@ -6318,9 +6513,11 @@ impl eframe::App for App {
                                 .size(12.0).color(ui.visuals().weak_text_color()));
                         }
                         if !self.ai_ext_preview.is_empty() {
+                            let fill_h = (ui.available_height() - 8.0).max(80.0);
                             egui::ScrollArea::vertical().id_salt("ai_json")
-                                .max_height((ui.available_height() - 40.0)
-                                    .clamp(120.0, 900.0))
+                                .auto_shrink([false, false])
+                                .min_scrolled_height(fill_h)
+                                .max_height(fill_h)
                                 .show(ui, |ui| {
                                 ui.add(egui::TextEdit::multiline(
                                     &mut self.ai_ext_preview)
@@ -6338,8 +6535,8 @@ impl eframe::App for App {
                             &mut self.code_reverse_input)
                             .hint_text("粘贴 Python 代码，如 print(1 + 2)")
                             .font(egui::TextStyle::Monospace)
-                            .desired_rows(((ui.available_height() - 150.0)
-                                / 18.0).clamp(6.0, 40.0) as usize)
+                            .desired_rows(((ui.available_height() - 120.0)
+                                / 18.0).clamp(4.0, 80.0) as usize)
                             .desired_width(f32::INFINITY));
                         ui.horizontal(|ui| {
                             if ui.button("填入示例").clicked() {
@@ -6367,8 +6564,11 @@ impl eframe::App for App {
                         ui.label("没有符合的开发板/模块，换个关键词或筛选试试");
                     } else {
                         // 模块面板：简约列表，一行一个开发板/模块
+                        let fill_h = (ui.available_height() - 8.0).max(80.0);
                         egui::ScrollArea::vertical().id_salt("module_panel")
-                            .max_height((ui.available_height() - 8.0).max(160.0))
+                            .auto_shrink([false, false])
+                            .min_scrolled_height(fill_h)
+                            .max_height(fill_h)
                             .show(ui, |ui| {
                             for ext in &shown {
                                 let colour = egui::Color32::from_rgb(
@@ -6443,10 +6643,22 @@ impl eframe::App for App {
                             }
                         });
                     }
+                    // 内容下方剩余空白整块作拖动区：子面板空白处也能拖，
+                    // 不只标题栏/拖动条（控件都在其上方布局，不被抢）。
+                    let rest = ui.available_size();
+                    if rest.y > 4.0 {
+                        let (rest_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(rest.x.max(0.0), rest.y),
+                            egui::Sense::hover());
+                        ui.painter().rect_filled(rest_rect, 8.0,
+                            ui.visuals().faint_bg_color);
+                        blank_rects.push(rest_rect);
+                    }
                 });
             if let Some(win) = win_resp {
                 self.ext_panel_rect = Some(win.response.rect);
-                if self.ext_panel_drag.is_none() {
+                if self.ext_panel_drag.is_none()
+                    && self.ext_panel_resize.is_none() {
                     self.ext_panel_pos = Some(win.response.rect.min);
                 }
             }
@@ -6495,8 +6707,29 @@ impl eframe::App for App {
                 }
             }
             self.show_extension_manager = open;
-            if !open {
+            if self.ext_panel_just_opened {
+                self.ext_panel_just_opened = false;
+            } else if open
+                && ctx.input(|i| i.pointer.primary_clicked()) {
+                let press_out = ctx.input(|i| i.pointer.press_origin())
+                    .map(|p| !self.ext_panel_rect
+                        .map(|r| r.contains(p)).unwrap_or(false))
+                    .unwrap_or(false);
+                let release_out = ctx.pointer_latest_pos()
+                    .map(|p| !self.ext_panel_rect
+                        .map(|r| r.contains(p)).unwrap_or(false))
+                    .unwrap_or(false);
+                if press_out && release_out {
+                    self.show_extension_manager = false;
+                    self.ext_panel_drag = None;
+                    self.ext_panel_resize = None;
+                    self.ext_panel_rect = None;
+                    self.ext_panel_blank.clear();
+                }
+            }
+            if !self.show_extension_manager {
                 self.ext_panel_drag = None;
+                self.ext_panel_resize = None;
                 self.ext_panel_rect = None;
                 self.ext_panel_blank.clear();
             }
@@ -6556,8 +6789,10 @@ impl eframe::App for App {
             // 指针在模块面板上/拖面板时，画布不平移不缩放不抢积木拖拽
             let pointer_over_panel = (self.show_extension_manager
                 && (self.ext_panel_drag.is_some()
+                    || self.ext_panel_resize.is_some()
                     || ctx.pointer_latest_pos().map(|pointer|
-                        self.ext_panel_rect.map(|r| r.contains(pointer))
+                        self.ext_panel_rect.map(|r| r.expand(8.0)
+                            .contains(pointer))
                             .unwrap_or(false)).unwrap_or(false)))
                 || ctx.pointer_latest_pos().map(|pointer|
                     self.ai_assistant_rect.map(|r| r.contains(pointer))
@@ -6863,6 +7098,13 @@ impl eframe::App for App {
                             .unwrap_or_default();
                         self.selected = Some(i);
                         self.inline_edit = None;
+                        if self.context_menu.as_ref()
+                            .map(|(h, p, _)| *h == i && *p == path)
+                            .unwrap_or(false) {
+                            // 同块再双击 = 关闭属性框（toggle）
+                            self.context_menu = None;
+                            self.context_menu_pre = None;
+                        } else {
                         self.context_menu = Some((i, path, press));
                         self.context_menu_just_opened = true;
                         self.rename_input.clear();
@@ -6871,6 +7113,7 @@ impl eframe::App for App {
                              self.modules.clone()),
                             serde_json::to_string(&self.canvas)
                                 .unwrap_or_default()));
+                        }
                     }
                 }
                 if resp.secondary_clicked() && self.detach_drag.is_none() {
@@ -7768,18 +8011,28 @@ impl eframe::App for App {
             let screen = ctx.screen_rect();
             let panel_w = (screen.width() - 36.0).clamp(280.0, 380.0);
             let chat_h = (screen.height() - 300.0).clamp(200.0, 420.0);
-            let area = egui::Area::new(egui::Id::new("ai_assistant"))
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -18.0))
-                .show(ctx, |ui| {
-                    ui.set_width(if self.show_ai_assistant {
-                        panel_w
-                    } else { 104.0 });
-                    if self.show_ai_assistant {
+            // 按钮与面板拆成两个独立 Area：按钮固定尺寸锚定右下角永不位移；
+            // 面板固定高度锚定按钮上方，展开/收起只做平滑上滑，不再因
+            // Area 尺寸变化滞后一帧而弹跳。
+            let anim = ctx.animate_bool(
+                egui::Id::new("ai_assistant_anim"), self.show_ai_assistant);
+            let panel_h = (screen.height() - 110.0).clamp(320.0, 620.0);
+            let panel_rect = if self.show_ai_assistant || anim > 0.01 {
+                Some(egui::Area::new(egui::Id::new("ai_assistant_panel"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_BOTTOM,
+                        egui::vec2(-18.0, -74.0 + (1.0 - anim) * 14.0))
+                    .show(ctx, |ui| {
+                        ui.set_width(panel_w);
                         egui::Frame::window(&ctx.style())
                             .inner_margin(egui::Margin::same(12.0))
                             .show(ui, |ui| {
                                 ui.set_width(panel_w - 24.0);
+                                egui::ScrollArea::vertical()
+                                    .max_height(panel_h)
+                                    .min_scrolled_height(panel_h)
+                                    .show(ui, |ui| {
+                                ui.set_width(panel_w - 40.0);
                                 ui.horizontal(|ui| {
                                     ui.heading("AI 助手");
                                     ui.label(egui::RichText::new(
@@ -7813,8 +8066,7 @@ impl eframe::App for App {
                                     .size(11.0)
                                     .color(ui.visuals().weak_text_color()));
 
-                                if self.show_ai_settings
-                                    || !self.ai_settings.enabled {
+                                if self.show_ai_settings {
                                     ui.add_space(6.0);
                                     egui::Frame::none()
                                         .fill(ui.visuals().faint_bg_color)
@@ -8010,11 +8262,58 @@ impl eframe::App for App {
                                                     .weak_text_color()));
                                         } else {
                                             ui.label("启用模型 / 默认模型");
+                                            // 学 QwenPaw 筛选：搜索 + 只看免费/已启用，
+                                            // 列表再长也只占限高滚动区
+                                            ui.horizontal(|ui| {
+                                                ui.add(egui::TextEdit::singleline(
+                                                        &mut self.ai_model_search)
+                                                    .hint_text("搜索模型，如 free、nemotron")
+                                                    .desired_width(panel_w - 150.0));
+                                                if !self.ai_model_search.is_empty()
+                                                    && ui.button("清空").clicked() {
+                                                    self.ai_model_search.clear();
+                                                }
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.checkbox(
+                                                    &mut self.ai_model_free_only,
+                                                    "只看免费");
+                                                ui.checkbox(
+                                                    &mut self.ai_model_enabled_only,
+                                                    "只看已启用");
+                                            });
+                                            let enabled_now = self.ai_settings
+                                                .provider()
+                                                .map(|p| p.enabled_models.clone())
+                                                .unwrap_or_default();
+                                            let shown_models: Vec<String> =
+                                                models.iter()
+                                                .filter(|m| model_matches_filter(
+                                                    m, &self.ai_model_search,
+                                                    self.ai_model_free_only,
+                                                    self.ai_model_enabled_only,
+                                                    &enabled_now))
+                                                .cloned().collect();
+                                            ui.label(egui::RichText::new(format!(
+                                                "显示 {} / {} 个模型（已启用 {}）",
+                                                shown_models.len(), models.len(),
+                                                enabled_now.len()))
+                                                .size(11.0)
+                                                .color(ui.visuals()
+                                                    .weak_text_color()));
+                                            if shown_models.is_empty() {
+                                                ui.label(egui::RichText::new(
+                                                    "没有符合筛选的模型，换个关键词或取消筛选。")
+                                                    .size(11.0)
+                                                    .color(ui.visuals()
+                                                        .weak_text_color()));
+                                            }
                                             egui::ScrollArea::vertical()
                                                 .id_salt("ai_models")
-                                                .max_height(180.0)
+                                                .max_height(168.0)
+                                                .auto_shrink([false, true])
                                                 .show(ui, |ui| {
-                                                for model in models {
+                                                for model in shown_models {
                                                     ui.horizontal(|ui| {
                                                         let (mut on,
                                                              is_default) =
@@ -8072,6 +8371,12 @@ impl eframe::App for App {
                                                                     model.clone();
                                                             }
                                                         }
+                                                        if model_is_free(&model) {
+                                                            ui.label(
+                                                                egui::RichText::new("免费")
+                                                                .size(11.0)
+                                                                .color(egui::Color32::from_rgb(10, 132, 255)));
+                                                        }
                                                         if is_default {
                                                             ui.label(
                                                                 egui::RichText::new("默认")
@@ -8082,6 +8387,36 @@ impl eframe::App for App {
                                                 }
                                             });
                                         }
+                                        ui.separator();
+                                        ui.strong("助教人格（SOUL）");
+                                        ui.label(egui::RichText::new(
+                                            "默认人格来自仓库 SOUL.md，可改；                                             改完点上方「保存配置」持久化。")
+                                            .size(11.0)
+                                            .color(ui.visuals().weak_text_color()));
+                                        ui.add(egui::TextEdit::multiline(
+                                                &mut self.ai_settings.soul)
+                                            .desired_rows(8)
+                                            .desired_width(panel_w - 68.0));
+                                        ui.horizontal(|ui| {
+                                            if ui.button("重置为默认 SOUL")
+                                                .clicked() {
+                                                self.ai_settings.soul =
+                                                    DEFAULT_SOUL.into();
+                                                self.save_all_settings();
+                                                self.ai_config_msg =
+                                                    "已重置为默认 SOUL 并保存。".into();
+                                            }
+                                            if ui.button("保存 SOUL").clicked() {
+                                                if self.ai_settings.soul
+                                                    .trim().is_empty() {
+                                                    self.ai_settings.soul =
+                                                        DEFAULT_SOUL.into();
+                                                }
+                                                self.save_all_settings();
+                                                self.ai_config_msg =
+                                                    "SOUL 已保存到本地。".into();
+                                            }
+                                        });
                                         if !self.ai_config_msg.is_empty() {
                                             ui.label(egui::RichText::new(
                                                 &self.ai_config_msg)
@@ -8090,6 +8425,14 @@ impl eframe::App for App {
                                                     255, 149, 0)));
                                         }
                                     });
+                                }
+                                if !self.ai_settings.enabled
+                                    && !self.show_ai_settings {
+                                    ui.add_space(6.0);
+                                    ui.label(egui::RichText::new(
+                                        "AI 助手未开启，点上方「配置」导入模型后启用。")
+                                        .size(12.0)
+                                        .color(ui.visuals().weak_text_color()));
                                 }
                                 ui.add_space(6.0);
                                 let pending = self.ai_rx.is_some()
@@ -8186,22 +8529,39 @@ impl eframe::App for App {
                                     });
                                 });
                                 }
+                                    });
                             });
-                        ui.add_space(10.0);
+                    }).response.rect)
+            } else { None };
+            let btn = egui::Area::new(egui::Id::new("ai_assistant_btn"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -18.0))
+                .show(ctx, |ui| {
+                    let label = if self.show_ai_assistant {
+                        "收起助手"
+                    } else { "AI 助手" };
+                    if ui.add_sized([104.0, 46.0],
+                            egui::Button::new(label).rounding(23.0))
+                        .clicked() {
+                        self.show_ai_assistant = !self.show_ai_assistant;
                     }
-                    ui.with_layout(egui::Layout::right_to_left(
-                            egui::Align::Center), |ui| {
-                        let label = if self.show_ai_assistant {
-                            "收起助手"
-                        } else { "AI 助手" };
-                        if ui.add_sized([104.0, 46.0],
-                                egui::Button::new(label).rounding(23.0))
-                            .clicked() {
-                            self.show_ai_assistant = !self.show_ai_assistant;
-                        }
-                    });
                 });
-            self.ai_assistant_rect = Some(area.response.rect);
+            let ai_rect = panel_rect
+                .map(|r| r.union(btn.response.rect))
+                .unwrap_or(btn.response.rect);
+            self.ai_assistant_rect = Some(ai_rect);
+            if self.show_ai_assistant
+                && ctx.input(|i| i.pointer.primary_clicked()) {
+                let press_out = ctx.input(|i| i.pointer.press_origin())
+                    .map(|p| !ai_rect.contains(p))
+                    .unwrap_or(false);
+                let release_out = ctx.pointer_latest_pos()
+                    .map(|p| !ai_rect.contains(p))
+                    .unwrap_or(false);
+                if press_out && release_out {
+                    self.show_ai_assistant = false;
+                }
+            }
         }
 
         // 面板拖出生成：松手落在画布内才生成，面板内/画布外取消
@@ -8831,6 +9191,27 @@ mod tests {
             egui::pos2(-5000.0, -5000.0), rect.size(), screen);
         assert!(clamped.x >= screen.left() - rect.width() + 90.0);
         assert_eq!(clamped.y, screen.top());
+        // 八向缩放判定：四边四角，内部与远处无
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(104.0, 400.0), rect), 1);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(916.0, 400.0), rect), 2);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(400.0, 104.0), rect), 4);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(400.0, 796.0), rect), 8);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(104.0, 104.0), rect), 5);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(916.0, 796.0), rect), 10);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(400.0, 400.0), rect), 0);
+        // 左/上缩放同步移左上，右/下只改尺寸，最小尺寸钳制
+        let r = ext_panel_resized_rect(rect, 1,
+            egui::vec2(-60.0, 0.0), screen);
+        assert_eq!((r.left(), r.width()), (40.0, 880.0));
+        let r = ext_panel_resized_rect(rect, 4,
+            egui::vec2(0.0, 50.0), screen);
+        assert_eq!((r.top(), r.height()), (150.0, 650.0));
+        let r = ext_panel_resized_rect(rect, 10,
+            egui::vec2(-5000.0, -5000.0), screen);
+        assert_eq!(r.size(), egui::vec2(560.0, 420.0));
+        // 缩放带不抢拖动：左缘/顶缘按下是缩放不是拖动
+        assert!(!ext_panel_drag_zone(egui::pos2(104.0, 115.0), rect, &blank));
+        assert!(!ext_panel_drag_zone(egui::pos2(300.0, 104.0), rect, &blank));
     }
 
     #[test]
@@ -9340,6 +9721,10 @@ mod tests {
         assert!(settings.providers.iter().all(|p| p.models.is_empty()
             && p.enabled_models.is_empty() && p.default_model.is_empty()));
         assert!(settings.validate().is_err());
+        // 默认 SOUL 内嵌：助教人格、给提示不给答案
+        assert!(settings.soul.contains("RobotBlocks AI 助教"));
+        assert!(settings.soul.contains("给提示，不给完整答案"));
+        assert_eq!(settings.soul, DEFAULT_SOUL);
         // Base URL 拼 /models 与 /chat/completions，容忍填完整地址
         assert_eq!(ai_endpoint("http://localhost:11434/v1/", "models"),
                    "http://localhost:11434/v1/models");
@@ -9376,6 +9761,21 @@ mod tests {
         assert!(parse_ai_response(
             r#"{"error":{"message":"bad key"}}"#).unwrap_err()
             .contains("bad key"));
+        // 模型筛选：免费判定 + 搜索/只看免费/只看已启用叠加
+        assert!(model_is_free("kilo-auto/free"));
+        assert!(model_is_free("nvidia/nemotron-3.5-lightning:free"));
+        assert!(model_is_free("reflection/beam-free"));
+        assert!(!model_is_free("gpt-4o"));
+        assert!(!model_is_free("acme/freedom-1"));
+        let enabled = vec!["kilo-auto/free".to_string()];
+        assert!(model_matches_filter("kilo-auto/free", "kilo",
+                                     true, true, &enabled));
+        assert!(!model_matches_filter("openrouter/free", "",
+                                      true, true, &enabled));
+        assert!(!model_matches_filter("nvidia/nemotron:free", "gpt",
+                                      false, false, &enabled));
+        assert!(model_matches_filter("nvidia/nemotron:free",
+                                     "nvidia free", true, false, &enabled));
     }
 
     #[test]
