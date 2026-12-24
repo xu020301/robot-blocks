@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.69
+//! RobotBlocks 全 Rust 原生版 v0.70
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.69";
+const VERSION: &str = "0.70";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -4657,33 +4657,109 @@ fn ai_payload(model: &str,
     })
 }
 
-/// 解析 OpenAI 兼容响应：content 可能是字符串或分段数组；
-/// 接口返回 error 时把真实错误带出来，不装作答上了。
-fn parse_ai_response(text: &str) -> Result<String, String> {
-    let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|e| format!("AI 响应不是有效 JSON：{e}"))?;
-    if let Some(err) = value.get("error") {
-        let msg = err.get("message").and_then(|m| m.as_str())
-            .map(|m| m.to_string())
-            .unwrap_or_else(|| err.to_string());
-        return Err(format!("AI 接口报错：{msg}"));
-    }
-    let content = value.get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"));
-    let answer = match content {
+/// 从字符串/分段数组/嵌套对象里提取文本，兼容各家 OpenAI 兼容格式：
+/// content 字符串、[{type:"text",text}]、[{type:"output_text",text}]、
+/// [{content:"..."}]、纯字符串数组。
+fn ai_text_of(value: Option<&serde_json::Value>) -> String {
+    match value {
         Some(serde_json::Value::String(t)) => t.trim().to_string(),
         Some(serde_json::Value::Array(parts)) => parts.iter()
-            .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
-            .collect::<Vec<_>>().join("").trim().to_string(),
+            .map(|part| match part {
+                serde_json::Value::String(t) => t.clone(),
+                _ => ["text", "content", "output_text", "value"].iter()
+                    .find_map(|k| {
+                        let v = part.get(k)?;
+                        let t = ai_text_of(Some(v));
+                        (!t.is_empty()).then_some(t)
+                    }).unwrap_or_default(),
+            }).collect::<Vec<_>>().join("").trim().to_string(),
+        Some(obj @ serde_json::Value::Object(_)) =>
+            ["text", "content", "output_text", "value"].iter()
+                .find_map(|k| {
+                    let t = ai_text_of(obj.get(k));
+                    (!t.is_empty()).then_some(t)
+                }).unwrap_or_default(),
         _ => String::new(),
-    };
-    if answer.is_empty() {
-        Err("AI 没有返回内容（响应里缺少 choices[0].message.content）".into())
-    } else {
-        Ok(answer)
     }
+}
+
+/// 去掉推理模型混在正文里的 <think>...</think> 段。
+fn strip_think_tags(text: &str) -> String {
+    let mut out = text.to_string();
+    while let Some(start) = out.find("<think>") {
+        match out[start..].find("</think>") {
+            Some(end) => {
+                out.replace_range(start..start + end + "</think>".len(), "");
+            }
+            None => { out.truncate(start); break; }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// 解析 OpenAI 兼容响应。兼容：
+/// - choices[0].message.content 字符串/分段数组
+/// - 推理模型 content 为空、只有 reasoning_content/reasoning
+/// - choices[0].text（旧 completions）、delta.content（流式残片）
+/// - 顶层 output_text / response
+/// 空内容时报错带 finish_reason 与响应摘要，方便排查，不装作答上了。
+fn parse_ai_response(text: &str) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("AI 响应不是有效 JSON：{e}；响应摘要：{}",
+            truncate_chars(text.trim(), 300)))?;
+    if let Some(err) = value.get("error") {
+        if !err.is_null() {
+            let msg = err.get("message").and_then(|m| m.as_str())
+                .map(|m| m.to_string())
+                .or_else(|| err.as_str().map(|m| m.to_string()))
+                .unwrap_or_else(|| err.to_string());
+            if !msg.trim().is_empty() {
+                return Err(format!("AI 接口报错：{msg}"));
+            }
+        }
+    }
+    let choice = value.get("choices").and_then(|c| c.get(0));
+    let message = choice.and_then(|c| c.get("message"))
+        .or_else(|| choice.and_then(|c| c.get("delta")));
+    let finish = choice.and_then(|c| c.get("finish_reason"))
+        .and_then(|f| f.as_str()).unwrap_or("");
+    // 正文优先：message.content → choice.text → 顶层 output_text/response
+    let mut answer = ai_text_of(message.and_then(|m| m.get("content")));
+    if answer.is_empty() {
+        answer = ai_text_of(choice.and_then(|c| c.get("text")));
+    }
+    if answer.is_empty() {
+        answer = ai_text_of(value.get("output_text"));
+    }
+    if answer.is_empty() {
+        answer = ai_text_of(value.get("response"));
+    }
+    answer = strip_think_tags(&answer);
+    if !answer.is_empty() {
+        return Ok(answer);
+    }
+    // 正文为空：看推理字段。finish=length 说明思考耗尽输出额度，
+    // 正文根本没生成，如实报错让用户换模型/重试，不拿思考过程冒充答案；
+    // 正常结束却只有 reasoning 的服务商，把它当答案返回。
+    let reasoning = ["reasoning_content", "reasoning", "reasoning_text"]
+        .iter().find_map(|k| {
+            let t = ai_text_of(message.and_then(|m| m.get(k)));
+            (!t.is_empty()).then_some(t)
+        }).unwrap_or_default();
+    let summary = truncate_chars(text.trim(), 500);
+    if !reasoning.is_empty() && finish != "length" {
+        return Ok(strip_think_tags(&reasoning));
+    }
+    let hint = match finish {
+        "length" => "模型输出被截断（finish_reason=length），                     多为推理模型思考耗尽额度，请重试或换非推理/免费模型",
+        "content_filter" => "内容被服务商过滤（finish_reason=content_filter），请换个问法",
+        "tool_calls" | "function_call" =>
+            "模型只返回了工具调用、没有文字内容，请换模型重试",
+        _ if !reasoning.is_empty() =>
+            "模型只返回了推理过程、没有正文，请重试或换模型",
+        _ => "响应里没有可用的文字内容，请检查模型名是否支持对话",
+    };
+    Err(format!("AI 没有返回内容：{hint}；响应摘要：{summary}"))
 }
 
 /// 阻塞调用，须在后台线程里跑，避免卡 UI。Key 非空才带 Authorization。
@@ -4731,12 +4807,31 @@ fn model_is_free(model: &str) -> bool {
         || m.starts_with("free-") || m == "free"
 }
 
+/// 推理模型判定：按模型名标记 reasoning/thinking/reasoner/
+/// deepseek-r1/o1/o3/o4/qwq 等段；普通含 r1/o1 子串的段
+/// （如 turbo1、pro1）不误判。推理模型思考耗额度、
+/// 正文易为空，助教推荐非推理。
+fn model_is_reasoning(model: &str) -> bool {
+    let m = model.to_lowercase();
+    if m.contains("reasoning") || m.contains("thinking")
+        || m.contains("reasoner") {
+        return true;
+    }
+    m.split(|c: char| matches!(c, '/' | '-' | '_' | ':' | '.'))
+        .any(|seg| matches!(seg,
+            "r1" | "o1" | "o3" | "o4" | "qwq" | "think"))
+}
+
 /// 模型列表筛选（学 QwenPaw）：搜索子串（多关键词全命中）+
-/// 只看免费 + 只看已启用，三者叠加
+/// 只看免费 + 只看已启用 + 只看非推理，四者叠加
 fn model_matches_filter(model: &str, query: &str,
                         free_only: bool, enabled_only: bool,
+                        non_reasoning_only: bool,
                         enabled: &[String]) -> bool {
     if free_only && !model_is_free(model) { return false; }
+    if non_reasoning_only && model_is_reasoning(model) {
+        return false;
+    }
     if enabled_only && !enabled.iter().any(|m| m == model) {
         return false;
     }
@@ -4870,6 +4965,99 @@ fn test_ai_connection(provider: AiProviderConfig) -> Result<String, String> {
         }
         Err(e) => Err(format!("连通测试失败（网络）：{e}")),
     }
+}
+
+/// 单个模型连通测试（模型列表行尾小闪电，阻塞须后台线程）：
+/// 对该模型发最小 chat 请求（只回复 OK，max_tokens=32），
+/// 成功返回延迟 ms；HTTP/网络/空正文都如实报错，
+/// 推理模型思考耗尽额度也会在这里暴露，方便选模型时避开。
+fn test_ai_model(provider: AiProviderConfig, model: &str)
+    -> Result<u128, String> {
+    provider.validate_base()?;
+    let start = std::time::Instant::now();
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "只回复 OK"}],
+        "temperature": 0.0,
+        "max_tokens": 32,
+        "stream": false,
+    });
+    let mut request = ureq::post(&provider.chat_endpoint())
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json")
+        .set("User-Agent", "RobotBlocks")
+        .timeout(std::time::Duration::from_secs(30));
+    if !provider.api_key.trim().is_empty() {
+        request = request.set("Authorization",
+            &format!("Bearer {}", provider.api_key.trim()));
+    }
+    match request.send_string(&body.to_string()) {
+        Ok(resp) => {
+            let text = resp.into_string()
+                .map_err(|e| format!("读取响应失败：{e}"))?;
+            parse_ai_response(&text)?;
+            Ok(start.elapsed().as_millis())
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = truncate_chars(
+                resp.into_string().unwrap_or_default().trim(), 300);
+            let hint = match code {
+                401 | 403 => "，请检查 API Key 是否正确",
+                404 => "，请检查 Base URL 和模型名",
+                429 => "，已限流，请稍后再试",
+                _ => "",
+            };
+            Err(format!("HTTP {code}{hint}：{detail}"))
+        }
+        Err(e) => Err(format!("网络错误：{e}")),
+    }
+}
+
+/// 单测结果缓存键：服务商 + Base URL + 模型名。
+/// 改了 Base URL 旧结果自动失效，不拿旧成功误导。
+fn ai_model_test_key(provider: &AiProviderConfig, model: &str) -> String {
+    format!("{}\n{}\n{}", provider.id, provider.base_url.trim(), model)
+}
+
+/// 延迟显示：<1s 显示 ms，>=1s 显示秒（一位小数）
+fn format_latency(ms: u128) -> String {
+    if ms < 1000 { format!("{ms} ms") }
+    else { format!("{:.1} s", ms as f64 / 1000.0) }
+}
+
+/// 小闪电按钮（绘制图标，不用 emoji 防豆腐块）：
+/// 琥珀色闪电多边形，悬停淡底，测试中呼吸闪烁。
+fn lightning_button(ui: &mut egui::Ui, enabled: bool, testing: bool,
+                    tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(22.0, 22.0),
+        if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if resp.hovered() && enabled {
+            painter.rect_filled(rect, 6.0,
+                ui.visuals().widgets.hovered.bg_fill);
+        }
+        // 测试中呼吸：alpha 随时间起伏，并持续重绘
+        let alpha: u8 = if testing {
+            let t = ui.input(|i| i.time);
+            ui.ctx().request_repaint();
+            (150.0 + 105.0 * (t * 6.0).sin().abs()) as u8
+        } else if enabled { 255 } else { 90 };
+        let color = egui::Color32::from_rgba_unmultiplied(
+            255, 170, 0, alpha);
+        let c = rect.center();
+        // 闪电是凹多边形，convex_polygon 直接画会溢出；
+        // 沿对角线拆成 4 个三角形逐个填充
+        let pt = |x: f32, y: f32| egui::pos2(c.x + x, c.y + y);
+        let (a, b, cc) = (pt(2.0, -8.0), pt(-4.5, 1.5), pt(-0.5, 1.5));
+        let (d, e, f) = (pt(-2.0, 8.0), pt(4.5, -1.5), pt(0.5, -1.5));
+        for tri in [[a, b, cc], [a, cc, f], [cc, d, e], [cc, e, f]] {
+            painter.add(egui::Shape::convex_polygon(
+                tri.to_vec(), color, egui::Stroke::NONE));
+        }
+    }
+    resp.on_hover_text(tooltip)
 }
 
 /// 递归重命名变量/模块引用
@@ -5110,10 +5298,16 @@ struct App {
     ai_model_search: String,       // 模型列表搜索（学 QwenPaw 筛选）
     ai_model_free_only: bool,      // 只看免费模型
     ai_model_enabled_only: bool,   // 只看已启用模型
+    ai_model_non_reasoning_only: bool, // 只看非推理模型
     ai_models_rx: Option<std::sync::mpsc::Receiver<
         Result<(String, Vec<String>), String>>>,
     ai_test_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     ai_test_msg: String,
+    // 模型行尾小闪电单测：一次测一个，结果按缓存键存行尾显示
+    ai_model_test_rx: Option<std::sync::mpsc::Receiver<
+        (String, Result<u128, String>)>>,
+    ai_model_testing: Option<String>, // 正在测的缓存键
+    ai_model_test_results: HashMap<String, Result<u128, String>>,
 }
 
 /// 内联编辑字段：普通参数 / 比较左值 / 比较右值
@@ -5148,7 +5342,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.69 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.70 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -5209,8 +5403,11 @@ impl Default for App {
                ai_model_search: String::new(),
                ai_model_free_only: false,
                ai_model_enabled_only: false,
+               ai_model_non_reasoning_only: false,
                ai_models_rx: None, ai_test_rx: None,
-               ai_test_msg: String::new() };
+               ai_test_msg: String::new(),
+               ai_model_test_rx: None, ai_model_testing: None,
+               ai_model_test_results: HashMap::new() };
         app.rebuild_cats();
         if app.auto_update {
             app.start_update_check();
@@ -5506,7 +5703,18 @@ impl App {
                                                 ui.checkbox(
                                                     &mut self.ai_model_enabled_only,
                                                     "只看已启用");
+                                                ui.checkbox(
+                                                    &mut self.ai_model_non_reasoning_only,
+                                                    "只看非推理");
                                             });
+                                            ui.label(egui::RichText::new(
+                                                "助教推荐非推理模型：回复快、不易空正文；带「推理」标记的模型思考耗额度。")
+                                                .size(11.0)
+                                                .color(ui.visuals()
+                                                    .weak_text_color()));
+                                            let provider_snapshot =
+                                                self.ai_settings.provider()
+                                                .cloned();
                                             let enabled_now = self.ai_settings
                                                 .provider()
                                                 .map(|p| p.enabled_models.clone())
@@ -5517,6 +5725,7 @@ impl App {
                                                     m, &self.ai_model_search,
                                                     self.ai_model_free_only,
                                                     self.ai_model_enabled_only,
+                                                    self.ai_model_non_reasoning_only,
                                                     &enabled_now))
                                                 .cloned().collect();
                                             ui.label(egui::RichText::new(format!(
@@ -5602,11 +5811,103 @@ impl App {
                                                                 .size(11.0)
                                                                 .color(egui::Color32::from_rgb(10, 132, 255)));
                                                         }
+                                                        if model_is_reasoning(&model) {
+                                                            ui.label(
+                                                                egui::RichText::new("推理")
+                                                                .size(11.0)
+                                                                .color(egui::Color32::from_rgb(255, 149, 0)));
+                                                        }
                                                         if is_default {
                                                             ui.label(
                                                                 egui::RichText::new("默认")
                                                                 .size(11.0)
                                                                 .color(egui::Color32::from_rgb(52, 199, 89)));
+                                                        }
+                                                        // 行尾小闪电：单独测这个模型连通
+                                                        if let Some(provider) =
+                                                            &provider_snapshot {
+                                                            let key =
+                                                                ai_model_test_key(
+                                                                    provider, &model);
+                                                            let testing_this =
+                                                                self.ai_model_testing
+                                                                    .as_deref()
+                                                                    == Some(&key);
+                                                            let busy =
+                                                                self.ai_model_testing
+                                                                    .is_some();
+                                                            let tip = if testing_this {
+                                                                "正在测试这个模型..."
+                                                            } else if busy {
+                                                                "等当前模型测完再测"
+                                                            } else {
+                                                                "单独测试这个模型连通"
+                                                            };
+                                                            if lightning_button(
+                                                                    ui, !busy,
+                                                                    testing_this, tip)
+                                                                .clicked() && !busy {
+                                                                match provider
+                                                                    .validate_base() {
+                                                                    Ok(()) => {
+                                                                        let (tx, rx) =
+                                                                            std::sync::mpsc
+                                                                                ::channel();
+                                                                        self.ai_model_test_rx =
+                                                                            Some(rx);
+                                                                        self.ai_model_testing =
+                                                                            Some(key.clone());
+                                                                        self.ai_model_test_results
+                                                                            .remove(&key);
+                                                                        let provider =
+                                                                            provider.clone();
+                                                                        let model =
+                                                                            model.clone();
+                                                                        let key =
+                                                                            key.clone();
+                                                                        std::thread::spawn(
+                                                                            move || {
+                                                                            let result =
+                                                                                test_ai_model(
+                                                                                    provider,
+                                                                                    &model);
+                                                                            let _ = tx.send(
+                                                                                (key, result));
+                                                                        });
+                                                                    }
+                                                                    Err(e) => {
+                                                                        self.ai_model_test_results
+                                                                            .insert(key.clone(), Err(e));
+                                                                    }
+                                                                }
+                                                            }
+                                                            if testing_this {
+                                                                ui.label(
+                                                                    egui::RichText::new("测试中...")
+                                                                    .size(11.0)
+                                                                    .color(egui::Color32::from_rgb(255, 170, 0)));
+                                                            } else if let Some(result) =
+                                                                self.ai_model_test_results
+                                                                    .get(&key).cloned() {
+                                                                match result {
+                                                                    Ok(ms) => {
+                                                                        ui.label(
+                                                                            egui::RichText::new(
+                                                                                format_latency(ms))
+                                                                            .size(11.0)
+                                                                            .color(egui::Color32::from_rgb(52, 199, 89)))
+                                                                            .on_hover_text(
+                                                                                "连通成功，点击闪电可重测");
+                                                                    }
+                                                                    Err(err) => {
+                                                                        ui.label(
+                                                                            egui::RichText::new("失败")
+                                                                            .size(11.0)
+                                                                            .color(egui::Color32::from_rgb(255, 99, 99)))
+                                                                            .on_hover_text(err);
+                                                                    }
+                                                                }
+                                                            }
                                                         }
                                                     });
                                                 }
@@ -5615,22 +5916,15 @@ impl App {
                                         ui.separator();
                                         ui.strong("助教人格（SOUL）");
                                         ui.label(egui::RichText::new(
-                                            "默认人格来自仓库 SOUL.md，可改；                                             改完点上方「保存配置」持久化。")
+                                            "默认人格来自仓库 SOUL.md，可直接改；单击「保存 SOUL」存到本地，也可打开/导出 SOUL 文件。")
                                             .size(11.0)
                                             .color(ui.visuals().weak_text_color()));
                                         ui.add(egui::TextEdit::multiline(
                                                 &mut self.ai_settings.soul)
                                             .desired_rows(8)
                                             .desired_width(panel_w - 68.0));
-                                        ui.horizontal(|ui| {
-                                            if ui.button("重置为默认 SOUL")
-                                                .clicked() {
-                                                self.ai_settings.soul =
-                                                    DEFAULT_SOUL.into();
-                                                self.save_all_settings();
-                                                self.ai_config_msg =
-                                                    "已重置为默认 SOUL 并保存。".into();
-                                            }
+                                        ui.horizontal_wrapped(|ui| {
+                                            // 单独保存键：单击即持久化，不依赖上方保存配置
                                             if ui.button("保存 SOUL").clicked() {
                                                 if self.ai_settings.soul
                                                     .trim().is_empty() {
@@ -5640,6 +5934,65 @@ impl App {
                                                 self.save_all_settings();
                                                 self.ai_config_msg =
                                                     "SOUL 已保存到本地。".into();
+                                            }
+                                            // 打开文件：单击弹出选择框导入 SOUL.md
+                                            if ui.button("打开 SOUL 文件...").clicked() {
+                                                if let Some(path) = rfd::FileDialog::new()
+                                                    .add_filter("SOUL 人格文件", &["md", "txt"])
+                                                    .set_file_name("SOUL.md")
+                                                    .pick_file() {
+                                                    match std::fs::read_to_string(&path) {
+                                                        Ok(text) if !text.trim().is_empty() => {
+                                                            self.ai_settings.soul = text;
+                                                            self.save_all_settings();
+                                                            self.ai_config_msg = format!(
+                                                                "已打开并保存 SOUL 文件：{}",
+                                                                path.display());
+                                                        }
+                                                        Ok(_) => {
+                                                            self.ai_config_msg =
+                                                                "打开失败：SOUL 文件是空的，未修改当前人格。".into();
+                                                        }
+                                                        Err(e) => {
+                                                            self.ai_config_msg = format!(
+                                                                "打开 SOUL 文件失败：{e}");
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            // 导出文件：单击弹出保存框写出 SOUL.md
+                                            if ui.button("导出 SOUL 文件...").clicked() {
+                                                if self.ai_settings.soul
+                                                    .trim().is_empty() {
+                                                    self.ai_settings.soul =
+                                                        DEFAULT_SOUL.into();
+                                                }
+                                                if let Some(path) = rfd::FileDialog::new()
+                                                    .add_filter("SOUL 人格文件", &["md", "txt"])
+                                                    .set_file_name("SOUL.md")
+                                                    .save_file() {
+                                                    match std::fs::write(
+                                                        &path, &self.ai_settings.soul) {
+                                                        Ok(()) => {
+                                                            self.save_all_settings();
+                                                            self.ai_config_msg = format!(
+                                                                "SOUL 已导出到文件：{}",
+                                                                path.display());
+                                                        }
+                                                        Err(e) => {
+                                                            self.ai_config_msg = format!(
+                                                                "导出 SOUL 文件失败：{e}");
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if ui.button("重置为默认 SOUL")
+                                                .clicked() {
+                                                self.ai_settings.soul =
+                                                    DEFAULT_SOUL.into();
+                                                self.save_all_settings();
+                                                self.ai_config_msg =
+                                                    "已重置为默认 SOUL 并保存。".into();
                                             }
                                         });
                                         if !self.ai_config_msg.is_empty() {
@@ -6188,6 +6541,27 @@ impl eframe::App for App {
                 }
             }
         }
+        // 模型行尾小闪电单测结果回 UI
+        if let Some(rx) = &self.ai_model_test_rx {
+            match rx.try_recv() {
+                Ok((key, result)) => {
+                    self.ai_model_test_results.insert(key, result);
+                    self.ai_model_testing = None;
+                    self.ai_model_test_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if let Some(key) = self.ai_model_testing.take() {
+                        self.ai_model_test_results.insert(key,
+                            Err("测试线程异常结束，请重试".into()));
+                    }
+                    self.ai_model_test_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(
+                        std::time::Duration::from_millis(200));
+                }
+            }
+        }
         // AI 生成扩展结果回 UI：解析校验通过才给预览确认，失败真报错
         if let Some(rx) = &self.ai_ext_rx {
             match rx.try_recv() {
@@ -6195,7 +6569,7 @@ impl eframe::App for App {
                     match parse_ai_extension(&answer, &self.extensions) {
                         Ok(ext) => {
                             self.ai_ext_msg = format!(
-                                "AI 已生成扩展「{}」（{} 个积木），                                 检查预览无误后点「确认导入并启用」；                                 也可直接改预览 JSON 再导入。",
+                                "AI 已生成扩展「{}」（{} 个积木）并通过校验，检查预览无误后点「确认导入并启用」；也可直接改预览 JSON，导入时重新校验。",
                                 ext.name, ext.block_count());
                             self.ai_ext_preview =
                                 serde_json::to_string_pretty(&ext)
@@ -7260,18 +7634,18 @@ impl eframe::App for App {
                     } else if self.ext_tab == "ai" {
                         ui.label(egui::RichText::new("AI 生成扩展").strong().size(16.0));
                         ui.label(egui::RichText::new(
-                            "描述开发板/硬件功能，用已配置模型真生成积木定义 JSON，校验通过后预览确认再导入启用。描述会发送到你配置的接口，勿发隐私；试运行传感器值为模拟值。")
+                            "流程：① 先在本面板「AI 助手配置」页签配置服务商/模型（悬浮 AI 助手只保留聊天框）；② 描述开发板/硬件功能，直接调用已配置 API 真生成积木定义 JSON（无预设模板）；③ 校验通过后预览确认，再导入启用。描述会发送到你配置的接口，勿发隐私；试运行传感器值为模拟值。")
                             .size(12.0).color(ui.visuals().weak_text_color()));
                         match self.ai_settings.active() {
                             Ok((provider, model)) => {
                                 ui.label(egui::RichText::new(format!(
-                                    "当前模型：{} / {}", provider.name, model))
+                                    "将直接调用 AI 助手已配置 API：{} / {}（在「AI 助手配置」页签修改）", provider.name, model))
                                     .size(12.0)
                                     .color(ui.visuals().weak_text_color()));
                             }
                             Err(e) => {
                                 ui.label(egui::RichText::new(format!(
-                                    "模型未配置：{e}。请先在本面板「AI 助手配置」页签配置。"))
+                                    "模型未配置：{e}。请先在本面板「AI 助手配置」页签选服务商、拉取/手填模型、勾选启用并选默认模型，再回来生成。"))
                                     .size(12.0)
                                     .color(egui::Color32::from_rgb(255, 59, 48)));
                             }
@@ -10227,6 +10601,25 @@ mod tests {
         assert!(parse_ai_response(
             r#"{"error":{"message":"bad key"}}"#).unwrap_err()
             .contains("bad key"));
+        // 推理模型：content 空、只有 reasoning_content，正常结束时用它作答
+        assert_eq!(parse_ai_response(
+            r#"{"choices":[{"finish_reason":"stop","message":{"content":"","reasoning_content":" 思考后答案 "}}]}"#)
+            .unwrap(), "思考后答案");
+        assert_eq!(parse_ai_response(
+            r#"{"choices":[{"message":{"content":null,"reasoning":"答案2"}}]}"#)
+            .unwrap(), "答案2");
+        // content 分段数组变体 + think 标签剥离
+        assert_eq!(parse_ai_response(
+            r#"{"choices":[{"message":{"content":[{"type":"output_text","text":"<think>想</think>好"}]}}]}"#)
+            .unwrap(), "好");
+        // 空 content + finish_reason=length：报错带原因和响应摘要
+        let err = parse_ai_response(
+            r#"{"choices":[{"finish_reason":"length","message":{"content":"","reasoning_content":"想了很久"}}]}"#)
+            .unwrap_err();
+        assert!(err.contains("finish_reason=length") && err.contains("响应摘要"));
+        // 完全空响应：报错带摘要方便排查
+        let err = parse_ai_response(r#"{"choices":[]}"#).unwrap_err();
+        assert!(err.contains("响应摘要") && err.contains("choices"));
         // 模型筛选：免费判定 + 搜索/只看免费/只看已启用叠加
         assert!(model_is_free("kilo-auto/free"));
         assert!(model_is_free("nvidia/nemotron-3.5-lightning:free"));
@@ -10235,13 +10628,36 @@ mod tests {
         assert!(!model_is_free("acme/freedom-1"));
         let enabled = vec!["kilo-auto/free".to_string()];
         assert!(model_matches_filter("kilo-auto/free", "kilo",
-                                     true, true, &enabled));
+                                     true, true, false, &enabled));
         assert!(!model_matches_filter("openrouter/free", "",
-                                      true, true, &enabled));
+                                      true, true, false, &enabled));
         assert!(!model_matches_filter("nvidia/nemotron:free", "gpt",
-                                      false, false, &enabled));
+                                      false, false, false, &enabled));
         assert!(model_matches_filter("nvidia/nemotron:free",
-                                     "nvidia free", true, false, &enabled));
+                                     "nvidia free", true, false, false,
+                                     &enabled));
+        // 推理判定 + 只看非推理筛选
+        assert!(model_is_reasoning(
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"));
+        assert!(model_is_reasoning("deepseek/deepseek-r1:free"));
+        assert!(model_is_reasoning("openai/o1-mini"));
+        assert!(model_is_reasoning("qwen/qwq-32b"));
+        assert!(model_is_reasoning("acme/thinking-v2"));
+        assert!(!model_is_reasoning("kilo-auto/free"));
+        assert!(!model_is_reasoning("nvidia/nemotron-3.5-lightning:free"));
+        assert!(!model_is_reasoning("acme/turbo1-pro1"));
+        assert!(!model_matches_filter("deepseek/deepseek-r1:free", "",
+                                      true, false, true, &enabled));
+        assert!(model_matches_filter("kilo-auto/free", "",
+                                     true, false, true, &enabled));
+        // 小闪电单测：延迟格式 + 缓存键随 Base URL 变化失效
+        assert_eq!(format_latency(320), "320 ms");
+        assert_eq!(format_latency(1500), "1.5 s");
+        let mut provider = AiProviderConfig::new(
+            "kilo", "Kilo Code", "https://api.kilo.ai/api/gateway");
+        let key1 = ai_model_test_key(&provider, "kilo-auto/free");
+        provider.base_url = "https://example.com/v1".into();
+        assert_ne!(key1, ai_model_test_key(&provider, "kilo-auto/free"));
     }
 
     #[test]
