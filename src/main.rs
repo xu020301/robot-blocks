@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.72
+//! RobotBlocks 全 Rust 原生版 v0.73
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -5739,7 +5739,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.72 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.73 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -9841,10 +9841,8 @@ impl eframe::App for App {
                                             ui.add_space(6.0);
                                         }
                                         if self.ai_rx.is_some() {
-                                            ui.label(egui::RichText::new(
-                                                "AI 思考中..."
-                                                .color(ui.visuals()
-                                                    .weak_text_color()));
+                                            ui.label(egui::RichText::new("AI 思考中...")
+                                                .color(ui.visuals().weak_text_color()));
                                         }
                                     });
                                 if !self.ai_last_usage.is_empty() {
