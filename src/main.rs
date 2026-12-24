@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.77
+//! RobotBlocks 全 Rust 原生版 v0.78
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -556,8 +556,10 @@ impl Block {
                     None if self.left_text.trim().is_empty() => "None".into(),
                     None => self.left_text.trim().to_string(),
                 };
-                if inner == "None" { "None".into() }
-                else {
+                if inner == "None"
+                    && !self.value.trim().starts_with("sim:") {
+                    "None".into()
+                } else {
                     match self.kind.as_str() {
                         "logic_not" => format!("(not {inner})"),
                         "list_len" | "text_len" => format!("len({inner})"),
@@ -595,6 +597,9 @@ impl Block {
                                 "os.getcwd()".into()
                             } else if v == "random_choice" {
                                 format!("random.choice({inner})")
+                            } else if let Some(call) =
+                                v.strip_prefix("sim:") {
+                                format!("{call}({})", self.left_text.trim())
                             } else if v == "counter" {
                                 format!("Counter({inner})")
                             } else if v == "sum"
@@ -795,7 +800,16 @@ impl Block {
                             None => self.value.trim().to_string(),
                         }),
                     "return" => format!("return {p}"),
-                    "comment" => format!("# {}", self.value.trim()),
+                    "comment" => {
+                        let v = self.value.trim();
+                        // import 注释积木生成代码原样保留 import 行
+                        if v.starts_with("import ")
+                            || v.starts_with("from ") {
+                            v.to_string()
+                        } else {
+                            format!("# {v}")
+                        }
+                    }
                     "list_set" => format!("{}[{}] = {p}",
                         self.left_text.trim(), self.value.trim()),
                     "py_unpack" => format!("{} = {p}", self.left_text.trim()),
@@ -1522,6 +1536,8 @@ impl Block {
                             .map(|d| d.as_nanos() as usize).unwrap_or(0);
                         Ok(items[seed % items.len()].clone())
                     }
+                    // 常见库调用模拟：返回首参，无参为 None
+                    other if other.starts_with("sim:") => Ok(v),
                     "counter" => {
                         let mut pairs: Vec<(Value, Value)> = Vec::new();
                         for item in py_iter_items(v)? {
@@ -4609,6 +4625,11 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
     if let Some(b) = py_fstring(s, line)? {
         return Ok(b);
     }
+    if let Some(inner) = py_triple_string_content(s) {
+        let decoded = inner.replace("\\n", "\n").replace("\\t", "\t")
+            .replace("\\r", "\r").replace("\\\\", "\\");
+        return Ok(Block::new("text", "文本", [175,82,222], &decoded));
+    }
     if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"'))
         || (s.starts_with('\'') && s.ends_with('\''))) {
         let inner = &s[1..s.len() - 1];
@@ -4948,7 +4969,14 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
     // math.xxx / random.randint
     for (call, func) in [("math.sqrt", "平方根"), ("math.floor", "向下取整"),
                          ("math.ceil", "向上取整"), ("math.log10", "常用对数"),
-                         ("math.log", "自然对数"), ("math.fabs", "绝对值")] {
+                         ("math.log", "自然对数"), ("math.fabs", "绝对值"),
+                         ("math.sin", "正弦"), ("math.cos", "余弦"),
+                         ("math.tan", "正切"),
+                         // from math import * 后的裸函数名
+                         ("sqrt", "平方根"), ("floor", "向下取整"),
+                         ("ceil", "向上取整"), ("log10", "常用对数"),
+                         ("log", "自然对数"), ("fabs", "绝对值"),
+                         ("sin", "正弦"), ("cos", "余弦"), ("tan", "正切")] {
         if let Some(args) = py_call_args(s, call) {
             if args.len() != 1 {
                 return Err(py_err(line, &format!("{call} 只支持单参数")));
@@ -4959,16 +4987,21 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
             return Ok(b);
         }
     }
-    if let Some(args) = py_call_args(s, "random.randint") {
-        if args.len() != 2 {
-            return Err(py_err(line, "random.randint 需要 2 个参数"));
+    for fname in ["random.randint", "randint",
+                  "random.uniform", "uniform"] {
+        if let Some(args) = py_call_args(s, fname) {
+            if args.len() != 2 {
+                return Err(py_err(line, &format!("{fname} 需要 2 个参数")));
+            }
+            return py_binary("random", "随机", [48,209,88], "",
+                             &args[0], &args[1], line);
         }
-        return py_binary("random", "随机", [48,209,88], "",
-                         &args[0], &args[1], line);
     }
     // math 常量 / json / os / sys / random 常用
     for (name, val) in [("math.pi", "3.141592653589793"),
-                        ("math.e", "2.718281828459045")] {
+                        ("math.e", "2.718281828459045"),
+                        ("math.tau", "6.283185307179586"),
+                        ("pi", "3.141592653589793")] {
         if s == name {
             return Ok(Block::new("math_number", "数字", [48,209,88], val));
         }
@@ -4980,6 +5013,10 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
                              ("json.loads", "json_loads"),
                              ("os.path.exists", "os_exists"),
                              ("random.choice", "random_choice"),
+                             ("choice", "random_choice"),
+                             ("deque", "list"),
+                             ("collections.deque", "list"),
+                             ("collections.Counter", "counter"),
                              ("Counter", "counter")] {
         if let Some(args) = py_call_args(s, call) {
             if args.len() != 1 {
@@ -5005,6 +5042,47 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
                              if s.starts_with("os.listdir") {
                                  "os_listdir"
                              } else { "os_getcwd" }));
+    }
+    // defaultdict(int) 模拟为空字典；deque 已在上方按 list 处理
+    if py_call_args(s, "defaultdict").is_some() {
+        return Ok(Block::new("dict_create", "字典", [175,82,222], ""));
+    }
+    // 常见库模块调用模拟：np.array(x)/plt.figure()/datetime.now() 等
+    // 试运行返回首参（无参返回 None），生成代码原样保留调用
+    if s.ends_with(')') {
+        if let Some(open) = s.find('(') {
+            let call = s[..open].trim();
+            let root = call.split('.').next().unwrap_or("");
+            if call.contains('.')
+                && (py_is_common_module(root)
+                    || matches!(root, "np" | "pd" | "plt" | "date"
+                                | "datetime" | "turtle" | "screen"))
+                && call.split('.').all(py_is_ident) {
+                let args = py_call_args(s, call).unwrap_or_default();
+                for a in &args {
+                    let a = match py_find_assign(a, "=") {
+                        Some(i) if py_is_ident(a[..i].trim()) =>
+                            a[i + 1..].trim(),
+                        _ => a.trim(),
+                    };
+                    if !a.is_empty() { py_expr(a, line)?; }
+                }
+                let mut b = Block::new("py_convert", call, [175,82,222],
+                                       &format!("sim:{call}"));
+                b.left_text = args.join(", ");
+                if let Some(first) = args.first() {
+                    let first = match py_find_assign(first, "=") {
+                        Some(i) if py_is_ident(first[..i].trim()) =>
+                            first[i + 1..].trim(),
+                        _ => first.trim(),
+                    };
+                    if !first.is_empty() {
+                        b.input = Some(Box::new(py_expr(first, line)?));
+                    }
+                }
+                return Ok(b);
+            }
+        }
     }
     // 方法调用 base.method(args)：列表/文本/字典常见方法，支持链式
     if s.ends_with(')') {
@@ -5187,6 +5265,105 @@ fn py_make_assign(target: &str, rhs: &str, no: usize,
     Err(py_err(no, &format!(
         "赋值目标「{target}」暂不支持（支持变量/列表[下标]/列表[切片]/解包）")))
 }
+/// 三引号字符串整体判定："""...""" / '''...'''（可带 r 前缀，
+/// 内容可跨行）。整段恰为一个三引号字符串才返回内容，
+/// """a""" + "b" 这类拼接不算文档字符串语句。
+fn py_triple_string_content(t: &str) -> Option<String> {
+    let t = t.trim();
+    let body = t.strip_prefix('r').or_else(|| t.strip_prefix('R'))
+        .unwrap_or(t);
+    for delim in ["\"\"\"", "'''"] {
+        if body.len() >= 6 && body.starts_with(delim)
+            && body.ends_with(delim) {
+            let inner = &body[3..body.len() - 3];
+            if !inner.contains(delim) {
+                return Some(inner.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// 行内未闭合三引号的定界符：行首（文档字符串）或 =/括号/逗号后
+/// （赋值/参数里的多行字符串）出现三引号且本行无闭合时返回。
+/// 单引号字符串里含三引号这类不触发，避免误吞后续行。
+fn py_unclosed_triple(text: &str) -> Option<&'static str> {
+    for delim in ["\"\"\"", "'''"] {
+        let mut from = 0usize;
+        while let Some(rel) = text[from..].find(delim) {
+            let i = from + rel;
+            let before = text[..i].trim_end();
+            let head_ok = before.is_empty()
+                || matches!(before, "r" | "R" | "f" | "F")
+                || before.ends_with(['=', '(', '[', '{', ',', ':'])
+                || before.ends_with("return");
+            if head_ok {
+                return if text[i + 3..].contains(delim) {
+                    None
+                } else {
+                    Some(delim)
+                };
+            }
+            from = i + 3;
+        }
+    }
+    None
+}
+
+/// 常见库根模块：标准库 + 学生/机器人常用第三方与 MicroPython 库。
+/// import 这些库无操作转注释积木（生成代码原样保留 import 行），
+/// 常用调用在试运行时模拟；未知库仍报行号拒绝，不假装支持。
+const PY_COMMON_MODULES: &[&str] = &[
+    "math", "time", "random", "os", "sys", "json", "re", "collections",
+    "datetime", "itertools", "functools", "heapq", "bisect", "string",
+    "statistics", "typing", "pathlib", "io", "copy", "operator", "array",
+    "queue", "threading", "calendar", "decimal", "fractions", "hashlib",
+    "base64", "urllib", "csv", "sqlite3", "tkinter", "turtle", "pygame",
+    "numpy", "pandas", "matplotlib", "requests", "cv2", "PIL", "sklearn",
+    "scipy", "sympy", "flask", "serial", "machine", "utime", "urandom",
+    "micropython", "esp32", "network", "bluetooth", "robot",
+];
+
+fn py_is_common_module(root: &str) -> bool {
+    PY_COMMON_MODULES.contains(&root)
+}
+
+/// import 语句判定：import a, b.c as d / from a.b import x, y as z / *
+/// 根模块在常见库名单内才算支持，返回 true。
+fn py_is_supported_import(t: &str) -> bool {
+    let valid_path = |p: &str| {
+        !p.is_empty() && p.split('.').all(py_is_ident)
+    };
+    let valid_item = |item: &str| {
+        let item = item.trim().trim_matches(|c| c == '(' || c == ')');
+        match item.split_once(" as ") {
+            Some((path, alias)) => valid_path(path.trim())
+                && py_is_ident(alias.trim()),
+            None => item == "*" || valid_path(item),
+        }
+    };
+    if let Some(rest) = t.strip_prefix("import ") {
+        return rest.split(',').all(|item| {
+            let item = item.trim();
+            let path = item.split_once(" as ")
+                .map(|(p, _)| p.trim()).unwrap_or(item);
+            valid_item(item)
+                && py_is_common_module(path.split('.').next().unwrap_or(""))
+        });
+    }
+    if let Some(rest) = t.strip_prefix("from ") {
+        if let Some((module, names)) = rest.split_once(" import ") {
+            let module = module.trim();
+            return valid_path(module)
+                && py_is_common_module(
+                    module.split('.').next().unwrap_or(""))
+                && names.split(',').all(valid_item);
+        }
+    }
+    false
+}
+
 fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
                  vars: &mut Vec<String>, modules: &mut Vec<String>)
     -> Result<Option<Block>, String> {
@@ -5205,17 +5382,22 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
         return Ok(Some(Block::new("comment", "注释", [255,159,10],
                                   comment.trim())));
     }
+    // 文档字符串语句（模块/函数开头三引号，单行或多行）：
+    // 转注释积木，内容压成一行，试运行不输出、生成代码为 # 注释
+    if let Some(doc) = py_triple_string_content(t) {
+        let flat = doc.lines().map(|l| l.trim())
+            .filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+        return Ok(Some(Block::new("comment", "注释", [255,159,10],
+                                  &flat)));
+    }
     if t.starts_with('@') {
         return Ok(Some(Block::new("comment", "注释", [255,159,10],
                                   &format!("装饰器 {t}（已忽略）"))));
     }
-    if matches!(t, "import math" | "import time" | "import random"
-        | "import os" | "import sys" | "import json" | "import re"
-        | "import collections" | "import datetime"
-        | "from math import *" | "from time import sleep"
-        | "from random import randint"
-        | "from collections import Counter"
-        | "from collections import defaultdict")
+    // 常见库 import 无操作：转注释积木，生成代码原样保留 import 行；
+    // 库的常用调用在试运行时模拟（math/random/json 等真算，
+    // 图形/硬件类调用无操作或返回首参）
+    if py_is_supported_import(t)
         || t.starts_with("global ") || t.starts_with("nonlocal ") {
         return Ok(Some(Block::new("comment", "注释", [255,159,10], t)));
     }
@@ -5586,7 +5768,10 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
         return Ok(Some(b));
     }
     for (fname, factor) in [("time.sleep_ms", None), ("sleep_ms", None),
-                            ("time.sleep", Some(1000))] {
+                            ("utime.sleep_ms", None),
+                            ("time.sleep", Some(1000)),
+                            ("utime.sleep", Some(1000)),
+                            ("sleep", Some(1000))] {
         if let Some(args) = py_call_args(t, fname) {
             if args.len() != 1 {
                 return Err(py_err(no, &format!("{fname} 只支持单参数")));
@@ -5602,6 +5787,32 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
                 }
             }
             return Ok(Some(b));
+        }
+    }
+    // 常见库调用语句无操作模拟：random.seed()/plt.show()/
+    // turtle.forward(100)/pygame.init() 等转注释积木
+    if t.ends_with(')') {
+        if let Some(open) = t.find('(') {
+            let call = t[..open].trim();
+            let root = call.split('.').next().unwrap_or("");
+            if call.contains('.')
+                && (py_is_common_module(root)
+                    || matches!(root, "np" | "pd" | "plt" | "screen"))
+                && call.split('.').all(py_is_ident) {
+                if let Some(args) = py_call_args(t, call) {
+                    for a in &args {
+                        let a = match py_find_assign(a, "=") {
+                            Some(i) if py_is_ident(a[..i].trim()) =>
+                                a[i + 1..].trim(),
+                            _ => a.trim(),
+                        };
+                        if !a.is_empty() { py_expr(a, no)?; }
+                    }
+                    return Ok(Some(Block::new(
+                        "comment", "注释", [255,159,10],
+                        &format!("{t}（模拟）"))));
+                }
+            }
         }
     }
     // 普通函数调用语句 -> 模块调用（未定义时试运行真报错）
@@ -5898,8 +6109,22 @@ fn parse_python_to_blocks(code: &str)
     // 单行复合语句展开（if x: print(x)）、分号拆行
     let mut logical: Vec<(usize, usize, String)> = Vec::new();
     let mut pending: Option<(usize, usize, String)> = None;
+    // 多行三引号（文档字符串/多行文本）：整段原样累积，
+    // 内容里的 #/分号/空行都不当代码处理，闭合后作为一条逻辑行
+    let mut triple_pending: Option<(usize, usize, String, &'static str)> =
+        None;
     for (i, raw) in code.lines().enumerate() {
         let expanded = raw.replace('\t', "    ");
+        if let Some((no, ind, mut acc, delim)) = triple_pending.take() {
+            acc.push('\n');
+            acc.push_str(expanded.trim_end());
+            if expanded.contains(delim) {
+                logical.push((no, ind, acc.trim().to_string()));
+            } else {
+                triple_pending = Some((no, ind, acc, delim));
+            }
+            continue;
+        }
         let trimmed = expanded.trim();
         if pending.is_none() && trimmed.is_empty() { continue; }
         let indent = expanded.len() - expanded.trim_start().len();
@@ -5911,6 +6136,12 @@ fn parse_python_to_blocks(code: &str)
             }
         }
         if text.is_empty() && pending.is_none() { continue; }
+        if pending.is_none() {
+            if let Some(delim) = py_unclosed_triple(&text) {
+                triple_pending = Some((i + 1, indent, text, delim));
+                continue;
+            }
+        }
         let (no, ind, mut acc) = match pending.take() {
             Some((no, ind, acc)) => (no, ind, format!("{acc} {text}")),
             None => (i + 1, indent, text),
@@ -5935,11 +6166,20 @@ fn parse_python_to_blocks(code: &str)
             logical.push((no, ind, acc));
         }
     }
+    if let Some((no, _, _, _)) = triple_pending {
+        return Err(py_err(no, "三引号字符串未闭合"));
+    }
     if let Some((no, ind, acc)) = pending {
         logical.push((no, ind, acc));
     }
     let mut lines: Vec<PyLine> = Vec::new();
     for (no, indent, text) in logical {
+        // 文档字符串整段直达，不做复合语句展开/分号拆行
+        // （内容里可能有分号、冒号、撇号）
+        if py_triple_string_content(&text).is_some() {
+            lines.push(PyLine { no, indent, text });
+            continue;
+        }
         // 单行复合语句：if/for/while/def/else/try/except/finally 头: 语句
         let mut expanded_lines = vec![(indent, text.clone())];
         for kw in ["if ", "elif ", "for ", "while ", "def ", "else:",
@@ -8031,7 +8271,7 @@ const FAQ: &[Faq] = &[
         answer: "AI 生成代码功能暂时中断，入口已隐藏。代码反向生成仍可用：粘贴 Python 到模块面板代码反向框，点「解析并生成积木」。" },
     Faq { title: "代码反向生成", core: &["反向生成", "代码变积木", "粘贴代码"],
         keys: &["python", "解析"],
-        answer: "右侧「查看代码」旁点「反向生成」（或模块面板「代码反向生成」页签）粘贴 Python 代码，点解析就生成积木链。支持基础语法（print/赋值/if/for/while/def 等），超出范围会报行号、整段不生成，改掉那行再试。" },
+        answer: "右侧「查看代码」旁点「反向生成」（或模块面板「代码反向生成」页签）粘贴 Python 代码，点解析就生成积木链。支持基础语法（print/赋值/if/for/while/def 等）、三引号文档字符串、常见库 import（无操作/模拟），超出范围会报行号、整段不生成，改掉那行再试。" },
     Faq { title: "目标语言", core: &["micropython", "python区别", "目标语言"],
         keys: &["代码", "区别"],
         answer: "设置里可以切换生成 Python 还是 MicroPython，点右侧「查看代码」打开独立面板会跟着变。积木逻辑一样，区别主要在导入库的写法，MicroPython 是给开发板用的精简版。" },
@@ -8995,7 +9235,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.77 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.78 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -13937,7 +14177,7 @@ mod tests {
         chain3.run(&mut HashMap::new(), &mut out3, &HashMap::new(), 0, 0, 0);
         assert_eq!(out3, vec!["3".to_string()]);
         // 超出范围：报行号、全有或全无
-        let err = parse_python_to_blocks("import os\nprint(1)\n")
+        let err = parse_python_to_blocks("import unknown_lib_xyz\nprint(1)\n")
             .unwrap_err();
         assert!(err.contains("第 1 行"), "{err}");
         // 多参数 print / 字典 / 下标赋值 / 推导 / enumerate 真运行
@@ -14005,6 +14245,42 @@ mod tests {
         chain_dj.run(&mut HashMap::new(), &mut out_dj, &map_dj, 0, 0, 0);
         assert_eq!(out_dj, vec![
             "{'A': 0, 'B': 1, 'C': 3, 'D': 4}".to_string()]);
+        // 文档字符串：模块/函数单行与多行三引号转注释积木，
+        // 内容里的 #/分号不拆行，试运行只输出 print 结果
+        let doc_code = "\"\"\"快速排序：平均 O(n log n)\"\"\"\ndef quick_sort(arr):\n    '''递归排序; # 说明'''\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[0]\n    left = [x for x in arr[1:] if x < pivot]\n    right = [x for x in arr[1:] if x >= pivot]\n    return quick_sort(left) + [pivot] + quick_sort(right)\n\nprint(quick_sort([3, 1, 2]))\n";
+        let (chain_doc, _, _) = parse_python_to_blocks(doc_code).unwrap();
+        assert_eq!(chain_doc.kind, "comment");
+        assert!(chain_doc.value.contains("快速排序"), "{}", chain_doc.value);
+        let mut map_doc = HashMap::new();
+        collect_modules(&chain_doc, &mut map_doc);
+        let mut out_doc = Vec::new();
+        chain_doc.run(&mut HashMap::new(), &mut out_doc, &map_doc, 0, 0, 0);
+        assert_eq!(out_doc, vec!["[1, 2, 3]".to_string()]);
+        assert!(chain_doc.code(0).contains("# 快速排序"));
+        // 多行文档字符串 + 多行三引号赋值 + 未闭合报行号
+        let multi_code = "\"\"\"模块说明\n第二行; 含 # 号\n\"\"\"\ntext = \"\"\"第一行\n第二行\"\"\"\nprint(text)\n";
+        let (chain_m, _, _) = parse_python_to_blocks(multi_code).unwrap();
+        let mut out_m = Vec::new();
+        chain_m.run(&mut HashMap::new(), &mut out_m, &HashMap::new(),
+                    0, 0, 0);
+        assert_eq!(out_m, vec!["第一行\n第二行".to_string()]);
+        let err_doc = parse_python_to_blocks("\"\"\"没闭合\nprint(1)\n")
+            .unwrap_err();
+        assert!(err_doc.contains("第 1 行"), "{err_doc}");
+        // 常见库 import 无操作/模拟：多库/别名/from 导入/裸函数/模块调用
+        let imp_code = "import math, os\nimport numpy as np\nfrom math import sqrt, pi\nfrom collections import Counter, deque, defaultdict\nimport matplotlib.pyplot as plt\nprint(sqrt(16))\nprint(math.floor(3.9))\nprint(Counter([1, 1, 2]))\nprint(deque([1, 2]))\nd = defaultdict(int)\nd[\"a\"] = 1\nprint(d)\narr = np.array([1, 2, 3])\nprint(arr)\nplt.plot([1, 2])\nplt.show()\nprint(pi > 3)\n";
+        let (chain_imp, _, _) = parse_python_to_blocks(imp_code).unwrap();
+        let mut out_imp = Vec::new();
+        chain_imp.run(&mut HashMap::new(), &mut out_imp, &HashMap::new(),
+                      0, 0, 0);
+        assert_eq!(out_imp, vec![
+            "4".to_string(), "3".to_string(),
+            "{1: 2, 2: 1}".to_string(), "[1, 2]".to_string(),
+            "{'a': 1}".to_string(), "[1, 2, 3]".to_string(),
+            "True".to_string()]);
+        assert!(chain_imp.code(0).contains("import numpy as np"));
+        assert!(parse_python_to_blocks(
+            "import unknown_lib_xyz\nprint(1)\n").is_err());
         // 集合/元组/格式化/异常/文件/常用内置
         let gaps_code = "s = {1, 2, 2, 3}\ns.add(4)\nprint(sorted(s))\nprint(s & {2, 4, 9})\nt = (1, 2)\nprint(t + (3,))\nprint(f\"{3.14159:.2f} {42:05d}\")\nprint(\"%s=%d\" % (\"x\", 7))\nprint(\"{0:.1f}-{name}\".format(2.25, name=\"ok\"))\ntry:\n    x = 1 / 0\nexcept ZeroDivisionError:\n    print(\"caught\")\nelse:\n    print(\"no\")\nfinally:\n    print(\"done\")\nwith open(\"a.txt\", \"w\") as f:\n    f.write(\"hello\\nworld\\n\")\nwith open(\"a.txt\") as f:\n    print(f.read())\nprint(chr(65) + str(ord(\"B\")))\nprint(sorted([\"b\", \"a\"], reverse=True))\nprint(sum([1, 2], 10))\nprint({**{\"a\": 1}, \"b\": 2})\nprint([*[1, 2], 3])\n";
         let (chain_g, _, _) = parse_python_to_blocks(gaps_code).unwrap();
@@ -14040,7 +14316,8 @@ mod tests {
             .unwrap();
         assert!(count_blocks_recursive(&chain4) >= 3);
         let err3 = parse_python_to_blocks(
-            &extract_python_code("```python\nimport os\n```")).unwrap_err();
+            &extract_python_code(
+                "```python\nimport unknown_lib_xyz\n```")).unwrap_err();
         assert!(err3.contains("第 1 行"), "{err3}");
         // 上下文压缩：SOUL 去标题截断，推理模型上限更严
         let long_soul = format!("# 标题\n\n{}", "规".repeat(2000));
