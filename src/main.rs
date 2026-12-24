@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.42
+//! RobotBlocks 全 Rust 原生版 v0.47
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.42";
+const VERSION: &str = "0.47";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -124,7 +124,7 @@ impl Block {
             return if def.expr { Shape::Expr } else { Shape::Statement };
         }
         match self.kind.as_str() {
-            "repeat" | "if" | "if_else" | "elif" | "while" | "for_each"
+            "repeat" | "if" | "if_else" | "elif" | "while" | "repeat_until" | "for_each"
             | "module_def" => Shape::CBlock,
             "math_number" | "var_get" | "compare" | "ultrasonic" | "line_sensor"
             | "light_sensor" | "button_sensor" | "logic_and" | "logic_or"
@@ -151,7 +151,7 @@ impl Block {
     }
     /// 条件槽：六边形空槽，只接受布尔块嵌入
     fn is_condition_slot(&self) -> bool {
-        matches!(self.kind.as_str(), "if" | "if_else" | "elif" | "while")
+        matches!(self.kind.as_str(), "if" | "if_else" | "elif" | "while" | "repeat_until")
     }
     /// 帽子入口块：顶部圆弧、无上接口，只能作脚本入口
     fn is_hat(&self) -> bool { self.kind == "program_start" }
@@ -246,12 +246,13 @@ impl Block {
         }
     }
     /// 前缀标签（输入框之前）：按 kind 归一化，保证顺序为 前缀【输入框】后缀，
-    /// 如 等待【】毫秒、重复【】次、当【】时重复，旧积木标签也不会错位
+    /// 如 等待【】毫秒、重复执行【】次、重复执行直到【】，旧积木标签也不会错位
     fn prefix_label(&self) -> String {
         match self.kind.as_str() {
             "time_wait" => "等待".into(),
             "repeat" => "重复执行".into(),
-            "while" => "当".into(),
+            // kind 仍为 while 兼容旧存档，语义已改为 until：重复执行直到【条件】
+            "while" | "repeat_until" => "重复执行直到".into(),
             "if" | "if_else" => "如果".into(),
             "elif" => "否则如果".into(),
             "for_each" => "遍历".into(),
@@ -349,7 +350,6 @@ impl Block {
         match self.kind.as_str() {
             "time_wait" => "毫秒",
             "repeat" => "次",
-            "while" => "时重复执行",
             "if" | "if_else" | "elif" => "那么",
             _ => "",
         }
@@ -410,6 +410,15 @@ impl Block {
             None => rect.min,
         }
     }
+    /// input2 嵌入块原点（双槽右框，缩放居中与绘制一致）
+    fn input2_origin(&self, origin: egui::Pos2) -> egui::Pos2 {
+        let rect = self.cmp_right_rect(origin);
+        match &self.input2 {
+            Some(e) => rect.min + egui::vec2(
+                ((rect.width() - e.width() * EMBED_SCALE) / 2.0).max(0.0), 0.0),
+            None => rect.min,
+        }
+    }
     fn height(&self) -> f32 {
         match self.shape() {
             Shape::Expr => EXPR_H,
@@ -432,7 +441,7 @@ impl Block {
                 let v = self.value.trim();
                 if v.is_empty() { return "None".into(); }
                 // if/while 条件不完整（如只有运算符、缺一侧）同样占位
-                if matches!(self.kind.as_str(), "if" | "if_else" | "elif" | "while")
+                if matches!(self.kind.as_str(), "if" | "if_else" | "elif" | "while" | "repeat_until")
                     && !cond_text_valid(v) {
                     return "None".into();
                 }
@@ -552,8 +561,9 @@ impl Block {
                 out += &format!("{pad}for {var} in {}:\n", self.param());
                 out += &self.body_code(indent);
             }
-            "while" => {
-                out += &format!("{pad}while {}:\n", self.param());
+            // 重复执行直到【条件】：kind=while 兼容旧存档，语义为 until
+            "while" | "repeat_until" => {
+                out += &format!("{pad}while not ({}):\n", self.param());
                 out += &self.body_code(indent);
             }
             "module_def" => {
@@ -941,12 +951,14 @@ impl Block {
                     Flow::Normal
                 }
             },
-            "while" => {
+            "while" | "repeat_until" => {
+                // 重复执行直到【条件】：条件为真停止、为假执行 body
                 let mut guard = 0;
                 let mut flow = Flow::Normal;
                 loop {
                     match self.cond_result(vars, out, modules, depth) {
-                        Ok(true) if guard < 1000 => {
+                        Ok(true) => break,
+                        Ok(false) if guard < 1000 => {
                             guard += 1;
                             if let Some(b) = &self.body {
                                 match b.run(vars, out, modules, depth,
@@ -957,13 +969,12 @@ impl Block {
                                 }
                             }
                         }
-                        Ok(true) => {
-                            out.push("错误：while 循环超过 1000 次，已停止（可能死循环）".into());
+                        Ok(false) => {
+                            out.push("错误：重复执行直到循环超过 1000 次，已停止（可能死循环）".into());
                             break;
                         }
-                        Ok(false) => break,
                         Err(e) => {
-                            out.push(format!("错误：{e}（当循环条件）"));
+                            out.push(format!("错误：{e}（重复执行直到条件）"));
                             break;
                         }
                     }
@@ -1469,9 +1480,8 @@ fn categories() -> Vec<Category> {
         Category { name: "循环".into(), colour: r, sections: vec![
             Section { title: "循环".into(), blocks: vec![
                 Block::new("repeat", "重复执行", r, ""),
-                Block::new("while", "当", r, ""),
+                Block::new("while", "重复执行直到", r, ""),
                 Block::new("for_each", "遍历", r, ""),
-                Block::new("range", "范围", r, ""),
             ]},
             Section { title: "循环控制".into(), blocks: vec![
                 Block::new("break", "跳出循环", r, ""),
@@ -1482,6 +1492,7 @@ fn categories() -> Vec<Category> {
             Section { title: "数值与比较".into(), blocks: vec![
                 Block::new("math_number", "数字", g, "50"),
                 Block::new("compare", "比较", g, "<"),
+                Block::new("range", "范围", g, ""),
             ]},
             Section { title: "运算".into(), blocks: vec![
                 Block::new("math_arith", "运算", g, "+"),
@@ -1720,83 +1731,196 @@ struct SnapTarget { head: usize, path: Vec<u8>, kind: SnapKind, rect: egui::Rect
 /// 收集一个链上所有可吸附位置（画布坐标，未缩放）
 fn collect_targets(block: &Block, origin: egui::Pos2, head: usize,
                    path: &mut Vec<u8>, out: &mut Vec<SnapTarget>) {
+    collect_targets_scaled(block, origin, head, path, out, 1.0);
+}
+
+/// scale 为嵌入缩放累积：嵌入块按 EMBED_SCALE 缩放绘制，
+/// 其内部槽位坐标必须同步缩放，否则深层槽位判定位置与画面错位、吸不进去
+fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: usize,
+                          path: &mut Vec<u8>, out: &mut Vec<SnapTarget>,
+                          scale: f32) {
+    // 把未缩放 rect（以 origin 为基准算出）变换到实际绘制位置
+    let sr = |rect: egui::Rect| egui::Rect::from_min_size(
+        origin + (rect.min - origin) * scale, rect.size() * scale);
     // 双槽表达式左右值槽（比较/逻辑/四则/取项/范围/随机）
     if block.is_binary_expr() {
         let mut lp = path.clone(); lp.push(2);
         let bool_slot = matches!(block.kind.as_str(),
             "logic_and" | "logic_or" | "logic_op");
         out.push(SnapTarget { head, path: lp, kind: SnapKind::Input,
-            rect: block.cmp_left_rect(origin), bool_slot });
+            rect: sr(block.cmp_left_rect(origin)), bool_slot });
         let mut rp = path.clone(); rp.push(3);
         out.push(SnapTarget { head, path: rp, kind: SnapKind::Input2,
-            rect: block.cmp_right_rect(origin), bool_slot });
+            rect: sr(block.cmp_right_rect(origin)), bool_slot });
     }
     // 单槽表达式槽（非/长度/绝对值/取整/调用表达式）
     if block.is_unary_expr() {
         let mut lp = path.clone(); lp.push(2);
         out.push(SnapTarget { head, path: lp, kind: SnapKind::Input,
-            rect: block.not_slot_rect(origin),
+            rect: sr(block.not_slot_rect(origin)),
             bool_slot: block.kind == "logic_not" });
     }
     // 参数槽（语句/C形头部右侧；模块定义参数名槽不吸附表达式）
     if block.shape() != Shape::Expr && block.has_param()
         && block.kind != "module_def" {
-        let slot = block.slot_rect(origin);
-        out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Input, rect: slot, bool_slot: block.is_condition_slot() });
+        out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Input,
+            rect: sr(block.slot_rect(origin)),
+            bool_slot: block.is_condition_slot() });
     }
     // C形内部
     if block.shape() == Shape::CBlock {
-        let inner_h = block.body.as_ref().map(|b| b.chain_height()).unwrap_or(EMPTY_BODY_H);
         let inner = egui::Rect::from_min_size(
-            origin + egui::vec2(INDENT, BLOCK_H), egui::vec2(block.width() - INDENT, inner_h));
+            origin + egui::vec2(INDENT, BLOCK_H) * scale,
+            egui::vec2(block.width() - INDENT, block.body_h()) * scale);
         out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Body, rect: inner, bool_slot: false });
         if let Some(body) = &block.body {
             path.push(1);
-            collect_targets(body, origin + egui::vec2(INDENT, BLOCK_H), head, path, out);
+            collect_targets_scaled(body,
+                origin + egui::vec2(INDENT, BLOCK_H) * scale,
+                head, path, out, scale);
             path.pop();
         }
         // if-else/elif 第二腔（否则分支）
         if block.has_else_branch() {
             let inner2 = egui::Rect::from_min_size(
-                origin + block.body2_offset(),
-                egui::vec2(block.width() - INDENT, block.body2_h()));
+                origin + block.body2_offset() * scale,
+                egui::vec2(block.width() - INDENT, block.body2_h()) * scale);
             out.push(SnapTarget { head, path: path.clone(),
                 kind: SnapKind::Body2, rect: inner2, bool_slot: false });
             if let Some(body2) = &block.body2 {
                 path.push(4);
-                collect_targets(body2, origin + block.body2_offset(),
-                                head, path, out);
+                collect_targets_scaled(body2, origin + block.body2_offset() * scale,
+                                       head, path, out, scale);
                 path.pop();
             }
         }
     }
     if let Some(e) = &block.input {
-        let eorigin = block.input_origin(origin);
+        let eo = origin + (block.input_origin(origin) - origin) * scale;
         path.push(2);
-        collect_targets(e, eorigin, head, path, out);
+        collect_targets_scaled(e, eo, head, path, out, scale * EMBED_SCALE);
         path.pop();
     }
     if let Some(e) = &block.input2 {
+        let eo = origin + (block.input2_origin(origin) - origin) * scale;
         path.push(3);
-        collect_targets(e, block.cmp_right_rect(origin).min, head, path, out);
+        collect_targets_scaled(e, eo, head, path, out, scale * EMBED_SCALE);
         path.pop();
     }
-    // 链尾底部（next）
+    // 链尾底部（next）：判定区收紧，只覆盖尾部下方一小条
     match &block.next {
         Some(next) => {
             path.push(0);
-            collect_targets(next, origin + egui::vec2(0.0, block.height()), head, path, out);
+            collect_targets_scaled(next,
+                origin + egui::vec2(0.0, block.height()) * scale,
+                head, path, out, scale);
             path.pop();
         }
         None => {
             if block.shape() != Shape::Expr {
                 let tail = egui::Rect::from_min_size(
-                    origin + egui::vec2(0.0, block.height() - 16.0),
-                    egui::vec2(block.width(), 48.0));
+                    origin + egui::vec2(0.0, block.height() - 8.0) * scale,
+                    egui::vec2(block.width(), 32.0) * scale);
                 out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Next, rect: tail, bool_slot: false });
             }
         }
     }
+}
+
+/// 在候选目标中选最近的一个吸附（判定收紧，不再 expand 24 取第一个）：
+/// 锚点到目标 rect 的距离超阈值不吸；同距优先参数槽 > C腔 > 链尾。
+fn find_snap(targets: &[SnapTarget], drag: &Block,
+             drag_pos: egui::Pos2) -> Option<SnapTarget> {
+    if drag.is_hat() { return None; } // 帽子只能作入口
+    let is_expr = drag.shape() == Shape::Expr;
+    // 锚点：表达式取中心（对准槽中心），语句/C形取左上连接口
+    let anchor = if is_expr {
+        drag_pos + egui::vec2(drag.width() / 2.0, EXPR_H / 2.0)
+    } else {
+        drag_pos + egui::vec2(18.0, 10.0)
+    };
+    let drag_bool = drag.is_bool_expr();
+    let drag_flex = matches!(drag.kind.as_str(), "var_get" | "module_call_expr");
+    let mut best: Option<(f32, SnapTarget)> = None;
+    for t in targets {
+        let (limit, penalty) = match t.kind {
+            SnapKind::Input | SnapKind::Input2 => {
+                if !is_expr { continue; }
+                if !drag_flex && drag_bool != t.bool_slot { continue; }
+                (16.0, 0.0)
+            }
+            SnapKind::Body | SnapKind::Body2 => {
+                if is_expr { continue; }
+                (20.0, 4.0)
+            }
+            SnapKind::Next => {
+                if is_expr { continue; }
+                (18.0, 8.0)
+            }
+        };
+        // 锚点到 rect 的距离（在 rect 内为 0）
+        let dx = (t.rect.min.x - anchor.x).max(anchor.x - t.rect.max.x).max(0.0);
+        let dy = (t.rect.min.y - anchor.y).max(anchor.y - t.rect.max.y).max(0.0);
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist > limit { continue; }
+        let score = dist + penalty;
+        if best.as_ref().map(|(bs, _)| score < *bs).unwrap_or(true) {
+            best = Some((score, t.clone()));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// 把 canvas[drag] 吸附进 target，返回宿主链新下标；被顶出的旧表达式放回画布
+fn apply_snap(canvas: &mut Vec<Block>, drag: usize,
+              target: &SnapTarget) -> Option<usize> {
+    if drag >= canvas.len() || target.head >= canvas.len() || drag == target.head {
+        return None;
+    }
+    let dragged = canvas.remove(drag);
+    let t = if drag < target.head { target.head - 1 } else { target.head };
+    let mut evicted: Option<Block> = None;
+    // 比较块左右槽的 target.path 末尾带 2/3，host 应为比较块本身
+    let host_path: Vec<u8> = match target.kind {
+        SnapKind::Input2 => target.path[..target.path.len() - 1].to_vec(),
+        SnapKind::Input
+            if target.path.last() == Some(&2)
+                && canvas[t].get_path(&target.path[..target.path.len() - 1])
+                    .map(|b| b.is_binary_expr() || b.is_unary_expr())
+                    .unwrap_or(false) =>
+            target.path[..target.path.len() - 1].to_vec(),
+        _ => target.path.clone(),
+    };
+    if let Some(host) = canvas[t].get_mut_path(&host_path) {
+        match target.kind {
+            SnapKind::Next => append_next(host, dragged),
+            SnapKind::Body => match &mut host.body {
+                Some(body) => append_next(body, dragged),
+                None => host.body = Some(Box::new(dragged)),
+            },
+            SnapKind::Body2 => match &mut host.body2 {
+                Some(body2) => append_next(body2, dragged),
+                None => host.body2 = Some(Box::new(dragged)),
+            },
+            SnapKind::Input => {
+                evicted = host.input.take().map(|b| *b);
+                host.input = Some(Box::new(dragged));
+            }
+            SnapKind::Input2 => {
+                evicted = host.input2.take().map(|b| *b);
+                host.input2 = Some(Box::new(dragged));
+            }
+        }
+    } else {
+        canvas.push(dragged); // 宿主路径失效时放回画布，不丢积木
+        return None;
+    }
+    if let Some(mut old) = evicted {
+        old.x = canvas[t].x + canvas[t].width() + 24.0;
+        old.y = canvas[t].y;
+        canvas.push(old);
+    }
+    Some(t)
 }
 
 fn append_next(block: &mut Block, new: Block) {
@@ -2372,9 +2496,8 @@ fn flyout_truncated(block_w: f32, avail_w: f32) -> bool { block_w > avail_w }
 fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut TexCache,
                 b: &Block, bi: usize, now: f64, open_time: f64) -> FlyoutAction {
     // 一体化长列表只对前 12 块做错峰入场，后面大类不延迟
-    let t = ((now - open_time) as f32 - bi.min(12) as f32 * 0.04) / 0.22;
-    let prog = ease_out_cubic(t);
-    if prog < 1.0 { ctx.request_repaint(); }
+    let _ = (now, open_time, bi);
+    let prog = 1.0; // 默认静态显示，无入场动画（学 Scratch）
     // 长积木学 Scratch：面板内按原大小截断显示（不缩小），
     // 悬停时浮层完整预览，拖出后拖影/落点本就完整
     let avail_w = ui.available_width().max(60.0);
@@ -2459,7 +2582,7 @@ fn block_search_alias(kind: &str) -> &'static str {
         "text_print" => "打印 显示 print 输出",
         "time_wait" => "延时 暂停 sleep wait 毫秒",
         "repeat" => "循环 次数 for 重复执行",
-        "while" => "循环 条件 while 当",
+        "while" | "repeat_until" => "循环 条件 until while 重复执行直到 直到",
         "for_each" => "遍历 循环 for each",
         "range" => "范围 区间 range",
         "break" => "跳出 退出 break",
@@ -2744,7 +2867,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.42 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.47 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -3935,15 +4058,7 @@ impl eframe::App for App {
                     }
                 }
             }
-            if let Some(tri) = trash_tri {
-                // 三角探测区提示：半透明红三角 + 描边，进区时加深
-                let alpha = if near_trash { 70 } else { 34 };
-                painter.add(egui::Shape::convex_polygon(
-                    tri.to_vec(),
-                    egui::Color32::from_rgba_unmultiplied(255, 59, 48, alpha),
-                    egui::Stroke::new(1.5_f32,
-                        egui::Color32::from_rgba_unmultiplied(255, 59, 48, 160))));
-            }
+            let _ = trash_tri; // 三角探测隐形，不绘制
             if near_trash {
                 painter.circle_filled(trash_rect.center(), 44.0,
                     egui::Color32::from_rgba_unmultiplied(255, 59, 48, 36));
@@ -4082,7 +4197,6 @@ impl eframe::App for App {
                             action = Some(Action::Delete(i));
                         } else {
                             // 吸附判定（画布坐标）
-                            let drag_shape = self.canvas[i].shape();
                             let drag_pos = egui::pos2(self.canvas[i].x, self.canvas[i].y);
                             let mut targets = Vec::new();
                             for (j, head) in self.canvas.iter().enumerate() {
@@ -4090,33 +4204,43 @@ impl eframe::App for App {
                                 collect_targets(head, egui::pos2(head.x, head.y),
                                                 j, &mut Vec::new(), &mut targets);
                             }
-                            // 优先级：表达式→参数槽；语句→C形内部；语句→链尾
-                            let want: &[SnapKind] = if drag_shape == Shape::Expr {
-                                &[SnapKind::Input, SnapKind::Input2]
-                            } else {
-                                &[SnapKind::Body, SnapKind::Body2, SnapKind::Next]
-                            };
-                            let drag_bool = self.canvas[i].is_bool_expr();
-                            let drag_hat = self.canvas[i].is_hat();
-                            let drag_flex = matches!(self.canvas[i].kind.as_str(),
-                                "var_get" | "module_call_expr");
-                            for kind in want {
-                                if drag_hat { break; } // 帽子只能作入口，不吸附进任何块
-                                if let Some(t) = targets.iter()
-                                    .find(|t| t.kind == *kind
-                                        && (drag_flex || drag_bool == t.bool_slot
-                                            || matches!(t.kind, SnapKind::Body
-                                                | SnapKind::Body2 | SnapKind::Next))
-                                        && t.rect.expand(24.0).contains(drag_pos))
-                                    .cloned() {
-                                    action = Some(Action::Snap(i, t));
-                                    break;
-                                }
+                            if let Some(t) = find_snap(&targets,
+                                &self.canvas[i], drag_pos) {
+                                action = Some(Action::Snap(i, t));
                             }
                         }
                     }
                 }
                 let _ = (pos, rect, bw, bh);
+            }
+            // 兜底：松手帧若逐块 resp 没接住（重叠遮挡/画布外松手），
+            // drag_chain 残留会让下一次拖拽吸附失效，这里统一收尾判定
+            if action.is_none() && self.detach_drag.is_none()
+                && ctx.input(|inp| inp.pointer.primary_released()) {
+                if let Some(i) = self.drag_chain.take() {
+                    if i < self.canvas.len() {
+                        if let Some(p) = ctx.pointer_latest_pos() {
+                            if in_trash_zone(p, trash_rect, self.drag_velocity)
+                                || over_function_area(p) {
+                                action = Some(Action::Delete(i));
+                            } else {
+                                let drag_pos = egui::pos2(
+                                    self.canvas[i].x, self.canvas[i].y);
+                                let mut targets = Vec::new();
+                                for (j, head) in self.canvas.iter().enumerate() {
+                                    if j == i { continue; }
+                                    collect_targets(head,
+                                        egui::pos2(head.x, head.y),
+                                        j, &mut Vec::new(), &mut targets);
+                                }
+                                if let Some(t) = find_snap(&targets,
+                                    &self.canvas[i], drag_pos) {
+                                    action = Some(Action::Snap(i, t));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             // 执行拆卸：子积木及后续链脱离父链，成为独立链手动跟随鼠标
             if let Some((head, path, sub, grab)) = detach_req.take() {
@@ -4159,7 +4283,6 @@ impl eframe::App for App {
                             if in_trash_zone(pointer, trash_rect, self.drag_velocity) || over_function_area(pointer) {
                                 action = Some(Action::Delete(idx));
                             } else {
-                                let drag_shape = self.canvas[idx].shape();
                                 let drag_pos = egui::pos2(
                                     self.canvas[idx].x, self.canvas[idx].y);
                                 let mut targets = Vec::new();
@@ -4168,27 +4291,9 @@ impl eframe::App for App {
                                     collect_targets(head, egui::pos2(head.x, head.y),
                                                     j, &mut Vec::new(), &mut targets);
                                 }
-                                let want: &[SnapKind] = if drag_shape == Shape::Expr {
-                                    &[SnapKind::Input, SnapKind::Input2]
-                                } else {
-                                    &[SnapKind::Body, SnapKind::Body2, SnapKind::Next]
-                                };
-                                let drag_bool = self.canvas[idx].is_bool_expr();
-                                let drag_hat = self.canvas[idx].is_hat();
-                                let drag_flex = matches!(self.canvas[idx].kind.as_str(),
-                                    "var_get" | "module_call_expr");
-                                for kind in want {
-                                    if drag_hat { break; }
-                                    if let Some(t) = targets.iter()
-                                        .find(|t| t.kind == *kind
-                                            && (drag_flex || drag_bool == t.bool_slot
-                                                || matches!(t.kind, SnapKind::Body
-                                                    | SnapKind::Body2 | SnapKind::Next))
-                                            && t.rect.expand(24.0).contains(drag_pos))
-                                        .cloned() {
-                                        action = Some(Action::Snap(idx, t));
-                                        break;
-                                    }
+                                if let Some(t) = find_snap(&targets,
+                                    &self.canvas[idx], drag_pos) {
+                                    action = Some(Action::Snap(idx, t));
                                 }
                             }
                         }
@@ -4253,54 +4358,14 @@ impl eframe::App for App {
                 }
                 Some(Action::Snap(drag, target)) => {
                     self.snapshot();
-                    let dragged = self.canvas.remove(drag);
-                    let t = if drag < target.head { target.head - 1 } else { target.head };
-                    let mut evicted: Option<Block> = None;
-                    // 比较块左右槽的 target.path 末尾带 2/3，host 应为比较块本身
-                    let host_path: &[u8] = match target.kind {
-                        SnapKind::Input2 => &target.path[..target.path.len() - 1],
-                        SnapKind::Input
-                            if target.path.last() == Some(&2)
-                                && self.canvas[t].get_path(
-                                    &target.path[..target.path.len() - 1])
-                                    .map(|b| b.is_binary_expr()
-                                        || b.is_unary_expr()).unwrap_or(false) =>
-                            &target.path[..target.path.len() - 1],
-                        _ => &target.path,
-                    };
-                    if let Some(host) = self.canvas[t].get_mut_path(host_path) {
-                        match target.kind {
-                            SnapKind::Next => append_next(host, dragged),
-                            SnapKind::Body => match &mut host.body {
-                                Some(body) => append_next(body, dragged),
-                                None => host.body = Some(Box::new(dragged)),
-                            },
-                            SnapKind::Body2 => match &mut host.body2 {
-                                Some(body2) => append_next(body2, dragged),
-                                None => host.body2 = Some(Box::new(dragged)),
-                            },
-                            SnapKind::Input => {
-                                // 比较块左槽 target.path 末尾为 2，host 已定位到比较块
-                                evicted = host.input.take().map(|b| *b);
-                                host.input = Some(Box::new(dragged));
-                            }
-                            SnapKind::Input2 => {
-                                evicted = host.input2.take().map(|b| *b);
-                                host.input2 = Some(Box::new(dragged));
-                            }
-                        }
+                    if let Some(t) = apply_snap(&mut self.canvas, drag, &target) {
+                        self.selected = Some(t);
+                        self.snap_chain = Some(t);
+                        self.snap_scale.value = 1.0;
+                        self.snap_scale.velocity = 1.35;
+                        self.snap_scale.target = 1.0;
+                        self.snap_flash = 1.0;
                     }
-                    if let Some(mut old) = evicted {
-                        old.x = self.canvas[t].x + self.canvas[t].width() + 24.0;
-                        old.y = self.canvas[t].y;
-                        self.canvas.push(old);
-                    }
-                    self.selected = Some(t);
-                    self.snap_chain = Some(t);
-                    self.snap_scale.value = 1.0;
-                    self.snap_scale.velocity = 1.35;
-                    self.snap_scale.target = 1.0;
-                    self.snap_flash = 1.0;
                 }
                 None => {}
             }
@@ -4789,7 +4854,28 @@ impl eframe::App for App {
                         nb.x = pos.x;
                         nb.y = pos.y;
                         self.canvas.push(nb);
-                        self.selected = Some(self.canvas.len() - 1);
+                        let idx = self.canvas.len() - 1;
+                        // 面板拖出松手同样吸附（此前只落画布，拖出来吸不进去）
+                        let mut targets = Vec::new();
+                        for (j, head) in self.canvas.iter().enumerate() {
+                            if j == idx { continue; }
+                            collect_targets(head, egui::pos2(head.x, head.y),
+                                            j, &mut Vec::new(), &mut targets);
+                        }
+                        let drag_pos = egui::pos2(
+                            self.canvas[idx].x, self.canvas[idx].y);
+                        match find_snap(&targets, &self.canvas[idx], drag_pos)
+                            .and_then(|t| apply_snap(&mut self.canvas, idx, &t)) {
+                            Some(t) => {
+                                self.selected = Some(t);
+                                self.snap_chain = Some(t);
+                                self.snap_scale.value = 1.0;
+                                self.snap_scale.velocity = 1.35;
+                                self.snap_scale.target = 1.0;
+                                self.snap_flash = 1.0;
+                            }
+                            None => self.selected = Some(idx),
+                        }
                     }
                 } else {
                     self.flyout_drag = None;
@@ -4872,7 +4958,7 @@ mod tests {
 
     #[test]
     fn empty_slots_uniform() {
-        for (kind, label) in [("if", "如果"), ("while", "当"),
+        for (kind, label) in [("if", "如果"), ("while", "重复执行直到"),
                               ("time_wait", "等待"), ("text_print", "输出"),
                               ("repeat", "重复")] {
             assert_eq!(Block::new(kind, label, [0, 0, 0], "").slot_w(), SLOT_W);
@@ -5073,15 +5159,31 @@ mod tests {
 
     #[test]
     fn scratch_labels_bool_and_hat() {
-        // 学生化标签：如果【】那么 / 重复执行【】次 / 当【】时重复执行
+        // 学生化标签：如果【】那么 / 重复执行【】次 / 重复执行直到【】
         let if_b = Block::new("if", "如果", [255,159,10], "");
         assert_eq!(if_b.prefix_label(), "如果");
         assert_eq!(if_b.suffix(), "那么");
         let repeat = Block::new("repeat", "重复执行", [94,92,230], "");
         assert_eq!(repeat.prefix_label(), "重复执行");
         assert_eq!(repeat.suffix(), "次");
-        let wh = Block::new("while", "当", [94,92,230], "");
-        assert_eq!(wh.suffix(), "时重复执行");
+        let wh = Block::new("while", "重复执行直到", [94,92,230], "");
+        assert_eq!(wh.prefix_label(), "重复执行直到");
+        assert_eq!(wh.suffix(), "");
+        // 重复执行直到【条件】（kind=while 兼容旧存档）：C形、条件六边形槽、while not 代码、真停止
+        let mut ru = Block::new("while", "重复执行直到", [94,92,230], "A >= 3");
+        assert_eq!(ru.prefix_label(), "重复执行直到");
+        assert!(matches!(ru.shape(), Shape::CBlock) && ru.is_condition_slot());
+        ru.body = Some(Box::new(
+            Block::new("var_change", "A 增加", [255,55,95], "1")));
+        assert!(ru.code(0).starts_with("while not (A >= 3):"));
+        let mut set_a = Block::new("var_set", "设 A 为", [255,55,95], "0");
+        set_a.next = Some(Box::new(ru));
+        let (vars, out) = run_block(&set_a);
+        assert!(out.is_empty(), "直到条件真应停止: {out:?}");
+        assert_eq!(vars.get("A"), Some(&Value::Num(3.0)));
+        let empty_ru = Block::new("while", "重复执行直到", [94,92,230], "");
+        let (_, out) = run_block(&empty_ru);
+        assert!(out.iter().any(|l| l.contains("重复执行直到条件")), "{out:?}");
         assert_eq!(Block::new("time_wait", "等待", [255,159,10], "").suffix(), "毫秒");
         // 布尔六边形 vs 数值胶囊形状互斥
         assert!(Block::new("compare", "比较", [48,209,88], "<").is_bool_expr());
@@ -5237,5 +5339,34 @@ mod tests {
         let back: Extension = serde_json::from_str(&json).unwrap();
         assert_eq!(back.id, "smart_car");
         assert_eq!(back.block_count(), exts[0].block_count());
+    }
+
+    #[test]
+    fn snap_nearest_and_tight() {
+        // 两个相邻参数槽：取最近，不取第一个
+        let host = Block::new("text_print", "输出", [255,159,10], "");
+        let mut targets = Vec::new();
+        collect_targets(&host, egui::pos2(0.0, 0.0), 0, &mut Vec::new(), &mut targets);
+        collect_targets(&host, egui::pos2(0.0, 200.0), 1, &mut Vec::new(), &mut targets);
+        let num = Block::new("math_number", "数字", [48,209,88], "50");
+        let slot = host.slot_rect(egui::pos2(0.0, 200.0));
+        let pos = slot.center() - egui::vec2(num.width()/2.0, EXPR_H/2.0);
+        let t = find_snap(&targets, &num, pos).expect("应吸附到近槽");
+        assert_eq!(t.head, 1);
+        // 远离 40px 不吸（判定收紧）
+        assert!(find_snap(&targets, &num, pos + egui::vec2(0.0, 60.0)).is_none());
+        // 布尔块不进数值槽、进条件槽
+        let cmp = Block::new("compare", "比较", [48,209,88], "<");
+        assert!(find_snap(&targets, &cmp, pos).is_none());
+        let ifb = Block::new("if", "如果", [255,159,10], "");
+        let mut ts = Vec::new();
+        collect_targets(&ifb, egui::pos2(0.0, 0.0), 0, &mut Vec::new(), &mut ts);
+        let cslot = ifb.slot_rect(egui::pos2(0.0, 0.0));
+        let cpos = cslot.center() - egui::vec2(cmp.width()/2.0, EXPR_H/2.0);
+        assert!(find_snap(&ts, &cmp, cpos).is_some());
+        // 语句进 C 腔
+        let stmt = Block::new("text_print", "输出", [255,159,10], "");
+        assert!(find_snap(&ts, &stmt,
+            egui::pos2(INDENT, BLOCK_H)).is_some());
     }
 }
