@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.82
+//! RobotBlocks 全 Rust 原生版 v0.83
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.81";
+const VERSION: &str = "0.83";
 /// 代码反向生成示例：模块面板页签与右侧快速面板共用同一份
 const CODE_REVERSE_EXAMPLE: &str =
     "total = 0\nfor i in range(5):\n    total += i\nif total >= 10:\n    print(total)\nelse:\n    print(\"small\")\n";
@@ -7958,6 +7958,87 @@ fn py_find_assign(t: &str, op: &str) -> Option<usize> {
     None
 }
 
+/// 缩进容错归一：tab/空格混用、2/4/8 空格混用、兄弟行宽度不一、
+/// 整段粘贴带统一前导缩进时，按相对层级把原始宽度映射为 level*4，
+/// 不再报「缩进不一致」。判定：上一行是复合语句头（冒号结尾）时
+/// 更深的缩进是新层级；否则更深/略浅都按同层兄弟行收纳（记别名）；
+/// 退格到已知宽度精确对齐，退到两层之间按最近层吸附。
+/// else/elif/except/finally 强制对齐到上一层；注释行不参与层级判定。
+fn py_normalize_indents(lines: &mut [PyLine]) {
+    if lines.is_empty() { return; }
+    let min_indent = lines.iter().map(|l| l.indent).min().unwrap_or(0);
+    if min_indent > 0 {
+        for l in lines.iter_mut() { l.indent -= min_indent; }
+    }
+    // 每层已见过的原始宽度别名（同层不同写法都收进来）
+    let mut stack: Vec<Vec<usize>> = Vec::new();
+    let mut prev_opens = false;
+    let mut prev_level = 0usize;
+    for line in lines.iter_mut() {
+        let w = line.indent;
+        let text = line.text.trim_start();
+        if text.starts_with('#') {
+            line.indent = if prev_opens {
+                stack.len() * 4
+            } else {
+                prev_level * 4
+            };
+            continue;
+        }
+        let else_like = ["else:", "else :", "elif ", "except",
+                         "finally:", "finally :"]
+            .iter().any(|kw| text.starts_with(kw));
+        let level = if stack.is_empty() {
+            stack.push(vec![w]);
+            0
+        } else if else_like && stack.len() > 1 {
+            // else 等与对应 if/try 同层：退一层（宽度写错也对齐）
+            stack.truncate(stack.len() - 1);
+            let lv = stack.len() - 1;
+            if !stack[lv].contains(&w) { stack[lv].push(w); }
+            lv
+        } else if prev_opens {
+            // 复合语句头下一行必是块体：无条件新层级，
+            // 即使宽度与浅层别名撞上或比头还窄（风格混用）
+            stack.push(vec![w]);
+            stack.len() - 1
+        } else if let Some(lv) = (0..stack.len()).rev()
+            .find(|&lv| stack[lv].contains(&w)) {
+            // 精确命中已知层级宽度：退格/同层
+            stack.truncate(lv + 1);
+            lv
+        } else if w > *stack.last().unwrap().iter().min().unwrap() {
+            // 简单语句后更深：同层兄弟的另一种写法
+            let lv = stack.len() - 1;
+            stack[lv].push(w);
+            lv
+        } else {
+            // 退到两层之间：吸附到最近的已知层级（等距取深层，
+            // 兄弟行写窄比退格写宽更常见），并记别名
+            let mut best = 0usize;
+            let mut best_dist = usize::MAX;
+            for (lv, aliases) in stack.iter().enumerate() {
+                for &a in aliases {
+                    let d = a.abs_diff(w);
+                    if d <= best_dist {
+                        best_dist = d;
+                        best = lv;
+                    }
+                }
+            }
+            stack.truncate(best + 1);
+            if !stack[best].contains(&w) { stack[best].push(w); }
+            best
+        };
+        line.indent = level * 4;
+        prev_level = level;
+        prev_opens = text.ends_with(':')
+            && ["if ", "elif ", "for ", "while ", "def ", "class ",
+                "else", "try", "except", "finally", "with "]
+                .iter().any(|kw| text.starts_with(kw));
+    }
+}
+
 /// 代码反向生成入口：整段解析成功才返回积木链 + 新变量/模块名，
 /// 任一行不支持则报错（全有或全无，不生成半截链）
 fn parse_python_to_blocks(code: &str)
@@ -7971,7 +8052,22 @@ fn parse_python_to_blocks(code: &str)
     let mut triple_pending: Option<(usize, usize, String, &'static str)> =
         None;
     for (i, raw) in code.lines().enumerate() {
-        let expanded = raw.replace('\t', "    ");
+        // 行首 tab 按 4 列制表位展开，与 4 空格风格对齐；
+        // 字符串内部的 tab 不动
+        let mut expanded = String::with_capacity(raw.len());
+        let mut col = 0usize;
+        let mut chars = raw.chars().peekable();
+        while matches!(chars.peek(), Some(' ') | Some('\t')) {
+            match chars.next() {
+                Some('\t') => {
+                    let n = 4 - col % 4;
+                    expanded.push_str(&" ".repeat(n));
+                    col += n;
+                }
+                _ => { expanded.push(' '); col += 1; }
+            }
+        }
+        expanded.push_str(&chars.collect::<String>());
         if let Some((no, ind, mut acc, delim)) = triple_pending.take() {
             acc.push('\n');
             acc.push_str(expanded.trim_end());
@@ -8082,6 +8178,7 @@ fn parse_python_to_blocks(code: &str)
     if lines.is_empty() {
         return Err("代码为空：粘贴 Python 代码后再生成".into());
     }
+    py_normalize_indents(&mut lines);
     if lines[0].indent != 0 {
         return Err(py_err(lines[0].no, "第一行不能缩进"));
     }
@@ -11125,7 +11222,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.82 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.83 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -16383,6 +16480,23 @@ mod tests {
             &extract_python_code(
                 "```python\nimport unknown_lib_xyz\n```")).unwrap_err();
         assert!(err3.contains("第 1 行"), "{err3}");
+        // 缩进容错：tab/空格混用、兄弟宽度不一、整段前导缩进
+        let (chain_tab, _, _) = parse_python_to_blocks(
+            "def f():\n\tx = 1\n        y = 2\n    return x + y\nprint(f())\n")
+            .unwrap();
+        assert!(count_blocks_recursive(&chain_tab) >= 5);
+        let (chain_mix, _, _) = parse_python_to_blocks(
+            "for i in range(3):\n  print(i)\n     print(i * 2)\nprint(9)\n")
+            .unwrap();
+        assert!(count_blocks_recursive(&chain_mix) >= 4);
+        let (chain_lead, _, _) = parse_python_to_blocks(
+            "    if True:\n        print(1)\n    else:\n        print(2)\n")
+            .unwrap();
+        assert!(count_blocks_recursive(&chain_lead) >= 3);
+        let (chain_else, _, _) = parse_python_to_blocks(
+            "if False:\n    print(1)\n      else:\n    print(2)\n")
+            .unwrap();
+        assert!(count_blocks_recursive(&chain_else) >= 3);
         // 上下文压缩：SOUL 去标题截断，推理模型上限更严
         let long_soul = format!("# 标题\n\n{}", "规".repeat(2000));
         assert!(!compact_soul(&long_soul, false).contains("# 标题"));
