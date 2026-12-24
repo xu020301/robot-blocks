@@ -4,16 +4,15 @@ use crate::*;
 
 pub(crate) const VERSION: &str = "0.94";
 
-/// AI 助手 / AI 生成代码 / 代码反向生成的输入框固定尺寸：
+/// AI 助手 / AI 生成代码的输入框固定尺寸：
 /// 框体不随内容行数、最长行或面板拉宽而无限延长，长内容
 /// 只在框内裁剪/滚动；容器比固定尺寸还窄时才收窄防溢出。
+/// 代码反向生成框不固定，见 code_reverse_input。
 pub(crate) const AI_FIXED_INPUT_WIDTH: f32 = 480.0;
 pub(crate) const AI_FIXED_SHORT_INPUT_WIDTH: f32 = 400.0;
 pub(crate) const AI_CHAT_INPUT_WIDTH: f32 = 320.0;
 pub(crate) const AI_PROMPT_INPUT_HEIGHT: f32 = 56.0;
 pub(crate) const AI_SOUL_INPUT_HEIGHT: f32 = 168.0;
-pub(crate) const CODE_INPUT_WIDTH: f32 = 560.0;
-pub(crate) const CODE_INPUT_HEIGHT: f32 = 360.0;
 
 pub(crate) fn fixed_input_length(available: f32, fixed: f32) -> f32 {
     available.max(0.0).min(fixed)
@@ -53,6 +52,61 @@ pub(crate) fn fixed_multiline_input(ui: &mut egui::Ui, id_salt: &str,
         }
         ui.add_sized([edit_w, size.y], edit)
     }).inner
+}
+
+/// 代码反向生成框视口：不固定宽高，吃满面板剩余可用区
+/// （只留 8px 底部间距余量防溢出），面板拉多大框跟多大，
+/// 右侧滚动条因此吸附在面板右缘，不悬在框体中间。
+pub(crate) fn code_input_viewport(available: egui::Vec2) -> egui::Vec2 {
+    egui::vec2(available.x.max(80.0),
+               (available.y - 8.0).max(80.0))
+}
+
+/// 代码反向生成框内容尺寸：长行不换行，内容宽按最长行估算
+/// （等宽字 ASCII 一单位、汉字两单位、Tab 四单位，宁宽勿窄
+/// 防 TextEdit 按 desired_width 折行），内容高按行数估算；
+/// 短代码时内容正好填满视口内区（扣滚动条占位）。
+pub(crate) fn code_input_content_size(viewport: egui::Vec2,
+                                      text: &str) -> egui::Vec2 {
+    let longest = text.split('\n').map(|line| {
+        line.chars().map(|c| match c {
+            '\t' => 4.0,
+            c if c.is_ascii() => 1.0,
+            _ => 2.0,
+        }).sum::<f32>()
+    }).fold(0.0_f32, f32::max);
+    let lines = text.split('\n').count().max(1) as f32;
+    egui::vec2(
+        (viewport.x - 14.0).max(40.0).max(longest * 8.0 + 24.0),
+        (viewport.y - 14.0).max(40.0).max(lines * 19.0 + 12.0))
+}
+
+/// 代码反向生成输入框（快速面板与模块页签共用）：
+/// 视口填满面板、双向滚动条常显，右滚动条吸附右侧边栏，
+/// 长代码纵向滚、超长行横向滚，不换行也不撑大面板。
+pub(crate) fn code_reverse_input(ui: &mut egui::Ui, id_salt: &str,
+                                 text: &mut String, hint: &str)
+    -> egui::Response {
+    let viewport = code_input_viewport(ui.available_size());
+    let content = code_input_content_size(viewport, text);
+    let rows = ((content.y / 19.0).ceil() as usize).max(1);
+    egui::ScrollArea::both()
+        .id_salt(id_salt)
+        .auto_shrink([false, false])
+        .min_scrolled_width(viewport.x)
+        .max_width(viewport.x)
+        .min_scrolled_height(viewport.y)
+        .max_height(viewport.y)
+        .scroll_bar_visibility(
+            egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show(ui, |ui| {
+            let edit = egui::TextEdit::multiline(text)
+                .hint_text(hint)
+                .desired_rows(rows)
+                .desired_width(content.x)
+                .font(egui::TextStyle::Monospace);
+            ui.add_sized([content.x, content.y], edit)
+        }).inner
 }
 
 /// 绿色指示灯：已启用模块徽标与模块面板三点共用。
@@ -225,7 +279,8 @@ pub(crate) fn pin_menu_options(ui: &mut egui::Ui, options: &[&str],
 
 /// 范围槽横滑块：滑块值恒在 [lo, hi] 内出不了界，拖动即
 /// 写回文本；文本是变量/表达式时滑块停在下限、不改文本，
-/// 只有真拖动才把文本换成滑块数值。右侧标范围端点。
+/// 只有真拖动才把文本换成滑块数值。数值只在上方输入框
+/// 显示，滑块旁不再重复数值框与范围注释。
 pub(crate) fn range_slider(ui: &mut egui::Ui, text: &mut String,
                             range: (i32, i32), width: f32)
     -> egui::Rect {
@@ -235,14 +290,12 @@ pub(crate) fn range_slider(ui: &mut egui::Ui, text: &mut String,
         .unwrap_or(lo as i64)
         .clamp(lo as i64, hi as i64) as i32;
     ui.spacing_mut().slider_width = width.max(60.0);
-    let row = ui.horizontal(|ui| {
-        let resp = ui.add(egui::Slider::new(&mut val, lo..=hi));
-        if resp.changed() {
-            *text = val.to_string();
-        }
-        ui.label(format!("{lo}–{hi}"));
-    });
-    row.response.rect
+    let resp = ui.add(egui::Slider::new(&mut val, lo..=hi)
+        .show_value(false));
+    if resp.changed() {
+        *text = val.to_string();
+    }
+    resp.rect
 }
 
 /// 子功能面板分节标题 + 分割线
@@ -373,6 +426,25 @@ pub(crate) fn flyout_resized_width(start_width: f32, delta_x: f32,
                                    screen_w: f32, cat_w: f32,
                                    right_w: f32) -> f32 {
     flyout_width_clamp(start_width + delta_x, screen_w, cat_w, right_w)
+}
+
+/// 积木栏拖宽判定区：以积木栏与画布的分割线为中心跨线 ±6px。
+/// 分割线取画布网格左缘（canvas_rect.left，上一帧实测）：中央面板
+/// 自带内边距，网格左缘在积木栏右缘右侧数 px，用户看到的分割线
+/// 在那里；旧判定整条压在积木栏内侧（右缘往左 10px），相对分割线
+/// 偏左、还压住贴右缘的滚动条。画布左缘异常（首帧无值/离右缘
+/// 太远）时退回积木栏右缘。
+pub(crate) fn flyout_resize_handle_rect(fly_rect: egui::Rect,
+                                        canvas_left: Option<f32>)
+                                        -> egui::Rect {
+    let divider = match canvas_left {
+        Some(left) if left >= fly_rect.right() - 2.0
+            && left <= fly_rect.right() + 32.0 => left,
+        _ => fly_rect.right(),
+    };
+    egui::Rect::from_min_max(
+        egui::pos2(divider - 6.0, fly_rect.top()),
+        egui::pos2(divider + 6.0, fly_rect.bottom()))
 }
 
 /// 面板里一块积木预览（错峰入场）：点击生成，或按住拖出生成
@@ -1479,6 +1551,7 @@ impl eframe::App for App {
                 }
                 ui.separator();
                 ui.menu_button(if en { "File" } else { "文件" }, |ui| {
+                    ui.set_min_width(200.0);
                     if ui.button(if en { "New" } else { "新建" }).clicked() {
                         if self.dirty && !self.pending_new {
                             self.pending_new = true;
@@ -1561,6 +1634,9 @@ impl eframe::App for App {
                     });
                 });
                 ui.menu_button(if en { "Settings" } else { "设置" }, |ui| {
+                    // 菜单给足宽度：「深色（跟随系统）」/MicroPython
+                    // 一行放下，不再挤着换行（与关于菜单同做法）。
+                    ui.set_min_width(200.0);
                     let theme_label = if en {
                         if self.theme_manual {
                             if self.dark { "Dark (manual)" } else { "Light (manual)" }
@@ -2059,16 +2135,11 @@ impl eframe::App for App {
                                 egui::Color32::from_rgb(255, 59, 48)
                             } else { ui.visuals().weak_text_color() }));
                     }
-                    // 固定宽高代码框：长代码在框内滚动/换行，
-                    // 不按行数和最长行无限延长；按钮在顶部始终可达。
-                    let code_h = fixed_input_length(
-                        (ui.available_height() - 8.0).max(80.0),
-                        CODE_INPUT_HEIGHT);
-                    fixed_multiline_input(ui, "code_reverse_quick",
+                    // 代码框不固定：填满面板剩余区，右滚动条
+                    // 吸附右侧边栏；按钮在顶部始终可达。
+                    code_reverse_input(ui, "code_reverse_quick",
                         &mut self.code_reverse_input,
-                        if en { "Paste Python, e.g. print(1 + 2)" } else { "粘贴 Python 代码，如 print(1 + 2)" },
-                        egui::vec2(CODE_INPUT_WIDTH, code_h),
-                        16, true, true);
+                        if en { "Paste Python, e.g. print(1 + 2)" } else { "粘贴 Python 代码，如 print(1 + 2)" });
                 });
             if let Some(resp) = resp {
                 self.reverse_panel_rect = Some(resp.response.rect);
@@ -2505,7 +2576,7 @@ impl eframe::App for App {
                     // 且拖动时把手线变粗，看起来像线被一起放大
                     .stroke(egui::Stroke::NONE)
                     // 右侧零留白：右留白+滚动条轨道叠成一条宽黑框，
-                    // 滚动条直接贴面板右缘，拖宽把手在右缘外 10px
+                    // 滚动条直接贴面板右缘，拖宽判定在与画布的分割线上
                     .inner_margin(egui::Margin {
                         left: 16.0, right: 0.0, top: 12.0, bottom: 12.0 }))
                 .show(ctx, |ui| {
@@ -2641,12 +2712,12 @@ impl eframe::App for App {
                     egui::pos2(fly_rect.right(), fly_rect.top()),
                     egui::pos2(fly_rect.right() + 64.0, fly_rect.bottom())),
                 0.0, fly_fill);
-            // 右边缘拖宽把手：占位侧栏的右界，拖动改宽度并在松手保存；
+            // 右边缘拖宽把手：判定区以积木栏与画布分割线（画布网格
+            // 左缘）为中心跨线，拖动改宽度并在松手保存；
             // 展开动画期间不响应，防动画宽度与拖宽互相打架。
             if flyout_ready && self.flyout_spring.value >= 0.99 {
-                let handle_rect = egui::Rect::from_min_max(
-                    egui::pos2(fly_rect.right() - 10.0, fly_rect.top()),
-                    fly_rect.max);
+                let handle_rect = flyout_resize_handle_rect(fly_rect,
+                    self.canvas_rect.map(|r| r.left()));
                 let mut handle_resp = None;
                 egui::Area::new(egui::Id::new("flyout_resize_handle"))
                     .order(egui::Order::Foreground)
@@ -3058,16 +3129,11 @@ impl eframe::App for App {
                                     egui::Color32::from_rgb(255, 59, 48)
                                 } else { ui.visuals().weak_text_color() }));
                         }
-                        // 固定宽高代码框：长代码在框内滚动/换行，
-                        // 不按行数和最长行无限延长；按钮在顶部始终可达。
-                        let code_h = fixed_input_length(
-                            (ui.available_height() - 8.0).max(80.0),
-                            CODE_INPUT_HEIGHT);
-                        fixed_multiline_input(ui, "code_reverse_tab",
+                        // 代码框不固定：填满页签剩余区，右滚动条
+                        // 吸附右侧边栏；按钮在顶部始终可达。
+                        code_reverse_input(ui, "code_reverse_tab",
                             &mut self.code_reverse_input,
-                            if en { "Paste Python, e.g. print(1 + 2)" } else { "粘贴 Python 代码，如 print(1 + 2)" },
-                            egui::vec2(CODE_INPUT_WIDTH, code_h),
-                            16, true, true);
+                            if en { "Paste Python, e.g. print(1 + 2)" } else { "粘贴 Python 代码，如 print(1 + 2)" });
                     } else {
                         // 应用面板：图标网格，一格一个模块，
                         // 点格子导入/停用，悬停看积木预览；
@@ -4259,7 +4325,7 @@ impl eframe::App for App {
                                         confirm = true;
                                     }
                                     range_slider(ui, &mut edit.text,
-                                                 range, 150.0);
+                                                 range, 208.0);
                                 });
                         } else {
                             let resp = ui.add(
@@ -4514,7 +4580,7 @@ impl eframe::App for App {
                                                 }
                                                 interactive.push(range_slider(ui,
                                                     &mut b.left_text, r,
-                                                    (menu_w - 110.0).max(80.0)));
+                                                    (menu_w - 24.0).max(80.0)));
                                             }
                                         }
                                         // 同类功能下拉切换：比较/四则/逻辑与或
@@ -4561,7 +4627,7 @@ impl eframe::App for App {
                                                 }
                                                 interactive.push(range_slider(ui,
                                                     &mut b.right_text, r,
-                                                    (menu_w - 110.0).max(80.0)));
+                                                    (menu_w - 24.0).max(80.0)));
                                             }
                                         }
                                     } else if b.kind == "logic_bool" {
@@ -4629,7 +4695,7 @@ impl eframe::App for App {
                                                 }
                                                 interactive.push(range_slider(ui,
                                                     &mut b.left_text, r,
-                                                    (menu_w - 110.0).max(80.0)));
+                                                    (menu_w - 24.0).max(80.0)));
                                             }
                                         }
                                     } else if b.is_two_slot() {
@@ -4684,7 +4750,7 @@ impl eframe::App for App {
                                                 }
                                                 interactive.push(range_slider(ui,
                                                     &mut b.left_text, r,
-                                                    (menu_w - 110.0).max(80.0)));
+                                                    (menu_w - 24.0).max(80.0)));
                                             }
                                         }
                                         ui.label(if en { "Parameter:" } else { "参数:" });
@@ -4735,7 +4801,7 @@ impl eframe::App for App {
                                                 }
                                                 interactive.push(range_slider(ui,
                                                     &mut b.value, r,
-                                                    (menu_w - 110.0).max(80.0)));
+                                                    (menu_w - 24.0).max(80.0)));
                                             }
                                         }
                                     } else if let Some(name) = &embedded_input {
@@ -4784,7 +4850,7 @@ impl eframe::App for App {
                                             }
                                             interactive.push(range_slider(ui,
                                                 &mut b.value, r,
-                                                (menu_w - 110.0).max(80.0)));
+                                                (menu_w - 24.0).max(80.0)));
                                         }
                                     }
                                 }

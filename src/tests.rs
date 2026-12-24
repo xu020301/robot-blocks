@@ -414,6 +414,18 @@
                    640.0);
         // 拖宽到 380 后长积木（如串口初始化约 340）不再截断
         assert!(!flyout_truncated(340.0, 380.0 - 32.0));
+        // 拖宽判定以积木栏/画布分割线（画布网格左缘）为中心跨线，
+        // 不再整条压在积木栏内侧偏左、压住滚动条
+        let fly = egui::Rect::from_min_max(
+            egui::pos2(100.0, 40.0), egui::pos2(332.0, 800.0));
+        let handle = flyout_resize_handle_rect(fly, Some(340.0));
+        assert_eq!(handle.center().x, 340.0);
+        assert_eq!(handle.width(), 12.0);
+        assert!(handle.left() > fly.right() - 10.0);
+        // 首帧无画布左缘/异常值退回积木栏右缘为中心
+        assert_eq!(flyout_resize_handle_rect(fly, None).center().x, 332.0);
+        assert_eq!(flyout_resize_handle_rect(fly, Some(900.0))
+            .center().x, 332.0);
     }
 
     #[test]
@@ -2489,17 +2501,32 @@
                    AI_FIXED_SHORT_INPUT_WIDTH);
         assert_eq!(fixed_input_length(2000.0, AI_CHAT_INPUT_WIDTH),
                    AI_CHAT_INPUT_WIDTH);
-        assert_eq!(fixed_input_length(2000.0, CODE_INPUT_WIDTH),
-                   CODE_INPUT_WIDTH);
-        assert_eq!(fixed_input_length(2000.0, CODE_INPUT_HEIGHT),
-                   CODE_INPUT_HEIGHT);
         // 容器比固定尺寸窄时只收窄防溢出，不反向撑大
         assert_eq!(fixed_input_length(320.0, AI_FIXED_INPUT_WIDTH), 320.0);
-        assert_eq!(fixed_input_length(-10.0, CODE_INPUT_WIDTH), 0.0);
-        // 多行框固定高：描述/聊天 56、SOUL 168、代码 360
+        assert_eq!(fixed_input_length(-10.0, AI_FIXED_INPUT_WIDTH), 0.0);
+        // 多行框固定高：描述/聊天 56、SOUL 168
         assert_eq!(AI_PROMPT_INPUT_HEIGHT, 56.0);
         assert_eq!(AI_SOUL_INPUT_HEIGHT, 168.0);
-        assert_eq!(CODE_INPUT_HEIGHT, 360.0);
+    }
+
+    #[test]
+    fn code_input_fills_panel_scrollbar_right() {
+        // 反向框不固定：视口吃满可用宽高（只留底部间距），
+        // 面板多宽视口多宽，右滚动条才吸附右侧边栏
+        assert_eq!(code_input_viewport(egui::vec2(2000.0, 1000.0)),
+                   egui::vec2(2000.0, 992.0));
+        assert_eq!(code_input_viewport(egui::vec2(640.0, 420.0)),
+                   egui::vec2(640.0, 412.0));
+        // 短代码内容正好填满视口内区（扣滚动条占位）
+        let view = egui::vec2(640.0, 412.0);
+        assert_eq!(code_input_content_size(view, "print(1)"),
+                   egui::vec2(626.0, 398.0));
+        // 超长行内容宽超过视口（横向滚不换行），
+        // 多行内容高超过视口（纵向滚）
+        let long_line = "x".repeat(200);
+        assert!(code_input_content_size(view, &long_line).x > view.x);
+        let many_lines = "print(1)\n".repeat(100);
+        assert!(code_input_content_size(view, &many_lines).y > view.y);
     }
 
     #[test]
