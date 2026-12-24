@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.66
+//! RobotBlocks 全 Rust 原生版 v0.67
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.66";
+const VERSION: &str = "0.67";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -4828,7 +4828,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.66 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.67 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -6752,7 +6752,7 @@ impl eframe::App for App {
                         .find(|(_, b)| hit_path(b, egui::pos2(b.x, b.y),
                                                 point, &mut Vec::new()).is_some())
                         .map(|(i, _)| i)
-                )
+                })
             };
             for i in 0..self.canvas.len() {
                 let (bx, by, bw, bh) = {
