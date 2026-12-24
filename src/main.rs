@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.47
+//! RobotBlocks 全 Rust 原生版 v0.52
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.47";
+const VERSION: &str = "0.52";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -118,6 +118,12 @@ impl Block {
         } else {
             format!("{} {}", self.label, self.value)
         }
+    }
+    /// 嵌入元素的显示名（属性框用）：变量 A / A <= 10 / 50 等
+    fn embedded_name(&self) -> String {
+        let t = self.expr_text();
+        let t = t.trim();
+        if t.is_empty() { self.prefix_label() } else { t.to_string() }
     }
     fn shape(&self) -> Shape {
         if let Some(def) = ext_block_def(&self.kind) {
@@ -595,9 +601,16 @@ impl Block {
                         else { self.left_text.trim() }),
                     "break" => "break".into(),
                     "continue" => "continue".into(),
-                    _ if ext_block_def(&self.kind).is_some() =>
-                        ext_block_def(&self.kind).unwrap().code
-                            .replace("{param}", &p),
+                    _ if ext_block_def(&self.kind).is_some() => {
+                        let def = ext_block_def(&self.kind).unwrap();
+                        // 文本参数手填时自动加引号；嵌入表达式/已带引号不重复
+                        let arg = if def.param_text && self.input.is_none()
+                            && p != "None" && !p.starts_with('"')
+                            && !p.starts_with('\'') {
+                            format!("\"{}\"", p.replace('"', "\\\""))
+                        } else { p.clone() };
+                        def.code.replace("{param}", &arg)
+                    }
                     _ => format!("# {}", self.label),
                 };
                 out += &format!("{pad}{line}\n");
@@ -1132,7 +1145,19 @@ impl Block {
             _ if ext_block_def(&self.kind).is_some() => {
                 // 扩展语句试运行为模拟执行：只校验参数真报错，不装样子输出动作
                 if self.has_param() {
-                    if let Err(e) = self.eval_param_num(vars, out, modules, depth) {
+                    let def = ext_block_def(&self.kind).unwrap();
+                    // 文本参数（显示文本/WiFi名称/消息）按文本校验，空值真报错
+                    let check = if def.param_text {
+                        if self.input.is_none() && self.value.trim().is_empty() {
+                            Err("空值：文本参数未填写".to_string())
+                        } else {
+                            self.eval_param(vars, out, modules, depth)
+                                .map(|_| 0.0)
+                        }
+                    } else {
+                        self.eval_param_num(vars, out, modules, depth)
+                    };
+                    if let Err(e) = check {
                         out.push(format!("错误：{e}（{}参数）", self.label));
                     }
                 }
@@ -1548,7 +1573,11 @@ fn module_blocks(name: &str) -> Vec<Block> {
     ]
 }
 
-// ---------- 扩展系统（参考 Scratch Add Extension，自研） ----------
+// ---------- 扩展系统（导入开发板/硬件平台，自研） ----------
+// 方向：扩展 = 导入一块开发板/硬件平台（OpenMV/K230/ESP32 等），
+// 而非 Scratch 式功能插件。开发板目前未开通（available=false，
+// 卡片仅展示规划、不可启用）；已有功能扩展保留为已开通示例，
+// 启用/注入/代码生成/试运行逻辑保留给将来开发板开通时复用。
 // 数据结构即 JSON 接口：Extension/ExtensionSection/ExtensionBlock 均可
 // serde 序列化。以后外部扩展只需把同结构 JSON 读入 all_extensions()
 // 并注册积木定义，分类注入/代码生成/试运行全部走同一条路，无需改代码。
@@ -1572,6 +1601,8 @@ struct ExtensionBlock {
     #[serde(default)]
     sim: Option<f64>,          // 试运行模拟值（表达式块）
     #[serde(default)]
+    param_text: bool,          // true = 文本参数（代码生成自动加引号）
+    #[serde(default)]
     extension_id: String,      // 注册时回填所属扩展
 }
 fn default_true() -> bool { true }
@@ -1579,7 +1610,12 @@ impl ExtensionBlock {
     fn stmt(kind: &str, label: &str, code: &str) -> Self {
         Self { kind: kind.into(), label: label.into(), default_value: String::new(),
                has_param: true, expr: false, bool_expr: false,
-               code: code.into(), sim: None, extension_id: String::new() }
+               code: code.into(), sim: None, param_text: false, extension_id: String::new() }
+    }
+    fn stmt_text(kind: &str, label: &str, code: &str) -> Self {
+        let mut b = Self::stmt(kind, label, code);
+        b.param_text = true;
+        b
     }
     fn stmt_no_param(kind: &str, label: &str, code: &str) -> Self {
         let mut b = Self::stmt(kind, label, code);
@@ -1589,7 +1625,7 @@ impl ExtensionBlock {
     fn sensor(kind: &str, label: &str, code: &str, sim: f64) -> Self {
         Self { kind: kind.into(), label: label.into(), default_value: String::new(),
                has_param: false, expr: true, bool_expr: false,
-               code: code.into(), sim: Some(sim), extension_id: String::new() }
+               code: code.into(), sim: Some(sim), param_text: false, extension_id: String::new() }
     }
     fn bool_sensor(kind: &str, label: &str, code: &str, sim: bool) -> Self {
         let mut b = Self::sensor(kind, label, code, if sim { 1.0 } else { 0.0 });
@@ -1607,6 +1643,14 @@ struct Extension {
     name: String,              // 分类显示名，如 智能小车
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    category: String,          // 扩展库分类筛选，如 声光显示
+    #[serde(default)]
+    icon: String,              // 卡片色块图标文字（中文短字，防豆腐块）
+    #[serde(default)]
+    tags: String,              // 搜索关键词
+    #[serde(default = "default_true")]
+    available: bool,           // false = 未开通（开发板规划中，不可启用）
     colour: [u8; 3],
     sections: Vec<ExtensionSection>,
 }
@@ -1625,12 +1669,51 @@ impl Extension {
     }
 }
 
-/// 内置扩展（示例三件套，积木定义真实、代码生成 robot API 调用）
+/// 未开通开发板卡片：仅展示规划（无积木、不可启用），
+/// 将来开通时填 sections 并置 available=true 即可复用全部逻辑。
+fn board_extension(id: &str, name: &str, description: &str,
+                   category: &str, icon: &str, tags: &str,
+                   colour: [u8; 3]) -> Extension {
+    Extension { id: id.into(), name: name.into(),
+        description: description.into(), category: category.into(),
+        icon: icon.into(), tags: tags.into(), available: false,
+        colour, sections: Vec::new() }
+}
+
+/// 内置扩展：开发板/硬件平台（未开通）+ 已开通功能示例。
+/// 已有智能小车/传感器等保留为已开通示例，不破坏旧存档与已启用状态；
+/// 将来归入对应开发板时，积木 kind 不变即可平滑迁移。
 fn builtin_extensions() -> Vec<Extension> {
-    vec![
+    let mut exts = vec![
+        board_extension("board_openmv", "OpenMV",
+            "机器视觉开发板：摄像头、色块/线条识别（规划中）",
+            "视觉开发板", "眼", "OpenMV 视觉 摄像头 机器视觉 开发板",
+            [0, 121, 107]),
+        board_extension("board_k230", "K230",
+            "AI 视觉开发板：摄像头与模型推理（规划中）",
+            "视觉开发板", "智", "K230 视觉 AI 摄像头 开发板 嘉楠",
+            [106, 27, 154]),
+        board_extension("board_esp32", "ESP32",
+            "WiFi/蓝牙通用开发板：GPIO、传感器与物联网（规划中）",
+            "通用开发板", "芯", "ESP32 WiFi 蓝牙 GPIO 开发板 乐鑫",
+            [198, 40, 40]),
+        board_extension("board_arduino", "Arduino",
+            "通用开发板：数字/模拟引脚、串口与电机驱动（规划中）",
+            "通用开发板", "板", "Arduino Uno Nano 引脚 开发板",
+            [0, 137, 123]),
+        board_extension("board_pico", "树莓派 Pico",
+            "RP2040 开发板：GPIO、PWM 与传感器（规划中）",
+            "通用开发板", "派", "树莓派 Pico RP2040 Raspberry 开发板",
+            [173, 20, 87]),
+        board_extension("board_smart_car", "智能小车主控",
+            "智能小车主控板：电机、巡线、超声波一体（规划中）",
+            "机器人主控", "车", "智能小车 主控 电机 巡线 超声波 开发板",
+            [230, 81, 0]),
+    ];
+    exts.extend(vec![
         Extension { id: "smart_car".into(), name: "智能小车".into(),
-            description: "小车移动控制（car 驱动）".into(),
-            colour: [231, 76, 60], sections: vec![
+            description: "小车移动控制（car 驱动）".into(), category: "运动控制".into(), icon: "车".into(), tags: "小车 移动 前进 转弯 car".into(),
+            available: true, colour: [231, 76, 60], sections: vec![
             ExtensionSection { title: "移动".into(), blocks: vec![
                 ExtensionBlock::stmt("ext_car_forward", "小车前进 速度", "car.forward({param})"),
                 ExtensionBlock::stmt("ext_car_backward", "小车后退 速度", "car.backward({param})"),
@@ -1643,8 +1726,8 @@ fn builtin_extensions() -> Vec<Extension> {
             ]},
         ]},
         Extension { id: "sensors".into(), name: "传感器".into(),
-            description: "超声波/巡线/光线/按键/温度读数（试运行为模拟值）".into(),
-            colour: [0, 172, 193], sections: vec![
+            description: "超声波/巡线/光线/按键/温度读数（试运行为模拟值）".into(), category: "感知输入".into(), icon: "感".into(), tags: "传感器 超声波 巡线 光线 温度 sensor".into(),
+            available: true, colour: [0, 172, 193], sections: vec![
             ExtensionSection { title: "传感器读数".into(), blocks: vec![
                 ExtensionBlock::sensor("ext_sensor_ultrasonic", "超声波距离",
                     "ultrasonic.distance_cm()", 30.0),
@@ -1659,8 +1742,8 @@ fn builtin_extensions() -> Vec<Extension> {
             ]},
         ]},
         Extension { id: "servo".into(), name: "舵机".into(),
-            description: "舵机角度与速度控制（servo 驱动）".into(),
-            colour: [63, 81, 181], sections: vec![
+            description: "舵机角度与速度控制（servo 驱动）".into(), category: "运动控制".into(), icon: "舵".into(), tags: "舵机 角度 servo".into(),
+            available: true, colour: [63, 81, 181], sections: vec![
             ExtensionSection { title: "舵机控制".into(), blocks: vec![
                 ExtensionBlock::stmt("ext_servo_angle", "舵机转到 角度", "servo[0].angle({param})"),
                 ExtensionBlock::stmt("ext_servo_speed", "设置舵机速度", "servo[0].speed({param})"),
@@ -1669,10 +1752,88 @@ fn builtin_extensions() -> Vec<Extension> {
                     "servo[0].angle()", 90.0),
             ]},
         ]},
-    ]
+        Extension { id: "led".into(), name: "LED灯".into(),
+            description: "点亮、闪烁、呼吸灯与亮度控制".into(), category: "声光显示".into(), icon: "灯".into(), tags: "LED 灯 光 亮度 闪烁 呼吸".into(),
+            available: true, colour: [255, 193, 7], sections: vec![
+            ExtensionSection { title: "LED控制".into(), blocks: vec![
+                ExtensionBlock::stmt("ext_led_on", "点亮LED 亮度", "led.on({param})"),
+                ExtensionBlock::stmt_no_param("ext_led_off", "熄灭LED", "led.off()"),
+                ExtensionBlock::stmt("ext_led_blink", "LED闪烁 次数", "led.blink({param})"),
+                ExtensionBlock::stmt("ext_led_breathe", "LED呼吸灯 速度", "led.breathe({param})"),
+                ExtensionBlock::stmt("ext_led_color", "设置LED颜色 色值", "led.set_color({param})"),
+                ExtensionBlock::sensor("ext_led_brightness", "LED当前亮度", "led.brightness()", 80.0),
+                ExtensionBlock::bool_sensor("ext_led_is_on", "LED已点亮", "led.is_on()", false),
+            ]},
+        ]},
+        Extension { id: "buzzer".into(), name: "蜂鸣器/音乐".into(),
+            description: "蜂鸣、音符、旋律与音量控制".into(), category: "声光显示".into(), icon: "音".into(), tags: "蜂鸣器 音乐 音符 旋律 声音 buzzer".into(),
+            available: true, colour: [156, 39, 176], sections: vec![
+            ExtensionSection { title: "声音控制".into(), blocks: vec![
+                ExtensionBlock::stmt("ext_buzzer_beep", "蜂鸣 频率", "buzzer.beep({param})"),
+                ExtensionBlock::stmt("ext_buzzer_note", "播放音符 音高", "buzzer.play_note({param})"),
+                ExtensionBlock::stmt("ext_buzzer_melody", "播放旋律 编号", "buzzer.play_melody({param})"),
+                ExtensionBlock::stmt("ext_buzzer_volume", "设置音量", "buzzer.set_volume({param})"),
+                ExtensionBlock::stmt_no_param("ext_buzzer_stop", "停止声音", "buzzer.stop()"),
+                ExtensionBlock::sensor("ext_buzzer_volume_read", "当前音量", "buzzer.volume()", 50.0),
+            ]},
+        ]},
+        Extension { id: "motor".into(), name: "电机".into(),
+            description: "直流电机转动、反转与编码器读数".into(), category: "运动控制".into(), icon: "电".into(), tags: "电机 马达 转动 编码器 motor".into(),
+            available: true, colour: [121, 85, 72], sections: vec![
+            ExtensionSection { title: "电机控制".into(), blocks: vec![
+                ExtensionBlock::stmt("ext_motor_run", "电机转动 速度", "motor.run({param})"),
+                ExtensionBlock::stmt("ext_motor_reverse", "电机反转 速度", "motor.reverse({param})"),
+                ExtensionBlock::stmt("ext_motor_degrees", "电机转动 角度", "motor.rotate_degrees({param})"),
+                ExtensionBlock::stmt_no_param("ext_motor_stop", "电机停止", "motor.stop()"),
+                ExtensionBlock::sensor("ext_motor_encoder", "电机编码器读数", "motor.encoder()", 0.0),
+                ExtensionBlock::bool_sensor("ext_motor_is_running", "电机转动中", "motor.is_running()", false),
+            ]},
+        ]},
+        Extension { id: "display".into(), name: "显示屏".into(),
+            description: "屏幕显示文本/数字、清屏与亮度".into(), category: "声光显示".into(), icon: "屏".into(), tags: "显示屏 屏幕 OLED LCD 文本 display".into(),
+            available: true, colour: [0, 150, 136], sections: vec![
+            ExtensionSection { title: "屏幕显示".into(), blocks: vec![
+                ExtensionBlock::stmt_text("ext_display_text", "屏幕显示文本", "display.show_text({param})"),
+                ExtensionBlock::stmt("ext_display_number", "屏幕显示数字", "display.show_number({param})"),
+                ExtensionBlock::stmt("ext_display_brightness", "设置屏幕亮度", "display.set_brightness({param})"),
+                ExtensionBlock::stmt_no_param("ext_display_clear", "清屏", "display.clear()"),
+                ExtensionBlock::sensor("ext_display_width", "屏幕宽度", "display.width()", 128.0),
+            ]},
+        ]},
+        Extension { id: "joystick".into(), name: "按键/摇杆".into(),
+            description: "方向按键、摇杆轴向与按下检测（试运行为模拟值）".into(), category: "感知输入".into(), icon: "杆".into(), tags: "按键 摇杆 方向 手柄 joystick button".into(),
+            available: true, colour: [255, 87, 34], sections: vec![
+            ExtensionSection { title: "方向按键".into(), blocks: vec![
+                ExtensionBlock::bool_sensor("ext_joy_up", "摇杆向上", "joystick.up()", false),
+                ExtensionBlock::bool_sensor("ext_joy_down", "摇杆向下", "joystick.down()", false),
+                ExtensionBlock::bool_sensor("ext_joy_left", "摇杆向左", "joystick.left()", false),
+                ExtensionBlock::bool_sensor("ext_joy_right", "摇杆向右", "joystick.right()", false),
+                ExtensionBlock::bool_sensor("ext_joy_pressed", "摇杆按下", "joystick.pressed()", false),
+            ]},
+            ExtensionSection { title: "摇杆轴向".into(), blocks: vec![
+                ExtensionBlock::sensor("ext_joy_x", "摇杆X轴", "joystick.x()", 0.0),
+                ExtensionBlock::sensor("ext_joy_y", "摇杆Y轴", "joystick.y()", 0.0),
+            ]},
+        ]},
+        Extension { id: "wifi".into(), name: "WiFi/物联网".into(),
+            description: "连接WiFi、发送消息与信号检测（试运行为模拟）".into(), category: "通信物联网".into(), icon: "网".into(), tags: "WiFi 物联网 网络 连接 消息 IoT".into(),
+            available: true, colour: [33, 150, 243], sections: vec![
+            ExtensionSection { title: "网络连接".into(), blocks: vec![
+                ExtensionBlock::stmt_text("ext_wifi_connect", "连接WiFi 名称", "wifi.connect({param})"),
+                ExtensionBlock::stmt_no_param("ext_wifi_disconnect", "断开WiFi", "wifi.disconnect()"),
+                ExtensionBlock::bool_sensor("ext_wifi_connected", "WiFi已连接", "wifi.is_connected()", false),
+                ExtensionBlock::sensor("ext_wifi_signal", "WiFi信号强度", "wifi.signal_strength()", -60.0),
+            ]},
+            ExtensionSection { title: "消息通信".into(), blocks: vec![
+                ExtensionBlock::stmt_text("ext_wifi_send", "发送消息", "wifi.send({param})"),
+                ExtensionBlock::sensor("ext_wifi_received_count", "收到消息数", "wifi.received_count()", 0.0),
+            ]},
+        ]},
+    ]);
+    exts
 }
 
-/// 全部可用扩展。以后外部 JSON 扩展在此合并读入（同结构反序列化后 extend）。
+/// 全部扩展（含未开通开发板）。以后外部 JSON 扩展在此合并读入（同结构反序列化后 extend）。
 fn all_extensions() -> Vec<Extension> {
     builtin_extensions()
 }
@@ -1706,6 +1867,33 @@ fn extension_name(id: &str) -> String {
         .map(|e| e.name).unwrap_or_else(|| id.to_string())
 }
 
+/// 扩展库筛选：搜索（名称/介绍/分类/标签/积木名）+ 分类/收藏/最近/已启用
+fn extension_matches(ext: &Extension, query: &str, filter: &str,
+                     favorites: &[String], recent: &[String],
+                     enabled: &[String]) -> bool {
+    let filter_ok = match filter {
+        "全部" => true,
+        "收藏" => favorites.contains(&ext.id),
+        "最近使用" => recent.contains(&ext.id),
+        "已启用" => ext.available && enabled.contains(&ext.id),
+        "未开通" => !ext.available,
+        cat => ext.category == cat,
+    };
+    if !filter_ok { return false; }
+    let blocks: Vec<&str> = ext.sections.iter()
+        .flat_map(|sec| sec.blocks.iter().map(|b| b.label.as_str())).collect();
+    let hay = format!("{} {} {} {} {}", ext.name, ext.description,
+                      ext.category, ext.tags, blocks.join(" ")).to_lowercase();
+    query.to_lowercase().split_whitespace().all(|w| hay.contains(w))
+}
+
+/// 最近使用：置顶去重，最多保留 5 个
+fn push_recent(recent: &mut Vec<String>, id: &str) {
+    recent.retain(|x| x != id);
+    recent.insert(0, id.to_string());
+    recent.truncate(5);
+}
+
 /// 递归收集积木链里用到的扩展积木 kind（去重保序）
 fn collect_ext_kinds(block: &Block, out: &mut Vec<String>) {
     if ext_block_def(&block.kind).is_some() && !out.contains(&block.kind) {
@@ -1720,6 +1908,811 @@ fn ext_kinds_in_canvas(canvas: &[Block]) -> Vec<String> {
     let mut out = Vec::new();
     for b in canvas { collect_ext_kinds(b, &mut out); }
     out
+}
+
+
+// ---------- 导入开发板轮盘 / AI 扩展接口 / 代码反向生成 ----------
+// 轮盘：开发板环绕中心排布，顶部为选中槽；点击某板将其转到顶部，
+// 拖动轮盘旋转、选中跟随顶部。中心显示选中板介绍与状态，
+// 下方按钮确认导入（未开通禁用）。搜索/筛选/收藏决定轮盘上出现哪些板。
+
+/// 轮盘上第 i 项的角度（-PI/2 为顶部选中槽）
+fn wheel_item_angle(index: usize, count: usize, rotation: f32) -> f32 {
+    if count == 0 { return -std::f32::consts::FRAC_PI_2; }
+    -std::f32::consts::FRAC_PI_2
+        + index as f32 * std::f32::consts::TAU / count as f32 + rotation
+}
+
+/// 当前旋转下最接近顶部选中槽的项下标
+fn wheel_selected_index(count: usize, rotation: f32) -> usize {
+    if count == 0 { return 0; }
+    let step = std::f32::consts::TAU / count as f32;
+    let turns = (-rotation / step).round() as i64;
+    turns.rem_euclid(count as i64) as usize
+}
+
+/// AI 生成扩展接口占位（未开通）：未来流程为
+/// 描述 -> AI 服务 -> Extension JSON -> 校验（kind 须 ext_ 前缀、
+/// available 由审核决定）-> 注册进扩展表。此处只生成结构预览，
+/// 不调用任何 AI、不产生可用积木，明说未开通。
+fn ai_extension_json_template(prompt: &str) -> String {
+    let name: String = prompt.trim().chars().take(24).collect();
+    let name = if name.is_empty() { "AI 自定义扩展".to_string() } else { name };
+    let value = serde_json::json!({
+        "id": "ai_custom",
+        "name": name,
+        "description": prompt.trim(),
+        "category": "AI生成",
+        "icon": "智",
+        "tags": "AI 自定义",
+        "available": false,
+        "colour": [0, 150, 136],
+        "sections": [{
+            "title": "示例分节（AI 生成后填充）",
+            "blocks": [{
+                "kind": "ext_ai_example",
+                "label": "示例积木 参数",
+                "default_value": "",
+                "has_param": true,
+                "expr": false,
+                "bool_expr": false,
+                "code": "device.example({param})",
+                "sim": null,
+                "param_text": false,
+                "extension_id": "ai_custom"
+            }]
+        }]
+    });
+    serde_json::to_string_pretty(&value).unwrap_or_default()
+}
+
+// ----- 代码反向生成积木（基础版，真解析） -----
+// 支持：print(单参数) / 赋值与 += -= / if-elif-else /
+// for 变量 in range(...)·列表·变量·文本 / while / def+return /
+// break / continue / pass / 注释 / time.sleep_ms / 列表.append；
+// 表达式：数字/文本/真假/变量/比较/与或非/四则取模/括号/
+// len·abs·round / 列表字面量 / 下标（自动换算 0 基->1 基）。
+// 超出范围（import/class/try/with/lambda/字典/多参数 print/
+// 等）整段拒绝并报行号，不生成半截积木链。
+
+struct PyLine { no: usize, indent: usize, text: String }
+
+fn py_err(line: usize, msg: &str) -> String {
+    format!("第 {line} 行：{msg}。基础版支持 print/赋值/if/for/while/def/return/break/continue/注释")
+}
+
+fn py_is_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false)
+        && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && !matches!(s, "if" | "elif" | "else" | "for" | "while" | "def"
+            | "return" | "break" | "continue" | "pass" | "import"
+            | "class" | "try" | "with" | "lambda" | "and" | "or"
+            | "not" | "in" | "True" | "False" | "None")
+}
+
+/// 去掉整行外层成对括号（括号内完整包住才去）
+fn py_strip_parens(s: &str) -> &str {
+    let s = s.trim();
+    if s.len() >= 2 && s.starts_with('(') && s.ends_with(')') {
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        for (i, c) in s.char_indices() {
+            match quote {
+                Some(q) => if c == q { quote = None; },
+                None => match c {
+                    '"' | '\'' => quote = Some(c),
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => {
+                        depth -= 1;
+                        if depth == 0 && i != s.len() - 1 { return s; }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        if depth == 0 { return py_strip_parens(&s[1..s.len() - 1]); }
+    }
+    s
+}
+
+/// 找顶层（括号/引号外）运算符位置，from_right 取最右（左结合）
+fn py_find_top_op(s: &str, ops: &[&str], from_right: bool)
+    -> Option<(usize, &'static str)> {
+    let bytes: Vec<(usize, char)> = s.char_indices().collect();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut found: Option<(usize, &str)> = None;
+    for (i, c) in &bytes {
+        let i = *i;
+        match quote {
+            Some(q) => if *c == q { quote = None; },
+            None => match c {
+                '"' | '\'' => quote = Some(*c),
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                _ if depth == 0 => {
+                    for op in ops {
+                        if s[i..].starts_with(op) {
+                            // 一元正负号不算二元：左侧为空或运算符/左括号时跳过
+                            if matches!(*op, "+" | "-") {
+                                let before = s[..i].trim_end();
+                                if before.is_empty()
+                                    || before.ends_with(|c| matches!(c,
+                                        '(' | '[' | ',' | '+' | '-' | '*'
+                                        | '/' | '%' | '=' | '<' | '>' | '!')) {
+                                    continue;
+                                }
+                            }
+                            // ** 与 // 不在基础版内，避免误拆成 * /
+                            if matches!(*op, "*" | "/")
+                                && (s[i..].starts_with("**")
+                                    || s[i..].starts_with("//")) {
+                                continue;
+                            }
+                            if !from_right {
+                                return Some((i, leak_op(op)));
+                            }
+                            found = Some((i, op));
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    found.map(|(i, op)| (i, leak_op(op)))
+}
+fn leak_op(op: &str) -> &'static str {
+    match op {
+        "==" => "==", "!=" => "!=", "<=" => "<=", ">=" => ">=",
+        "<" => "<", ">" => ">", "+" => "+", "-" => "-",
+        "*" => "*", "/" => "/", "%" => "%", _ => "+",
+    }
+}
+
+/// 找顶层关键词（and/or），要求词边界
+fn py_find_top_keyword(s: &str, kw: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) => if c == q { quote = None; },
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                _ if depth == 0 && s[i..].starts_with(kw) => {
+                    let before_ok = i == 0 || !s[..i].chars().last()
+                        .map(|c| c.is_alphanumeric() || c == '_')
+                        .unwrap_or(false);
+                    let after = &s[i + kw.len()..];
+                    let after_ok = after.is_empty() || !after.chars().next()
+                        .map(|c| c.is_alphanumeric() || c == '_')
+                        .unwrap_or(false);
+                    if before_ok && after_ok { return Some(i); }
+                }
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+fn py_binary(kind: &str, label: &str, colour: [u8; 3], op: &str,
+             left: &str, right: &str, line: usize) -> Result<Block, String> {
+    let mut b = Block::new(kind, label, colour, op);
+    b.left_text = left.trim().to_string();
+    b.right_text = right.trim().to_string();
+    b.input = Some(Box::new(py_expr(left, line)?));
+    b.input2 = Some(Box::new(py_expr(right, line)?));
+    Ok(b)
+}
+
+/// 解析表达式为可嵌入的表达式积木；不支持的写法报错（带行号）
+fn py_expr(src: &str, line: usize) -> Result<Block, String> {
+    let s = py_strip_parens(src);
+    if s.is_empty() { return Err(py_err(line, "表达式为空")); }
+    if s.parse::<f64>().is_ok() {
+        return Ok(Block::new("math_number", "数字", [48,209,88], s));
+    }
+    if s.contains("**") || s.contains("//") {
+        return Err(py_err(line, "幂运算/整除/lambda 暂不支持"));
+    }
+    // 逻辑或/与（优先级最低）
+    for (kw, op) in [("or", "或"), ("and", "与")] {
+        if let Some(i) = py_find_top_keyword(s, kw) {
+            return py_binary("logic_op", "与或", [255,159,10], op,
+                             &s[..i], &s[i + kw.len()..], line);
+        }
+    }
+    if let Some(rest) = s.strip_prefix("not ") {
+        let mut b = Block::new("logic_not", "非", [255,159,10], "");
+        b.left_text = rest.trim().to_string();
+        b.input = Some(Box::new(py_expr(rest, line)?));
+        return Ok(b);
+    }
+    // 比较
+    if let Some((i, op)) = py_find_top_op(s,
+        &["==", "!=", "<=", ">=", "<", ">"], false) {
+        return py_binary("compare", "比较", [48,209,88], op,
+                         &s[..i], &s[i + op.len()..], line);
+    }
+    // 加减 / 乘除取模
+    for ops in [&["+", "-"][..], &["*", "/", "%"][..]] {
+        if let Some((i, op)) = py_find_top_op(s, ops, true) {
+            return py_binary("math_arith", "运算", [48,209,88], op,
+                             &s[..i], &s[i + op.len()..], line);
+        }
+    }
+    // 一元负号
+    if let Some(rest) = s.strip_prefix('-') {
+        let rest = rest.trim();
+        if rest.parse::<f64>().is_ok() {
+            return Ok(Block::new("math_number", "数字", [48,209,88], s));
+        }
+        return py_binary("math_arith", "运算", [48,209,88], "-",
+                         "0", rest, line);
+    }
+    if let Some(rest) = s.strip_prefix('+') {
+        return py_expr(rest, line);
+    }
+    // 字面量
+    if s.parse::<f64>().is_ok() {
+        return Ok(Block::new("math_number", "数字", [48,209,88], s));
+    }
+    if s == "True" || s == "False" {
+        return Ok(Block::new("logic_bool", "真假", [255,159,10],
+                             if s == "True" { "真" } else { "假" }));
+    }
+    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"'))
+        || (s.starts_with('\'') && s.ends_with('\''))) {
+        let inner = &s[1..s.len() - 1];
+        if inner.contains(['"', '\'']) && inner.contains('\\') {
+            return Err(py_err(line, "带转义的文本暂不支持"));
+        }
+        return Ok(Block::new("text", "文本", [175,82,222], inner));
+    }
+    if s.starts_with('[') && s.ends_with(']') {
+        let inner = &s[1..s.len() - 1];
+        for part in split_args(inner) {
+            // 元素须为简单值（数字/文本/变量），嵌套结构拒绝
+            let p = py_expr(&part, line)?;
+            if !matches!(p.kind.as_str(),
+                "math_number" | "text" | "var_get" | "logic_bool") {
+                return Err(py_err(line, "列表元素只支持数字/文本/变量"));
+            }
+        }
+        return Ok(Block::new("list_create", "列表", [175,82,222], inner.trim()));
+    }
+    if s.starts_with('{') {
+        return Err(py_err(line, "字典/集合暂不支持"));
+    }
+    // 函数调用：仅 len/abs/round
+    for (fname, kind, label, colour, value) in [
+        ("len", "list_len", "长度", [175,82,222], ""),
+        ("abs", "math_func", "数学函数", [48,209,88], "绝对值"),
+        ("round", "math_round", "四舍五入", [48,209,88], ""),
+    ] {
+        if let Some(rest) = s.strip_prefix(fname) {
+            let rest = rest.trim_start();
+            if rest.starts_with('(') && rest.ends_with(')') {
+                let arg = &rest[1..rest.len() - 1];
+                if split_args(arg).len() != 1 {
+                    return Err(py_err(line, &format!("{fname} 只支持单参数")));
+                }
+                let mut b = Block::new(kind, label, colour, value);
+                b.left_text = arg.trim().to_string();
+                b.input = Some(Box::new(py_expr(arg, line)?));
+                return Ok(b);
+            }
+        }
+    }
+    // range(a,b) 表达式 -> 范围块（右开转含尾）
+    if let Some(args) = py_call_args(s, "range") {
+        let (start, end) = match args.len() {
+            1 => ("0".to_string(), args[0].clone()),
+            2 => (args[0].clone(), args[1].clone()),
+            _ => return Err(py_err(line, "range 只支持 1~2 个参数")),
+        };
+        let mut b = Block::new("range", "范围", [48,209,88], "");
+        b.left_text = start.clone();
+        b.right_text = format!("{end} - 1");
+        b.input = Some(Box::new(py_expr(&start, line)?));
+        b.input2 = Some(Box::new(py_binary(
+            "math_arith", "运算", [48,209,88], "-", &end, "1", line)?));
+        return Ok(b);
+    }
+    if let Some(args) = py_call_args(s, "input") {
+        if args.len() > 1 {
+            return Err(py_err(line, "input 只支持单参数提示"));
+        }
+        let prompt = args.first().map(|a| {
+            let a = a.trim();
+            if a.len() >= 2 && ((a.starts_with('"') && a.ends_with('"'))
+                || (a.starts_with('\'') && a.ends_with('\''))) {
+                a[1..a.len() - 1].to_string()
+            } else { a.to_string() }
+        }).unwrap_or_default();
+        return Ok(Block::new("input", "输入", [175,82,222], &prompt));
+    }
+    // 普通函数调用 -> 模块调用表达式（未定义时试运行真报错）
+    if s.ends_with(')') {
+        if let Some(open) = s.find('(') {
+            let fname = s[..open].trim();
+            if py_is_ident(fname) {
+                if let Some(args) = py_call_args(s, fname) {
+                    if args.is_empty() {
+                        return Err(py_err(line, "无参函数调用暂不支持"));
+                    }
+                    for a in &args { py_expr(a, line)?; }
+                    let mut b = Block::var_block(
+                        "module_call_expr", format!("调用 {fname}"),
+                        [0,168,150], "", fname);
+                    b.left_text = args.join(", ");
+                    if args.len() == 1 {
+                        b.input = Some(Box::new(py_expr(&args[0], line)?));
+                    }
+                    return Ok(b);
+                }
+            }
+        }
+    }
+    // 下标 name[expr]：Python 0 基 -> 积木 1 基（下标+1）
+    if s.ends_with(']') {
+        if let Some(open) = s.rfind('[') {
+            let (name, idx) = (&s[..open], &s[open + 1..s.len() - 1]);
+            if py_is_ident(name.trim()) {
+                let mut b = Block::new("list_get", "取项", [175,82,222], "");
+                b.left_text = name.trim().to_string();
+                b.right_text = format!("{} + 1", idx.trim());
+                b.input = Some(Box::new(py_expr(name, line)?));
+                b.input2 = Some(Box::new(py_binary(
+                    "math_arith", "运算", [48,209,88], "+", idx, "1", line)?));
+                return Ok(b);
+            }
+        }
+    }
+    if py_is_ident(s) {
+        return Ok(Block::var_block("var_get", format!("变量 {s}"),
+                                   [255,55,95], "", s));
+    }
+    Err(py_err(line, &format!("表达式「{s}」暂不支持")))
+}
+
+/// 给语句块参数槽填表达式（文本 + 嵌入表达式块，试运行真求值）
+fn py_set_param(block: &mut Block, expr: &str, line: usize)
+    -> Result<(), String> {
+    block.value = expr.trim().to_string();
+    block.input = Some(Box::new(py_expr(expr, line)?));
+    Ok(())
+}
+
+fn py_chain(blocks: Vec<Block>) -> Option<Block> {
+    let mut iter = blocks.into_iter().rev();
+    let mut chain: Option<Block> = None;
+    for mut b in iter.by_ref() {
+        b.next = chain.map(Box::new);
+        chain = Some(b);
+    }
+    chain
+}
+
+/// 解析缩进块体：消费 indent 大于 parent 的行，返回积木链
+fn py_parse_body(lines: &[PyLine], idx: &mut usize, parent_indent: usize,
+                 vars: &mut Vec<String>, modules: &mut Vec<String>)
+    -> Result<Option<Block>, String> {
+    let Some(first) = lines.get(*idx) else {
+        return Err("代码块为空：冒号下一行需要缩进的语句".into());
+    };
+    if first.indent <= parent_indent {
+        return Err(py_err(first.no, "代码块为空：冒号下一行需要缩进"));
+    }
+    let indent = first.indent;
+    let mut blocks = Vec::new();
+    while *idx < lines.len() && lines[*idx].indent == indent {
+        if let Some(b) = py_parse_stmt(lines, idx, vars, modules)? {
+            blocks.push(b);
+        }
+    }
+    if *idx < lines.len() && lines[*idx].indent > indent {
+        return Err(py_err(lines[*idx].no, "缩进不一致"));
+    }
+    Ok(py_chain(blocks))
+}
+
+fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
+                 vars: &mut Vec<String>, modules: &mut Vec<String>)
+    -> Result<Option<Block>, String> {
+    let line = &lines[*idx];
+    let (no, indent, text) = (line.no, line.indent, line.text.clone());
+    let t = text.trim();
+    *idx += 1;
+    if t == "pass" { return Ok(None); }
+    if t == "break" {
+        return Ok(Some(Block::new("break", "跳出循环", [94,92,230], "")));
+    }
+    if t == "continue" {
+        return Ok(Some(Block::new("continue", "继续", [94,92,230], "")));
+    }
+    if let Some(comment) = t.strip_prefix('#') {
+        return Ok(Some(Block::new("comment", "注释", [255,159,10],
+                                  comment.trim())));
+    }
+    for kw in ["import ", "from ", "class ", "try", "with ", "global ",
+               "raise ", "assert ", "del ", "yield"] {
+        if t.starts_with(kw) {
+            return Err(py_err(no, &format!("「{}」暂不支持",
+                kw.trim())));
+        }
+    }
+    if t.contains(';') {
+        return Err(py_err(no, "一行多条语句（分号）暂不支持，请拆行"));
+    }
+    // if / elif / else（elif/else 由 if 分支内部消费，单独出现报错）
+    if t.starts_with("elif ") || t == "else:" || t.starts_with("else ") {
+        return Err(py_err(no, "elif/else 必须跟在 if 代码块之后"));
+    }
+    if let Some(rest) = t.strip_prefix("if ") {
+        let cond = rest.strip_suffix(':')
+            .ok_or_else(|| py_err(no, "if 行末需要冒号"))?.trim();
+        let body = py_parse_body(lines, idx, indent, vars, modules)?;
+        // 收集 elif/else 链
+        let mut else_body: Option<Block> = None;
+        let mut has_else = false;
+        loop {
+            let Some(next) = lines.get(*idx) else { break };
+            if next.indent != indent { break; }
+            let nt = next.text.trim().to_string();
+            if let Some(erest) = nt.strip_prefix("elif ") {
+                let econd = erest.strip_suffix(':')
+                    .ok_or_else(|| py_err(next.no, "elif 行末需要冒号"))?
+                    .trim().to_string();
+                let eno = next.no;
+                *idx += 1;
+                let ebody = py_parse_body(lines, idx, indent, vars, modules)?;
+                let mut elif = Block::new("elif", "否则如果", [255,159,10], "");
+                py_set_param(&mut elif, &econd, eno)?;
+                elif.body = ebody.map(Box::new);
+                // 后续 elif/else 挂到本 elif 的否则腔（递归收集在下方完成）
+                let tail = py_parse_else_tail(lines, idx, indent, vars, modules)?;
+                if tail.is_some() { elif.body2 = tail.map(Box::new); }
+                else_body = Some(elif);
+                has_else = true;
+                break;
+            } else if nt == "else:" {
+                *idx += 1;
+                else_body = py_parse_body(lines, idx, indent, vars, modules)?;
+                has_else = true;
+                break;
+            } else { break; }
+        }
+        let mut b = Block::new(if has_else { "if_else" } else { "if" },
+                               if has_else { "如果否则" } else { "如果" },
+                               [255,159,10], "");
+        py_set_param(&mut b, cond, no)?;
+        b.body = body.map(Box::new);
+        b.body2 = else_body.map(Box::new);
+        return Ok(Some(b));
+    }
+    if let Some(rest) = t.strip_prefix("while ") {
+        let cond = rest.strip_suffix(':')
+            .ok_or_else(|| py_err(no, "while 行末需要冒号"))?.trim();
+        let body = py_parse_body(lines, idx, indent, vars, modules)?;
+        // 积木 while 语义为「重复执行直到」，条件取非
+        let mut b = Block::new("while", "重复执行直到", [94,92,230], "");
+        b.value = format!("not ({cond})");
+        let mut not_b = Block::new("logic_not", "非", [255,159,10], "");
+        not_b.left_text = cond.to_string();
+        not_b.input = Some(Box::new(py_expr(cond, no)?));
+        b.input = Some(Box::new(not_b));
+        b.body = body.map(Box::new);
+        return Ok(Some(b));
+    }
+    if let Some(rest) = t.strip_prefix("for ") {
+        let head = rest.strip_suffix(':')
+            .ok_or_else(|| py_err(no, "for 行末需要冒号"))?.trim();
+        let (var, iterable) = head.split_once(" in ")
+            .ok_or_else(|| py_err(no, "for 需要「变量 in 对象」写法"))?;
+        let (var, iterable) = (var.trim(), iterable.trim());
+        if !py_is_ident(var) {
+            return Err(py_err(no, &format!("循环变量「{var}」不合法")));
+        }
+        if !vars.contains(&var.to_string()) { vars.push(var.to_string()); }
+        let body = py_parse_body(lines, idx, indent, vars, modules)?;
+        // for _ in range(n) -> 重复执行【n】次
+        if var == "_" {
+            if let Some(args) = py_call_args(iterable, "range") {
+                if args.len() == 1 {
+                    let mut b = Block::new("repeat", "重复执行",
+                                           [94,92,230], "");
+                    py_set_param(&mut b, &args[0], no)?;
+                    b.body = body.map(Box::new);
+                    return Ok(Some(b));
+                }
+            }
+        }
+        let mut b = Block::new("for_each", "遍历", [94,92,230], "");
+        b.left_text = var.to_string();
+        if let Some(args) = py_call_args(iterable, "range") {
+            // range(a,b) 右开 -> 范围块 a 到 b-1（含）；步长仅支持 1
+            let (start, end) = match args.len() {
+                1 => ("0".to_string(), args[0].clone()),
+                2 => (args[0].clone(), args[1].clone()),
+                3 if args[2].trim() == "1" => (args[0].clone(), args[1].clone()),
+                _ => return Err(py_err(no, "range 只支持 1~2 个参数（步长仅 1）")),
+            };
+            let mut range_b = Block::new("range", "范围", [48,209,88], "");
+            range_b.left_text = start.clone();
+            range_b.right_text = format!("{end} - 1");
+            range_b.input = Some(Box::new(py_expr(&start, no)?));
+            range_b.input2 = Some(Box::new(py_binary(
+                "math_arith", "运算", [48,209,88], "-", &end, "1", no)?));
+            b.value = iterable.to_string();
+            b.input = Some(Box::new(range_b));
+        } else {
+            py_set_param(&mut b, iterable, no)?;
+        }
+        b.body = body.map(Box::new);
+        return Ok(Some(b));
+    }
+    if let Some(rest) = t.strip_prefix("def ") {
+        let head = rest.strip_suffix(':')
+            .ok_or_else(|| py_err(no, "def 行末需要冒号"))?.trim();
+        let open = head.find('(')
+            .ok_or_else(|| py_err(no, "def 需要括号参数"))?;
+        if !head.ends_with(')') {
+            return Err(py_err(no, "def 参数括号不完整"));
+        }
+        let name = head[..open].trim();
+        let params = head[open + 1..head.len() - 1].trim();
+        if !py_is_ident(name) {
+            return Err(py_err(no, &format!("函数名「{name}」不合法")));
+        }
+        for p in split_args(params) {
+            if !py_is_ident(p.trim()) {
+                return Err(py_err(no, "def 参数只支持普通参数名（无默认值/类型标注）"));
+            }
+            if !vars.contains(&p.trim().to_string()) {
+                vars.push(p.trim().to_string());
+            }
+        }
+        if !modules.contains(&name.to_string()) {
+            modules.push(name.to_string());
+        }
+        let body = py_parse_body(lines, idx, indent, vars, modules)?;
+        let mut b = Block::var_block("module_def", format!("定义 {name}"),
+                                     [0,168,150], params, name);
+        b.body = body.map(Box::new);
+        return Ok(Some(b));
+    }
+    if t == "return" || t.starts_with("return ") {
+        let expr = t["return".len()..].trim();
+        let mut b = Block::new("return", "返回", [255,159,10], "");
+        if expr.is_empty() {
+            b.value = "0".into();
+            b.input = Some(Box::new(py_expr("0", no)?));
+        } else {
+            py_set_param(&mut b, expr, no)?;
+        }
+        return Ok(Some(b));
+    }
+    if let Some(args) = py_call_args(t, "print") {
+        if args.len() > 1 {
+            return Err(py_err(no, "print 多参数暂不支持，请拆成多次 print"));
+        }
+        let mut b = Block::new("text_print", "输出", [255,159,10], "");
+        if args.is_empty() {
+            b.value = "\"\"".into();
+            b.input = Some(Box::new(py_expr("\"\"", no)?));
+        } else {
+            py_set_param(&mut b, &args[0], no)?;
+        }
+        return Ok(Some(b));
+    }
+    for (fname, factor) in [("time.sleep_ms", None), ("sleep_ms", None),
+                            ("time.sleep", Some(1000))] {
+        if let Some(args) = py_call_args(t, fname) {
+            if args.len() != 1 {
+                return Err(py_err(no, &format!("{fname} 只支持单参数")));
+            }
+            let mut b = Block::new("time_wait", "等待", [255,159,10], "");
+            match factor {
+                None => py_set_param(&mut b, &args[0], no)?,
+                Some(f) => {
+                    b.value = format!("{} * {f}", args[0]);
+                    b.input = Some(Box::new(py_binary(
+                        "math_arith", "运算", [48,209,88], "*",
+                        &args[0], &f.to_string(), no)?));
+                }
+            }
+            return Ok(Some(b));
+        }
+    }
+    // 普通函数调用语句 -> 模块调用（未定义时试运行真报错）
+    if t.ends_with(')') && !t.contains('.') {
+        if let Some(open) = t.find('(') {
+            let fname = t[..open].trim();
+            if py_is_ident(fname) {
+                if let Some(args) = py_call_args(t, fname) {
+                    for a in &args { py_expr(a, no)?; }
+                    let mut b = Block::var_block(
+                        "module_call", format!("调用 {fname}"),
+                        [0,168,150], &args.join(", "), fname);
+                    if args.len() == 1 {
+                        b.input = Some(Box::new(py_expr(&args[0], no)?));
+                    }
+                    return Ok(Some(b));
+                }
+            }
+        }
+    }
+    // 列表添加 name.append(expr)
+    if let Some(dot) = t.find(".append(") {
+        if t.ends_with(')') {
+            let name = t[..dot].trim();
+            let arg = &t[dot + ".append(".len()..t.len() - 1];
+            if py_is_ident(name) && split_args(arg).len() == 1 {
+                let mut b = Block::new("list_append", "向", [175,82,222], "");
+                b.left_text = name.to_string();
+                py_set_param(&mut b, arg, no)?;
+                return Ok(Some(b));
+            }
+        }
+        return Err(py_err(no, "append 只支持「列表.append(单参数)」"));
+    }
+    // 赋值 / 增减赋值（顶层单个 =，排除 ==）
+    for (op, is_change, negate) in [("+=", true, false), ("-=", true, true),
+                                    ("=", false, false)] {
+        if let Some(i) = py_find_assign(t, op) {
+            let (name, expr) = (t[..i].trim(), t[i + op.len()..].trim());
+            if !py_is_ident(name) {
+                return Err(py_err(no, &format!(
+                    "赋值目标「{name}」暂不支持（只支持普通变量）")));
+            }
+            if expr.is_empty() {
+                return Err(py_err(no, "赋值右侧为空"));
+            }
+            if !vars.contains(&name.to_string()) {
+                vars.push(name.to_string());
+            }
+            let kind = if is_change { "var_change" } else { "var_set" };
+            let label = if is_change { format!("{name} 增加") }
+                        else { format!("设 {name} 为") };
+            let mut b = Block::var_block(kind, label, [255,55,95], "", name);
+            if negate {
+                b.value = format!("-({expr})");
+                b.input = Some(Box::new(py_binary(
+                    "math_arith", "运算", [48,209,88], "-",
+                    "0", expr, no)?));
+            } else {
+                py_set_param(&mut b, expr, no)?;
+            }
+            return Ok(Some(b));
+        }
+    }
+    Err(py_err(no, &format!("语句「{t}」暂不支持")))
+}
+
+/// elif 之后的 else/elif 尾巴（挂在 elif 的否则腔）
+fn py_parse_else_tail(lines: &[PyLine], idx: &mut usize, indent: usize,
+                      vars: &mut Vec<String>, modules: &mut Vec<String>)
+    -> Result<Option<Block>, String> {
+    let Some(next) = lines.get(*idx) else { return Ok(None) };
+    if next.indent != indent { return Ok(None); }
+    let nt = next.text.trim().to_string();
+    if let Some(erest) = nt.strip_prefix("elif ") {
+        let econd = erest.strip_suffix(':')
+            .ok_or_else(|| py_err(next.no, "elif 行末需要冒号"))?
+            .trim().to_string();
+        let eno = next.no;
+        *idx += 1;
+        let ebody = py_parse_body(lines, idx, indent, vars, modules)?;
+        let mut elif = Block::new("elif", "否则如果", [255,159,10], "");
+        py_set_param(&mut elif, &econd, eno)?;
+        elif.body = ebody.map(Box::new);
+        elif.body2 = py_parse_else_tail(lines, idx, indent, vars, modules)?
+            .map(Box::new);
+        Ok(Some(elif))
+    } else if nt == "else:" {
+        *idx += 1;
+        py_parse_body(lines, idx, indent, vars, modules)
+    } else {
+        Ok(None)
+    }
+}
+
+/// 整行是否为 fname(...) 调用，返回参数列表
+fn py_call_args(t: &str, fname: &str) -> Option<Vec<String>> {
+    let rest = t.strip_prefix(fname)?.trim_start();
+    if rest.starts_with('(') && rest.ends_with(')') {
+        let inner = &rest[1..rest.len() - 1];
+        // 确认右括号与左括号配对到行尾（避免 print(1) + 2 误判）
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        for (i, c) in rest.char_indices() {
+            match quote {
+                Some(q) => if c == q { quote = None; },
+                None => match c {
+                    '"' | '\'' => quote = Some(c),
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => {
+                        depth -= 1;
+                        if depth == 0 && i != rest.len() - 1 {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        Some(split_args(inner))
+    } else {
+        None
+    }
+}
+
+/// 找顶层赋值运算符（= 不与 == 混淆）
+fn py_find_assign(t: &str, op: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for (i, c) in t.char_indices() {
+        match quote {
+            Some(q) => if c == q { quote = None; },
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                _ if depth == 0 && t[i..].starts_with(op) => {
+                    if op == "=" && (t[i..].starts_with("==")
+                        || t[..i].ends_with(|c| matches!(c,
+                            '<' | '>' | '!' | '+' | '-' | '*' | '/' | '%'))) {
+                        continue;
+                    }
+                    return Some(i);
+                }
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// 代码反向生成入口：整段解析成功才返回积木链 + 新变量/模块名，
+/// 任一行不支持则报错（全有或全无，不生成半截链）
+fn parse_python_to_blocks(code: &str)
+    -> Result<(Block, Vec<String>, Vec<String>), String> {
+    let mut lines: Vec<PyLine> = Vec::new();
+    for (i, raw) in code.lines().enumerate() {
+        let expanded = raw.replace('\t', "    ");
+        let trimmed = expanded.trim();
+        if trimmed.is_empty() { continue; }
+        let indent = expanded.len() - expanded.trim_start().len();
+        lines.push(PyLine { no: i + 1, indent, text: trimmed.to_string() });
+    }
+    if lines.is_empty() {
+        return Err("代码为空：粘贴 Python 代码后再生成".into());
+    }
+    if lines[0].indent != 0 {
+        return Err(py_err(lines[0].no, "第一行不能缩进"));
+    }
+    let mut vars: Vec<String> = Vec::new();
+    let mut modules: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    let mut blocks = Vec::new();
+    while idx < lines.len() {
+        if lines[idx].indent != 0 {
+            return Err(py_err(lines[idx].no, "缩进不一致"));
+        }
+        if let Some(b) = py_parse_stmt(&lines, &mut idx, &mut vars, &mut modules)? {
+            blocks.push(b);
+        }
+    }
+    match py_chain(blocks) {
+        Some(chain) => Ok((chain, vars, modules)),
+        None => Err("没有可生成的语句（只有 pass/空行）".into()),
+    }
 }
 
 // ---------- 吸附目标收集 ----------
@@ -1827,48 +2820,79 @@ fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: usize,
     }
 }
 
-/// 在候选目标中选最近的一个吸附（判定收紧，不再 expand 24 取第一个）：
-/// 锚点到目标 rect 的距离超阈值不吸；同距优先参数槽 > C腔 > 链尾。
+/// 吸附锚点：积木前端（左端）中间的一小点，不用整块/中心判定。
+/// 表达式取左尖/左缘中点；语句/C形取左缘中点（前端连接口）。
+fn snap_anchor(drag: &Block, drag_pos: egui::Pos2) -> egui::Pos2 {
+    if drag.shape() == Shape::Expr {
+        drag_pos + egui::vec2(2.0, EXPR_H / 2.0)
+    } else {
+        drag_pos + egui::vec2(2.0, BLOCK_H / 2.0)
+    }
+}
+
+/// 在候选目标中选最近的一个吸附：前端小点进入目标小范围才吸，
+/// 不再用整块中心判定（变量块前端对准比较块 10 时中心已偏出判定圈）。
+/// 合格候选按锚点到目标参考点距离取最近；同距优先参数槽 > C腔 > 链尾。
 fn find_snap(targets: &[SnapTarget], drag: &Block,
              drag_pos: egui::Pos2) -> Option<SnapTarget> {
     if drag.is_hat() { return None; } // 帽子只能作入口
     let is_expr = drag.shape() == Shape::Expr;
-    // 锚点：表达式取中心（对准槽中心），语句/C形取左上连接口
-    let anchor = if is_expr {
-        drag_pos + egui::vec2(drag.width() / 2.0, EXPR_H / 2.0)
-    } else {
-        drag_pos + egui::vec2(18.0, 10.0)
-    };
+    let anchor = snap_anchor(drag, drag_pos);
     let drag_bool = drag.is_bool_expr();
     let drag_flex = matches!(drag.kind.as_str(), "var_get" | "module_call_expr");
     let mut best: Option<(f32, SnapTarget)> = None;
     for t in targets {
-        let (limit, penalty) = match t.kind {
+        // limit：前端小点允许离目标 rect 的最大像素（小范围）
+        // reference：最近优先的参考点；penalty：同距类型优先
+        let (limit, penalty, reference) = match t.kind {
             SnapKind::Input | SnapKind::Input2 => {
                 if !is_expr { continue; }
                 if !drag_flex && drag_bool != t.bool_slot { continue; }
-                (16.0, 0.0)
+                (8.0, 0.0, t.rect.center())
             }
             SnapKind::Body | SnapKind::Body2 => {
                 if is_expr { continue; }
-                (20.0, 4.0)
+                (10.0, 4.0,
+                 t.rect.min + egui::vec2(2.0, BLOCK_H / 2.0))
             }
             SnapKind::Next => {
                 if is_expr { continue; }
-                (18.0, 8.0)
+                (8.0, 8.0,
+                 egui::pos2(t.rect.min.x + 2.0, t.rect.min.y + 8.0 + BLOCK_H / 2.0))
             }
         };
-        // 锚点到 rect 的距离（在 rect 内为 0）
+        // 前端小点到目标 rect 的距离（点在 rect 内为 0）
         let dx = (t.rect.min.x - anchor.x).max(anchor.x - t.rect.max.x).max(0.0);
         let dy = (t.rect.min.y - anchor.y).max(anchor.y - t.rect.max.y).max(0.0);
         let dist = (dx * dx + dy * dy).sqrt();
         if dist > limit { continue; }
-        let score = dist + penalty;
+        let score = anchor.distance(reference) + penalty;
         if best.as_ref().map(|(bs, _)| score < *bs).unwrap_or(true) {
             best = Some((score, t.clone()));
         }
     }
     best.map(|(_, t)| t)
+}
+
+/// 槽位已有手填文本被表达式替换时，把旧值弹成一块积木放回画布：
+/// 数字→数字块、真/假→真假块、变量名→变量块，其余→文本块。
+fn evicted_text_block(text: &str) -> Option<Block> {
+    let v = text.trim();
+    if v.is_empty() { return None; }
+    if v.parse::<f64>().is_ok() {
+        Some(Block::new("math_number", "数字", [48, 209, 88], v))
+    } else if matches!(v, "真" | "假" | "True" | "False") {
+        Some(Block::new("logic_bool", "真假", [255, 159, 10],
+                        if matches!(v, "假" | "False") { "假" } else { "真" }))
+    } else if v.chars().next().map(|c| c.is_alphabetic() || c == '_'
+            || ('\u{4e00}' <= c && c <= '\u{9fff}')).unwrap_or(false)
+        && v.chars().all(|c| c.is_alphanumeric() || c == '_'
+            || ('\u{4e00}' <= c && c <= '\u{9fff}')) {
+        Some(Block::var_block("var_get", format!("变量 {v}"),
+                              [255, 55, 95], "", v))
+    } else {
+        Some(Block::new("text", "文本", [191, 90, 242], v))
+    }
 }
 
 /// 把 canvas[drag] 吸附进 target，返回宿主链新下标；被顶出的旧表达式放回画布
@@ -1904,10 +2928,28 @@ fn apply_snap(canvas: &mut Vec<Block>, drag: usize,
             },
             SnapKind::Input => {
                 evicted = host.input.take().map(|b| *b);
+                if evicted.is_none() {
+                    // 比较/单槽左值或语句参数槽已有手填值（如 10）：
+                    // 替换时弹成旧块，不静默吞掉；槽文本清空防拆下后复活
+                    let old_text = if host.is_binary_expr() || host.is_unary_expr() {
+                        std::mem::take(&mut host.left_text)
+                    } else {
+                        std::mem::take(&mut host.value)
+                    };
+                    evicted = evicted_text_block(&old_text);
+                } else if host.is_binary_expr() || host.is_unary_expr() {
+                    host.left_text.clear();
+                }
                 host.input = Some(Box::new(dragged));
             }
             SnapKind::Input2 => {
                 evicted = host.input2.take().map(|b| *b);
+                if evicted.is_none() {
+                    let old_text = std::mem::take(&mut host.right_text);
+                    evicted = evicted_text_block(&old_text);
+                } else {
+                    host.right_text.clear();
+                }
                 host.input2 = Some(Box::new(dragged));
             }
         }
@@ -2575,6 +3617,15 @@ fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut TexCache,
 
 /// 积木搜索别名：学生常用说法/英文名，补充标签本身没有的词
 fn block_search_alias(kind: &str) -> &'static str {
+    if kind.starts_with("ext_led") { return "LED 灯 光 亮度 闪烁"; }
+    if kind.starts_with("ext_buzzer") { return "蜂鸣器 音乐 音符 旋律 声音"; }
+    if kind.starts_with("ext_motor") { return "电机 马达 转动 编码器"; }
+    if kind.starts_with("ext_display") { return "显示屏 屏幕 OLED 文本"; }
+    if kind.starts_with("ext_joy") { return "摇杆 按键 方向 手柄"; }
+    if kind.starts_with("ext_wifi") { return "WiFi 物联网 网络 连接 消息"; }
+    if kind.starts_with("ext_car") { return "小车 移动 前进 转弯"; }
+    if kind.starts_with("ext_sensor") { return "传感器 超声波 巡线 光线 温度"; }
+    if kind.starts_with("ext_servo") { return "舵机 角度"; }
     match kind {
         "program_start" => "开始 入口 绿旗 start hat",
         "if" | "if_else" | "elif" => "条件判断 那么 否则 else elif 判断",
@@ -2645,25 +3696,29 @@ fn autosave_path() -> std::path::PathBuf {
 fn settings_path() -> std::path::PathBuf {
     autosave_path().with_file_name("settings.json")
 }
-fn load_settings() -> (bool, Vec<String>) {
+fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>) {
     let value = std::fs::read_to_string(settings_path()).ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     let auto = value.as_ref()
         .and_then(|v| v.get("auto_update").and_then(|b| b.as_bool()))
         .unwrap_or(false);
-    let exts = value.as_ref()
-        .and_then(|v| v.get("enabled_extensions").and_then(|a| a.as_array()))
+    let list = |key: &str| value.as_ref()
+        .and_then(|v| v.get(key).and_then(|a| a.as_array()))
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|t| t.to_string()))
-            .collect())
+            .collect::<Vec<String>>())
         .unwrap_or_default();
-    (auto, exts)
+    (auto, list("enabled_extensions"), list("favorite_extensions"),
+     list("recent_extensions"))
 }
-fn save_settings(auto_update: bool, enabled_extensions: &[String]) {
+fn save_settings(auto_update: bool, enabled_extensions: &[String],
+                 favorite_extensions: &[String], recent_extensions: &[String]) {
     let path = settings_path();
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
     let _ = std::fs::write(&path, serde_json::json!({
         "auto_update": auto_update,
         "enabled_extensions": enabled_extensions,
+        "favorite_extensions": favorite_extensions,
+        "recent_extensions": recent_extensions,
     }).to_string());
 }
 /// 解析版本号 "v0.31" / "0.31.1" 为数字段
@@ -2763,9 +3818,10 @@ fn point_in_triangle(p: egui::Pos2, tri: [egui::Pos2; 3]) -> bool {
     !(neg && pos)
 }
 
-/// 松手删除判定：原 54x54 区域，或快速拖动时的三角扩展区
+/// 松手删除判定：显示 54x54、默认判定适度扩大为 72x72，
+/// 或快速拖动时的三角扩展区（三角隐形，只判定不绘制）
 fn in_trash_zone(p: egui::Pos2, trash: egui::Rect, vel: egui::Vec2) -> bool {
-    trash.contains(p)
+    trash.expand(9.0).contains(p)
         || trash_triangle(p, trash, vel)
             .map(|tri| point_in_triangle(p, tri)).unwrap_or(false)
 }
@@ -2834,6 +3890,20 @@ struct App {
     extensions: Vec<Extension>,       // 全部可用扩展（内置 + 以后外部 JSON）
     enabled_extensions: Vec<String>,  // 已启用扩展 id（持久化 settings）
     show_extension_manager: bool,
+    ext_search: String,
+    ext_filter: String,
+    favorite_extensions: Vec<String>,
+    recent_extensions: Vec<String>,
+    ext_tab: String,              // wheel 轮盘 / ai AI生成 / code 代码反向
+    ext_wheel_angle: f32,         // 轮盘当前旋转角（默认静态，不自转）
+    ext_wheel_target: f32,        // 轮盘目标角（点击/松手后轻弹簧趋近）
+    ext_wheel_selected: String,   // 轮盘顶部选中扩展 id
+    ext_wheel_last_pointer: Option<f32>, // 拖动旋转的上一帧指针角
+    ai_ext_prompt: String,
+    ai_ext_preview: String,
+    ai_ext_msg: String,
+    code_reverse_input: String,
+    code_reverse_msg: String,
     update_status: String,
     update_rx: Option<std::sync::mpsc::Receiver<String>>,
 }
@@ -2863,11 +3933,11 @@ impl Default for App {
             }
             _ => (vec![], vec!["A".into()], vec![], vec![], String::new()),
         };
-        let (auto_update0, mut enabled_ext0) = load_settings();
+        let (auto_update0, mut enabled_ext0, favorite_ext0, recent_ext0) = load_settings();
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.47 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.52 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -2898,6 +3968,17 @@ impl Default for App {
                extensions: all_extensions(),
                enabled_extensions: enabled_ext0,
                show_extension_manager: false,
+               ext_search: String::new(), ext_filter: "全部".into(),
+               favorite_extensions: favorite_ext0,
+               recent_extensions: recent_ext0,
+               ext_tab: "wheel".into(),
+               ext_wheel_angle: 0.0, ext_wheel_target: 0.0,
+               ext_wheel_selected: "board_openmv".into(),
+               ext_wheel_last_pointer: None,
+               ai_ext_prompt: String::new(), ai_ext_preview: String::new(),
+               ai_ext_msg: String::new(),
+               code_reverse_input: String::new(),
+               code_reverse_msg: String::new(),
                update_status: String::new(),
                update_rx: None };
         app.rebuild_cats();
@@ -2961,7 +4042,8 @@ impl App {
     fn rebuild_cats(&mut self) {
         self.cats = categories();
         for ext in &self.extensions {
-            if self.enabled_extensions.contains(&ext.id) {
+            // 未开通开发板不可注入（即使 settings/存档里残留 id）
+            if ext.available && self.enabled_extensions.contains(&ext.id) {
                 self.cats.push(ext.to_category());
             }
         }
@@ -2972,7 +4054,20 @@ impl App {
             self.flyout_cat = None;
         }
     }
+    fn save_all_settings(&self) {
+        save_settings(self.auto_update, &self.enabled_extensions,
+                      &self.favorite_extensions, &self.recent_extensions);
+    }
     fn set_extension_enabled(&mut self, id: &str, on: bool) {
+        // 未开通开发板：拒绝启用（将来 available=true 后自动放行）
+        if on && self.extensions.iter()
+            .any(|e| e.id == id && !e.available) {
+            self.output.push(format!(
+                "扩展「{}」未开通，敬请期待，暂不可启用",
+                extension_name(id)));
+            return;
+        }
+        if on { push_recent(&mut self.recent_extensions, id); }
         if on {
             if !self.enabled_extensions.iter().any(|e| e == id) {
                 self.enabled_extensions.push(id.to_string());
@@ -2980,7 +4075,7 @@ impl App {
         } else {
             self.enabled_extensions.retain(|e| e != id);
         }
-        save_settings(self.auto_update, &self.enabled_extensions);
+        self.save_all_settings();
         self.rebuild_cats();
         self.write_autosave();
         self.output.push(if on {
@@ -3005,7 +4100,7 @@ impl App {
                 self.enabled_extensions.push(id);
             }
         }
-        save_settings(self.auto_update, &self.enabled_extensions);
+        self.save_all_settings();
         self.rebuild_cats();
         self.selected = None;
         self.undo_stack.clear();
@@ -3362,7 +4457,7 @@ impl eframe::App for App {
                     ui.separator();
                     if ui.checkbox(&mut self.auto_update,
                         "自动更新（启动时检查新版本）").changed() {
-                        save_settings(self.auto_update, &self.enabled_extensions);
+                        self.save_all_settings();
                         if self.auto_update {
                             self.start_update_check();
                         } else {
@@ -3694,7 +4789,7 @@ impl eframe::App for App {
             }
             ui.separator();
             if ui.add_sized([100.0, 36.0],
-                egui::Button::new("+ 添加扩展")).clicked() {
+                egui::Button::new("+ 导入开发板")).clicked() {
                 self.show_extension_manager = true;
             }
         });
@@ -3836,7 +4931,7 @@ impl eframe::App for App {
                 });
                 ui.separator();
                 if ui.add_sized([ui.available_width(), 36.0],
-                    egui::Button::new("+ 添加扩展")).clicked() {
+                    egui::Button::new("+ 导入开发板")).clicked() {
                     open_ext_manager = true;
                 }
             });
@@ -3906,43 +5001,492 @@ impl eframe::App for App {
           }
         }
 
-        // 扩展管理窗口：启用后以新分类注入一体化功能列表
+        // 导入开发板轮盘 + AI 生成占位 + 代码反向生成（搜索/筛选/收藏保留）
         if self.show_extension_manager {
             let ext_list = self.extensions.clone();
             let enabled = self.enabled_extensions.clone();
+            let favorites = self.favorite_extensions.clone();
+            let recent = self.recent_extensions.clone();
             let mut open = self.show_extension_manager;
             let mut toggles: Vec<(String, bool)> = Vec::new();
-            egui::Window::new("扩展管理").open(&mut open)
-                .resizable(false).default_width(360.0)
+            let mut fav_toggles: Vec<String> = Vec::new();
+            let mut code_reverse_generate = false;
+            let mut hover_preview: Option<Extension> = None;
+            // 筛选选项：全部/收藏/最近/已启用 + 各扩展分类
+            let mut filters: Vec<String> = vec!["全部".into(), "收藏".into(),
+                "最近使用".into(), "已启用".into(), "未开通".into()];
+            for ext in &ext_list {
+                if !ext.category.is_empty() && !filters.contains(&ext.category) {
+                    filters.push(ext.category.clone());
+                }
+            }
+            // 最近使用排序靠前，其余保持原序
+            let mut shown: Vec<Extension> = ext_list.iter()
+                .filter(|e| extension_matches(e, &self.ext_search,
+                    &self.ext_filter, &favorites, &recent, &enabled))
+                .cloned().collect();
+            if self.ext_filter == "最近使用" {
+                shown.sort_by_key(|e| recent.iter().position(|id| id == &e.id)
+                    .unwrap_or(usize::MAX));
+            }
+            // 搜索/筛选后选中项不在轮盘上：回到第一项、角度归零（静态）
+            if !shown.is_empty()
+                && !shown.iter().any(|e| e.id == self.ext_wheel_selected) {
+                self.ext_wheel_selected = shown[0].id.clone();
+                self.ext_wheel_angle = 0.0;
+                self.ext_wheel_target = 0.0;
+            }
+            egui::Window::new("导入开发板").open(&mut open)
+                .resizable(true).default_width(820.0).default_height(700.0)
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new(
-                        "启用扩展后，功能列表底部新增对应分类；传感器类积木试运行使用模拟值（非真机数据）。")
-                        .size(12.0).color(ui.visuals().weak_text_color()));
+                    ui.horizontal(|ui| {
+                        for (tab, label) in [("wheel", "开发板轮盘"),
+                                             ("ai", "AI 生成扩展"),
+                                             ("code", "代码反向生成")] {
+                            if ui.selectable_label(
+                                self.ext_tab == tab, label).clicked() {
+                                self.ext_tab = tab.into();
+                            }
+                        }
+                    });
                     ui.separator();
-                    for ext in &ext_list {
+                    if self.ext_tab == "wheel" {
+                    ui.horizontal(|ui| {
+                        ui.label("搜索");
+                        ui.add(egui::TextEdit::singleline(&mut self.ext_search)
+                            .hint_text("开发板/积木名，如 OpenMV、K230、ESP32、灯")
+                            .desired_width(260.0));
+                        if ui.button("清空").clicked() {
+                            self.ext_search.clear();
+                        }
+                        ui.label(egui::RichText::new(format!(
+                            "共 {} 个（已开通 {} · 未开通 {}），已启用 {} 个",
+                            ext_list.len(),
+                            ext_list.iter().filter(|e| e.available).count(),
+                            ext_list.iter().filter(|e| !e.available).count(),
+                            enabled.iter().filter(|id| ext_list.iter()
+                                .any(|e| &e.id == *id && e.available))
+                                .count()))
+                            .size(12.0).color(ui.visuals().weak_text_color()));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        for f in &filters {
+                            let selected = &self.ext_filter == f;
+                            if ui.selectable_label(selected, f).clicked() {
+                                self.ext_filter = f.clone();
+                            }
+                        }
+                    });
+                    ui.label(egui::RichText::new(
+                        "轮盘选择开发板：未开通的敬请期待、暂不可导入（可收藏）；已开通示例确认导入后功能列表新增分类，试运行模拟值非真机数据。")
+                        .size(12.0).color(ui.visuals().weak_text_color()));
+                    }
+                    ui.separator();
+                    if self.ext_tab == "ai" {
+                        ui.label(egui::RichText::new("AI 生成扩展").strong().size(16.0));
+                        ui.label(egui::RichText::new(
+                            "描述你想要的开发板/硬件功能，未来由 AI 生成积木定义 JSON 并注册为扩展。此功能未开通：不会调用 AI，也不会生成可用积木；下方仅预览接口结构。")
+                            .size(12.0).color(ui.visuals().weak_text_color()));
+                        ui.add(egui::TextEdit::multiline(&mut self.ai_ext_prompt)
+                            .hint_text("例如：一块带超声波和双电机的巡线小车主控")
+                            .desired_rows(3).desired_width(f32::INFINITY));
                         ui.horizontal(|ui| {
-                            let (dot, _) = ui.allocate_exact_size(
-                                egui::vec2(16.0, 16.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 8.0,
-                                egui::Color32::from_rgb(
-                                    ext.colour[0], ext.colour[1], ext.colour[2]));
-                            ui.vertical(|ui| {
-                                ui.label(egui::RichText::new(&ext.name).strong());
-                                ui.label(egui::RichText::new(format!(
-                                    "{}（{} 个积木）", ext.description,
-                                    ext.block_count()))
-                                    .size(11.0)
-                                    .color(ui.visuals().weak_text_color()));
-                            });
-                            let mut on = enabled.contains(&ext.id);
-                            if ui.checkbox(&mut on, "启用").changed() {
-                                toggles.push((ext.id.clone(), on));
+                            ui.add_enabled(false,
+                                egui::Button::new("AI 生成扩展（未开通）"))
+                                .on_disabled_hover_text(
+                                    "敬请期待：AI 服务尚未接入");
+                            if ui.button("预览 JSON 接口结构").clicked() {
+                                self.ai_ext_preview =
+                                    ai_extension_json_template(&self.ai_ext_prompt);
+                                self.ai_ext_msg =
+                                    "未开通：以下仅为接口结构预览，未调用 AI、未生成可用积木。未来流程：描述 -> AI -> Extension JSON -> 校验 kind 以 ext_ 开头 -> 注册扩展。".into();
                             }
                         });
-                        ui.separator();
+                        if !self.ai_ext_msg.is_empty() {
+                            ui.label(egui::RichText::new(&self.ai_ext_msg)
+                                .size(12.0).color(ui.visuals().weak_text_color()));
+                        }
+                        if !self.ai_ext_preview.is_empty() {
+                            egui::ScrollArea::vertical().id_salt("ai_json")
+                                .max_height(300.0).show(ui, |ui| {
+                                ui.add(egui::TextEdit::multiline(
+                                    &mut self.ai_ext_preview)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_rows(16)
+                                    .desired_width(f32::INFINITY));
+                            });
+                        }
+                    } else if self.ext_tab == "code" {
+                        ui.label(egui::RichText::new("代码反向生成积木").strong().size(16.0));
+                        ui.label(egui::RichText::new(
+                            "粘贴 Python 代码，真解析生成积木链（全有或全无）。基础版支持 print/赋值/if-elif-else/for/while/def+return/break/continue/注释/等待/列表添加；超出范围报行号且不生成半截链。")
+                            .size(12.0).color(ui.visuals().weak_text_color()));
+                        ui.add(egui::TextEdit::multiline(
+                            &mut self.code_reverse_input)
+                            .hint_text("粘贴 Python 代码，如 print(1 + 2)")
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(12).desired_width(f32::INFINITY));
+                        ui.horizontal(|ui| {
+                            if ui.button("填入示例").clicked() {
+                                self.code_reverse_input =
+                                    "total = 0\nfor i in range(5):\n    total += i\nif total >= 10:\n    print(total)\nelse:\n    print(\"small\")\n".into();
+                                self.code_reverse_msg.clear();
+                            }
+                            if ui.button("清空").clicked() {
+                                self.code_reverse_input.clear();
+                                self.code_reverse_msg.clear();
+                            }
+                            if ui.button("解析并生成积木").clicked() {
+                                code_reverse_generate = true;
+                            }
+                        });
+                        if !self.code_reverse_msg.is_empty() {
+                            let is_err = self.code_reverse_msg.starts_with("错误");
+                            ui.label(egui::RichText::new(&self.code_reverse_msg)
+                                .size(12.0)
+                                .color(if is_err {
+                                    egui::Color32::from_rgb(255, 59, 48)
+                                } else { ui.visuals().weak_text_color() }));
+                        }
+                    } else if shown.is_empty() {
+                        ui.label("没有符合的开发板/扩展，换个关键词或筛选试试");
+                    } else {
+                        // 轮盘：克制高级——中性环 + 单强调色（仅选中板），
+                        // 默认静态无 idle 动画；点击/松手后轻弹簧转到顶部。
+                        let count = shown.len();
+                        let step = std::f32::consts::TAU / count as f32;
+                        // 弹簧趋近目标角（克制：只在转动时动）
+                        let diff = self.ext_wheel_target - self.ext_wheel_angle;
+                        if diff.abs() > 0.002 {
+                            self.ext_wheel_angle += diff * 0.16;
+                            ui.ctx().request_repaint();
+                        } else {
+                            self.ext_wheel_angle = self.ext_wheel_target;
+                        }
+                        let sel_idx = wheel_selected_index(
+                            count, self.ext_wheel_angle);
+                        let sel = shown[sel_idx].clone();
+                        self.ext_wheel_selected = sel.id.clone();
+                        let accent = egui::Color32::from_rgb(
+                            sel.colour[0], sel.colour[1], sel.colour[2]);
+                        let on = sel.available && enabled.contains(&sel.id);
+                        let fav = favorites.contains(&sel.id);
+                        ui.vertical_centered(|ui| {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(440.0, 440.0),
+                                egui::Sense::click_and_drag());
+                            let center = rect.center();
+                            let radius = 164.0f32;
+                            let pointer = ui.ctx().pointer_latest_pos();
+                            // 节点位置（交互判定用当前角度）
+                            let positions: Vec<egui::Pos2> = (0..count)
+                                .map(|i| {
+                                    let a = wheel_item_angle(
+                                        i, count, self.ext_wheel_angle);
+                                    center + egui::vec2(
+                                        a.cos() * radius, a.sin() * radius)
+                                }).collect();
+                            // 拖动旋转：指针绕中心的角度增量
+                            if resp.dragged() {
+                                if let Some(p) = pointer {
+                                    let pa = (p.y - center.y)
+                                        .atan2(p.x - center.x);
+                                    if let Some(last) =
+                                        self.ext_wheel_last_pointer {
+                                        let mut delta = pa - last;
+                                        while delta > std::f32::consts::PI {
+                                            delta -= std::f32::consts::TAU;
+                                        }
+                                        while delta < -std::f32::consts::PI {
+                                            delta += std::f32::consts::TAU;
+                                        }
+                                        self.ext_wheel_angle += delta;
+                                        self.ext_wheel_target =
+                                            self.ext_wheel_angle;
+                                    }
+                                    self.ext_wheel_last_pointer = Some(pa);
+                                }
+                            }
+                            if resp.drag_stopped() {
+                                // 松手轻弹簧吸附到最近的顶部槽位
+                                let idx = wheel_selected_index(
+                                    count, self.ext_wheel_angle);
+                                let mut target = -idx as f32 * step;
+                                while target - self.ext_wheel_angle
+                                    > std::f32::consts::PI {
+                                    target -= std::f32::consts::TAU;
+                                }
+                                while target - self.ext_wheel_angle
+                                    < -std::f32::consts::PI {
+                                    target += std::f32::consts::TAU;
+                                }
+                                self.ext_wheel_target = target;
+                                self.ext_wheel_last_pointer = None;
+                            }
+                            if resp.clicked() {
+                                if let Some(p) = pointer {
+                                    // 点击某板：将其转到顶部选中槽
+                                    if let Some((i, _)) = positions.iter()
+                                        .enumerate()
+                                        .find(|(_, pos)| {
+                                            pos.distance(p) <= 36.0
+                                        }) {
+                                        let mut target = -i as f32 * step;
+                                        while target - self.ext_wheel_angle
+                                            > std::f32::consts::PI {
+                                            target -= std::f32::consts::TAU;
+                                        }
+                                        while target - self.ext_wheel_angle
+                                            < -std::f32::consts::PI {
+                                            target += std::f32::consts::TAU;
+                                        }
+                                        self.ext_wheel_target = target;
+                                    }
+                                }
+                            }
+                            // 悬停预览（保留）：悬停节点时浮层列积木
+                            if let Some(p) = pointer {
+                                if resp.hovered() {
+                                    if let Some((i, _)) = positions.iter()
+                                        .enumerate()
+                                        .find(|(_, pos)| {
+                                            pos.distance(p) <= 36.0
+                                        }) {
+                                        hover_preview =
+                                            Some(shown[i].clone());
+                                    }
+                                }
+                            }
+                            // 绘制：细环 + 淡辐线 + 中性节点，仅选中用强调色
+                            let painter = ui.painter_at(rect);
+                            let weak = ui.visuals().weak_text_color();
+                            let text_col = ui.visuals().text_color();
+                            let surface = ui.visuals().panel_fill;
+                            painter.circle_stroke(center, radius,
+                                egui::Stroke::new(1.0_f32,
+                                    weak.linear_multiply(0.35)));
+                            painter.circle_stroke(center, radius - 54.0,
+                                egui::Stroke::new(1.0_f32,
+                                    weak.linear_multiply(0.18)));
+                            // 顶部选中标记（单强调色小三角）
+                            let top = center + egui::vec2(0.0, -radius - 16.0);
+                            painter.add(egui::Shape::convex_polygon(
+                                vec![top + egui::vec2(-6.0, 0.0),
+                                     top + egui::vec2(6.0, 0.0),
+                                     top + egui::vec2(0.0, 9.0)],
+                                accent, egui::Stroke::NONE));
+                            for (i, ext) in shown.iter().enumerate() {
+                                let a = wheel_item_angle(
+                                    i, count, self.ext_wheel_angle);
+                                let pos = center + egui::vec2(
+                                    a.cos() * radius, a.sin() * radius);
+                                painter.line_segment(
+                                    [center + egui::vec2(
+                                        a.cos() * 96.0, a.sin() * 96.0),
+                                     pos],
+                                    egui::Stroke::new(1.0_f32,
+                                        weak.linear_multiply(0.15)));
+                                let selected = i == sel_idx;
+                                let node_r = if selected { 30.0 } else { 25.0 };
+                                painter.circle_filled(pos, node_r, surface);
+                                painter.circle_stroke(pos, node_r,
+                                    egui::Stroke::new(
+                                        if selected { 2.5_f32 } else { 1.0_f32 },
+                                        if selected { accent }
+                                        else { weak.linear_multiply(0.55) }));
+                                painter.text(
+                                    pos + egui::vec2(0.0, -7.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    if ext.icon.is_empty() { "扩" }
+                                    else { &ext.icon },
+                                    egui::FontId::proportional(
+                                        if selected { 19.0 } else { 16.0 }),
+                                    if selected { accent }
+                                    else if ext.available { text_col }
+                                    else { weak });
+                                let short_name: String = ext.name.chars()
+                                    .take(6).collect();
+                                painter.text(
+                                    pos + egui::vec2(0.0, 13.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    short_name,
+                                    egui::FontId::proportional(10.0),
+                                    if selected { text_col } else { weak });
+                                // 收藏小点 / 已启用小勾（中性，不抢强调色）
+                                if favorites.contains(&ext.id) {
+                                    painter.circle_filled(
+                                        pos + egui::vec2(node_r - 4.0,
+                                                         -node_r + 4.0),
+                                        3.5, if selected { accent }
+                                             else { weak });
+                                }
+                                if ext.available
+                                    && enabled.contains(&ext.id) {
+                                    let c = pos + egui::vec2(
+                                        -node_r + 9.0, -node_r + 9.0);
+                                    painter.line_segment(
+                                        [c + egui::vec2(-4.0, 0.0),
+                                         c + egui::vec2(-1.0, 3.5)],
+                                        egui::Stroke::new(1.8_f32, accent));
+                                    painter.line_segment(
+                                        [c + egui::vec2(-1.0, 3.5),
+                                         c + egui::vec2(4.5, -3.5)],
+                                        egui::Stroke::new(1.8_f32, accent));
+                                }
+                            }
+                            // 中心：选中板介绍与状态（留白、克制排版）
+                            painter.circle_filled(center, 92.0, surface);
+                            painter.circle_stroke(center, 92.0,
+                                egui::Stroke::new(1.0_f32,
+                                    weak.linear_multiply(0.35)));
+                            painter.text(center + egui::vec2(0.0, -50.0),
+                                egui::Align2::CENTER_CENTER, &sel.name,
+                                egui::FontId::proportional(21.0), text_col);
+                            painter.text(center + egui::vec2(0.0, -29.0),
+                                egui::Align2::CENTER_CENTER,
+                                if sel.available {
+                                    format!("{} · {} 个积木", sel.category,
+                                            sel.block_count())
+                                } else {
+                                    format!("{} · 未开通", sel.category)
+                                },
+                                egui::FontId::proportional(11.0),
+                                if sel.available { weak } else { accent });
+                            let desc_chars: Vec<char> =
+                                sel.description.chars().collect();
+                            for (row, chunk) in
+                                desc_chars.chunks(13).take(4).enumerate() {
+                                painter.text(
+                                    center + egui::vec2(
+                                        0.0, -10.0 + row as f32 * 16.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    chunk.iter().collect::<String>(),
+                                    egui::FontId::proportional(11.5),
+                                    weak);
+                            }
+                            painter.text(center + egui::vec2(0.0, 58.0),
+                                egui::Align2::CENTER_CENTER,
+                                if !sel.available { "敬请期待 · 可先收藏" }
+                                else if on { "已导入 · 功能列表可用" }
+                                else { "确认导入后加入功能列表" },
+                                egui::FontId::proportional(11.0),
+                                if on { accent } else { weak });
+                            ui.label(egui::RichText::new(
+                                "拖动轮盘旋转 · 点击开发板转到顶部选中")
+                                .size(11.0).color(weak));
+                            ui.horizontal(|ui| {
+                                if ui.button("上一个").clicked() {
+                                    self.ext_wheel_target += step;
+                                }
+                                if ui.button(if fav { "已收藏" }
+                                             else { "收藏" }).clicked() {
+                                    fav_toggles.push(sel.id.clone());
+                                }
+                                if sel.available {
+                                    if ui.button(if on { "停用" }
+                                                 else { "确认导入" }).clicked() {
+                                        toggles.push((sel.id.clone(), !on));
+                                    }
+                                } else {
+                                    ui.add_enabled(false,
+                                        egui::Button::new("未开通，暂不可导入"))
+                                        .on_disabled_hover_text(
+                                            "敬请期待：积木与驱动尚未接入");
+                                }
+                                if ui.button("下一个").clicked() {
+                                    self.ext_wheel_target -= step;
+                                }
+                            });
+                        });
                     }
                 });
+            // 悬停预览：置顶浮层列出该扩展全部积木，不注册交互不遮挡操作
+            if let Some(ext) = hover_preview {
+                if let Some(pointer) = ctx.pointer_latest_pos() {
+                    let colour = egui::Color32::from_rgb(
+                        ext.colour[0], ext.colour[1], ext.colour[2]);
+                    egui::Area::new(egui::Id::new("ext_hover_preview"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(egui::pos2(
+                            (pointer.x + 18.0).min(
+                                ctx.screen_rect().right() - 300.0),
+                            (pointer.y + 14.0).min(
+                                ctx.screen_rect().bottom() - 320.0)
+                                .max(ctx.screen_rect().top())))
+                        .interactable(false)
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.set_max_width(280.0);
+                                ui.label(egui::RichText::new(
+                                    if ext.available {
+                                        format!("{} · {} 个积木", ext.name,
+                                                ext.block_count())
+                                    } else {
+                                        format!("{} · 未开通", ext.name)
+                                    }).strong().color(colour));
+                                if !ext.available {
+                                    ui.label(&ext.description);
+                                    ui.label(egui::RichText::new(
+                                        "敬请期待：积木与驱动尚未接入，暂不可启用，可先收藏。")
+                                        .size(12.0)
+                                        .color(ui.visuals().weak_text_color()));
+                                }
+                                for sec in &ext.sections {
+                                    ui.label(egui::RichText::new(&sec.title)
+                                        .size(11.0)
+                                        .color(ui.visuals().weak_text_color()));
+                                    for b in &sec.blocks {
+                                        ui.label(format!("· {}", b.label));
+                                    }
+                                }
+                            });
+                        });
+                }
+            }
             self.show_extension_manager = open;
+            if code_reverse_generate {
+                match parse_python_to_blocks(&self.code_reverse_input.clone()) {
+                    Ok((mut chain, new_vars, new_modules)) => {
+                        self.snapshot();
+                        let slot = self.canvas.len();
+                        chain.x = 80.0 + (slot % 4) as f32 * 48.0;
+                        chain.y = 80.0 + (slot % 3) as f32 * 40.0;
+                        for v in &new_vars {
+                            if !self.variables.contains(v) {
+                                self.variables.push(v.clone());
+                            }
+                        }
+                        for m in &new_modules {
+                            if !self.modules.contains(m) {
+                                self.modules.push(m.clone());
+                            }
+                        }
+                        let has_hat = self.canvas.iter().any(|b| b.is_hat());
+                        self.canvas.push(chain);
+                        self.selected = Some(self.canvas.len() - 1);
+                        self.code_reverse_msg = format!(
+                            "已生成积木链（新变量 {} 个、新模块 {} 个）{}",
+                            new_vars.len(), new_modules.len(),
+                            if has_hat {
+                                "；画布已有程序开始帽子，试运行只跑帽子链，请把新链拼到帽子下方"
+                            } else { "" });
+                        self.output.push(self.code_reverse_msg.clone());
+                        self.show_extension_manager = false;
+                    }
+                    Err(e) => {
+                        self.code_reverse_msg = format!("错误：{e}");
+                        self.output.push(self.code_reverse_msg.clone());
+                    }
+                }
+            }
+            for id in fav_toggles {
+                if self.favorite_extensions.contains(&id) {
+                    self.favorite_extensions.retain(|x| x != &id);
+                } else {
+                    self.favorite_extensions.push(id);
+                }
+                self.save_all_settings();
+            }
             for (id, on) in toggles {
                 self.set_extension_enabled(&id, on);
             }
@@ -4002,7 +5546,7 @@ impl eframe::App for App {
                 egui::pos2(canvas_rect.right() - 68.0, canvas_rect.bottom() - 68.0),
                 egui::vec2(54.0, 54.0));
             let pointer_down = ctx.input(|i| i.pointer.primary_down());
-            // 删除判定与显示大小完全一致：固定 54x54，不放大、不外扩
+            // 删除显示固定 54x54；默认判定在 in_trash_zone 扩大为 72x72
             let trash_rect = trash_base;
             // 功能区 = 画布左侧分类栏+子功能面板区域，拖链松手在此删除
             let over_function_area = |p: egui::Pos2| {
@@ -4446,7 +5990,7 @@ impl eframe::App for App {
                 self.context_menu = None;
             } else {
                 #[derive(Clone, Copy, PartialEq)]
-                enum MenuAction { Copy, Delete, Detach, Rename }
+                enum MenuAction { Copy, Delete, Detach, DetachInput(u8), Rename }
                 let mut menu_action: Option<MenuAction> = None;
                 let mut close = false;
                 let mut menu_pos = pos; // 标题栏拖动后的新位置
@@ -4470,6 +6014,11 @@ impl eframe::App for App {
                     .map(|b| (b.has_param() || b.kind == "logic_bool")
                         && b.kind != "var_get")
                     .unwrap_or(false);
+                // 输入框已被嵌入时，属性框显示嵌入元素而非填值框
+                let embedded_input = self.canvas[head].get_path(&path)
+                    .and_then(|b| b.input.as_ref().map(|e| e.embedded_name()));
+                let embedded_input2 = self.canvas[head].get_path(&path)
+                    .and_then(|b| b.input2.as_ref().map(|e| e.embedded_name()));
                 // 属性框自适应宽度：贴合标题文字，内容同宽，无大片空白
                 let title_w: f32 = menu_title.chars().map(|c|
                     if (c as u32) > 0x2e7f { 12.0 } else { 7.0 }).sum();
@@ -4559,9 +6108,21 @@ impl eframe::App for App {
                                 if let Some(b) = self.canvas[head].get_mut_path(&path) {
                                     if b.is_binary_expr() {
                                         ui.label("左值:");
-                                        let te = ui.add(egui::TextEdit::singleline(
-                                            &mut b.left_text).desired_width(menu_w - 12.0));
-                                        interactive.push(te.rect);
+                                        if let Some(name) = &embedded_input {
+                                            ui.label(format!("已嵌入：{name}"));
+                                            let db = ui.add_sized([menu_w, 26.0],
+                                                egui::Button::new("拆卸左值嵌入"));
+                                            interactive.push(db.rect);
+                                            if db.clicked() {
+                                                menu_action =
+                                                    Some(MenuAction::DetachInput(2));
+                                            }
+                                        } else {
+                                            let te = ui.add(egui::TextEdit::singleline(
+                                                &mut b.left_text)
+                                                .desired_width(menu_w - 12.0));
+                                            interactive.push(te.rect);
+                                        }
                                         // 同类功能下拉切换：比较/四则/逻辑与或
                                         let op_options: &[&str] = match b.kind.as_str() {
                                             "compare" => &["<", ">", "<=", ">=", "==", "!="],
@@ -4585,9 +6146,21 @@ impl eframe::App for App {
                                             }
                                         }
                                         ui.label("右值:");
-                                        let te = ui.add(egui::TextEdit::singleline(
-                                            &mut b.right_text).desired_width(menu_w - 12.0));
-                                        interactive.push(te.rect);
+                                        if let Some(name) = &embedded_input2 {
+                                            ui.label(format!("已嵌入：{name}"));
+                                            let db = ui.add_sized([menu_w, 26.0],
+                                                egui::Button::new("拆卸右值嵌入"));
+                                            interactive.push(db.rect);
+                                            if db.clicked() {
+                                                menu_action =
+                                                    Some(MenuAction::DetachInput(3));
+                                            }
+                                        } else {
+                                            let te = ui.add(egui::TextEdit::singleline(
+                                                &mut b.right_text)
+                                                .desired_width(menu_w - 12.0));
+                                            interactive.push(te.rect);
+                                        }
                                     } else if b.kind == "logic_bool" {
                                         let cur = b.expr_text();
                                         let (chosen, rect) = menu_options(
@@ -4607,9 +6180,21 @@ impl eframe::App for App {
                                             }
                                         }
                                         ui.label("操作数:");
-                                        let te = ui.add(egui::TextEdit::singleline(
-                                            &mut b.left_text).desired_width(menu_w - 12.0));
-                                        interactive.push(te.rect);
+                                        if let Some(name) = &embedded_input {
+                                            ui.label(format!("已嵌入：{name}"));
+                                            let db = ui.add_sized([menu_w, 26.0],
+                                                egui::Button::new("拆卸嵌入"));
+                                            interactive.push(db.rect);
+                                            if db.clicked() {
+                                                menu_action =
+                                                    Some(MenuAction::DetachInput(2));
+                                            }
+                                        } else {
+                                            let te = ui.add(egui::TextEdit::singleline(
+                                                &mut b.left_text)
+                                                .desired_width(menu_w - 12.0));
+                                            interactive.push(te.rect);
+                                        }
                                     } else if b.is_two_slot() {
                                         ui.label(if b.kind == "for_each" {
                                             "变量名:"
@@ -4618,9 +6203,31 @@ impl eframe::App for App {
                                             &mut b.left_text).desired_width(menu_w - 12.0));
                                         interactive.push(te.rect);
                                         ui.label("参数:");
-                                        let te = ui.add(egui::TextEdit::singleline(
-                                            &mut b.value).desired_width(menu_w - 12.0));
-                                        interactive.push(te.rect);
+                                        if let Some(name) = &embedded_input {
+                                            ui.label(format!("已嵌入：{name}"));
+                                            let db = ui.add_sized([menu_w, 26.0],
+                                                egui::Button::new("拆卸嵌入"));
+                                            interactive.push(db.rect);
+                                            if db.clicked() {
+                                                menu_action =
+                                                    Some(MenuAction::DetachInput(2));
+                                            }
+                                        } else {
+                                            let te = ui.add(egui::TextEdit::singleline(
+                                                &mut b.value)
+                                                .desired_width(menu_w - 12.0));
+                                            interactive.push(te.rect);
+                                        }
+                                    } else if let Some(name) = &embedded_input {
+                                        // 条件槽/语句参数槽已嵌入：只显示元素+拆卸
+                                        ui.label(format!("已嵌入：{name}"));
+                                        let db = ui.add_sized([menu_w, 26.0],
+                                            egui::Button::new("拆卸嵌入"));
+                                        interactive.push(db.rect);
+                                        if db.clicked() {
+                                            menu_action =
+                                                Some(MenuAction::DetachInput(2));
+                                        }
                                     } else {
                                         let te = ui.add(egui::TextEdit::singleline(
                                             &mut b.value).desired_width(menu_w - 12.0));
@@ -4714,6 +6321,24 @@ impl eframe::App for App {
                                 3 => parent.input2.take(),
                                 4 => parent.body2.take(),
                                 _ => parent.input.take(),
+                            });
+                        if let Some(mut block) = taken {
+                            block.x = origin.x + 24.0;
+                            block.y = origin.y + 24.0;
+                            self.canvas.push(*block);
+                            self.selected = Some(self.canvas.len() - 1);
+                        }
+                    }
+                    Some(MenuAction::DetachInput(code)) => {
+                        // 拆卸嵌入元素回画布；属性框保持打开，
+                        // 下一帧该槽恢复为可填值框
+                        self.snapshot();
+                        let origin = egui::pos2(self.canvas[head].x, self.canvas[head].y)
+                            + path_origin(&self.canvas[head], &path).to_vec2();
+                        let taken = self.canvas[head].get_mut_path(&path)
+                            .and_then(|host| match code {
+                                3 => host.input2.take(),
+                                _ => host.input.take(),
                             });
                         if let Some(mut block) = taken {
                             block.x = origin.x + 24.0;
@@ -4940,11 +6565,14 @@ mod tests {
     fn trash_triangle_fast_drag() {
         let trash = egui::Rect::from_min_size(
             egui::pos2(900.0, 600.0), egui::vec2(54.0, 54.0));
-        // 慢速：无扩展，判定与显示一致
+        // 慢速：无三角扩展，默认判定由显示 54 扩大为 72（每边 +9）
         let slow = egui::vec2(300.0, 200.0);
         assert!(trash_triangle(egui::pos2(800.0, 550.0), trash, slow).is_none());
         assert!(!in_trash_zone(egui::pos2(880.0, 620.0), trash, slow));
+        assert!(in_trash_zone(egui::pos2(895.0, 620.0), trash, slow));
         assert!(in_trash_zone(egui::pos2(920.0, 620.0), trash, slow));
+        assert!(in_trash_zone(egui::pos2(927.0, 660.0), trash, slow));
+        assert!(!in_trash_zone(egui::pos2(927.0, 670.0), trash, slow));
         // 快速朝向垃圾桶：欠冲（未到框）与过冲（越过框）都在三角区内
         let fast = egui::vec2(1600.0, 0.0);
         assert!(in_trash_zone(egui::pos2(885.0, 627.0), trash, fast));
@@ -4954,6 +6582,12 @@ mod tests {
         // 快速远离垃圾桶：无扩展
         assert!(trash_triangle(egui::pos2(800.0, 627.0), trash,
                                egui::vec2(-1600.0, 0.0)).is_none());
+        // 属性框嵌入显示名
+        let var = Block::var_block("var_get", "变量 A".into(),
+                                   [255, 55, 95], "", "A");
+        assert_eq!(var.embedded_name(), "变量 A");
+        let num = Block::new("math_number", "数字", [48, 209, 88], "50");
+        assert_eq!(num.embedded_name(), "50");
     }
 
     #[test]
@@ -5288,11 +6922,61 @@ mod tests {
 
     #[test]
     fn extension_system() {
-        // 内置三扩展，id 唯一，积木 kind 全局唯一
+        // 开发板六卡（未开通）+ 已开通功能示例九个，id 唯一
         let exts = builtin_extensions();
-        assert_eq!(exts.len(), 3);
-        let mut kinds = Vec::new();
+        assert_eq!(exts.len(), 15);
+        let ids: Vec<&str> = exts.iter().map(|e| e.id.as_str()).collect();
+        for id in ["board_openmv", "board_k230", "board_esp32",
+                   "board_arduino", "board_pico", "board_smart_car",
+                   "smart_car", "sensors", "servo", "led", "buzzer",
+                   "motor", "display", "joystick", "wifi"] {
+            assert!(ids.contains(&id), "缺扩展 {id}");
+        }
+        // 开发板未开通：无积木、不可启用；示例已开通
         for ext in &exts {
+            if ext.id.starts_with("board_") {
+                assert!(!ext.available && ext.block_count() == 0,
+                        "开发板 {} 应未开通且无积木", ext.id);
+            } else {
+                assert!(ext.available, "示例 {} 应已开通", ext.id);
+            }
+        }
+        let openmv = exts.iter().find(|e| e.id == "board_openmv").unwrap();
+        assert!(extension_matches(openmv, "OpenMV", "未开通", &[], &[], &[]));
+        assert!(extension_matches(openmv, "视觉", "全部", &[], &[], &[]));
+        assert!(!extension_matches(openmv, "", "已启用", &[], &[],
+                                   &["board_openmv".into()]));
+        for ext in &exts {
+            assert!(!ext.category.is_empty() && !ext.icon.is_empty(),
+                    "扩展 {} 缺分类/图标", ext.id);
+        }
+        // 扩展库搜索/筛选/收藏/最近
+        let led = exts.iter().find(|e| e.id == "led").unwrap();
+        assert!(extension_matches(led, "灯", "全部", &[], &[], &[]));
+        assert!(extension_matches(led, "闪烁", "声光显示", &[], &[], &[]));
+        assert!(!extension_matches(led, "音乐", "全部", &[], &[], &[]));
+        assert!(extension_matches(led, "", "收藏",
+                                  &["led".into()], &[], &[]));
+        assert!(!extension_matches(led, "", "收藏", &[], &[], &[]));
+        let mut recent = vec!["servo".to_string()];
+        push_recent(&mut recent, "led");
+        push_recent(&mut recent, "servo");
+        assert_eq!(recent, vec!["servo".to_string(), "led".to_string()]);
+        // 文本参数代码自动加引号；新扩展模拟值/布尔形状
+        let show = Block::new("ext_display_text", "屏幕显示文本",
+                              [0,150,136], "你好");
+        assert_eq!(show.code(0), "display.show_text(\"你好\")\n");
+        let wifi = Block::new("ext_wifi_connected", "WiFi已连接",
+                              [33,150,243], "");
+        assert!(wifi.is_bool_expr());
+        let joy_x = Block::new("ext_joy_x", "摇杆X轴", [255,87,34], "");
+        let mut vars0 = HashMap::new();
+        let mut out0 = Vec::new();
+        assert_eq!(joy_x.eval_expr(&mut vars0, &mut out0,
+                                   &HashMap::new(), 0),
+                   Ok(Value::Num(0.0)));
+        let mut kinds = Vec::new();
+        for ext in exts.iter().filter(|e| e.available) {
             assert!(ext.block_count() > 0);
             let cat = ext.to_category();
             assert_eq!(cat.name, ext.name);
@@ -5337,8 +7021,72 @@ mod tests {
         // 扩展定义可 JSON 往返（外部扩展接口）
         let json = serde_json::to_string(&exts[0]).unwrap();
         let back: Extension = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.id, "smart_car");
+        assert_eq!(back.id, "board_openmv");
+        assert!(!back.available);
         assert_eq!(back.block_count(), exts[0].block_count());
+        // 旧 JSON 无 available 字段默认已开通（兼容）
+        let old: Extension = serde_json::from_str(
+            r#"{"id":"x","name":"旧","colour":[1,2,3],"sections":[]}"#).unwrap();
+        assert!(old.available);
+    }
+
+
+    #[test]
+    fn wheel_ai_and_code_reverse() {
+        // 轮盘：默认第一项在顶部，旋转一格选中第二项
+        assert_eq!(wheel_selected_index(6, 0.0), 0);
+        let step = std::f32::consts::TAU / 6.0;
+        assert_eq!(wheel_selected_index(6, -step), 1);
+        assert_eq!(wheel_selected_index(6, step), 5);
+        assert!((wheel_item_angle(0, 6, 0.0)
+            + std::f32::consts::FRAC_PI_2).abs() < 0.001);
+        // AI 占位：JSON 结构预览，未开通标记
+        let json = ai_extension_json_template("巡线小车主控");
+        assert!(json.contains("\"available\": false"));
+        assert!(json.contains("ext_ai_example"));
+        let ext: Extension = serde_json::from_str(&json).unwrap();
+        assert!(!ext.available);
+        // 代码反向：赋值/for range/if-else/print 真解析真运行
+        let (chain, vars, modules) = parse_python_to_blocks(
+            "total = 0\nfor i in range(3):\n    total += i\n\
+             if total >= 3:\n    print(total)\nelse:\n    print(\"small\")\n")
+            .unwrap();
+        assert!(vars.contains(&"total".to_string()));
+        assert!(vars.contains(&"i".to_string()));
+        assert!(modules.is_empty());
+        assert_eq!(chain.kind, "var_set");
+        let code = chain.code(0);
+        assert!(code.contains("total = 0"), "{code}");
+        assert!(code.contains("for i in range(0, (3 - 1) + 1):"), "{code}");
+        assert!(code.contains("if total >= 3:"), "{code}");
+        let mut run_vars = HashMap::new();
+        let mut out = Vec::new();
+        chain.run(&mut run_vars, &mut out, &HashMap::new(), 0, 0, 0);
+        assert_eq!(out, vec!["3".to_string()]);
+        // def/return/调用
+        let (chain2, _, modules2) = parse_python_to_blocks(
+            "def double(x):\n    return x * 2\nprint(double(21))\n")
+            .unwrap();
+        assert_eq!(modules2, vec!["double".to_string()]);
+        let mut map = HashMap::new();
+        collect_modules(&chain2, &mut map);
+        let mut out2 = Vec::new();
+        chain2.run(&mut HashMap::new(), &mut out2, &map, 0, 0, 0);
+        assert_eq!(out2, vec!["42".to_string()]);
+        // while -> 重复执行直到（条件取非）真运行
+        let (chain3, _, _) = parse_python_to_blocks(
+            "n = 0\nwhile n < 3:\n    n += 1\nprint(n)\n").unwrap();
+        let mut out3 = Vec::new();
+        chain3.run(&mut HashMap::new(), &mut out3, &HashMap::new(), 0, 0, 0);
+        assert_eq!(out3, vec!["3".to_string()]);
+        // 超出范围：报行号、全有或全无
+        let err = parse_python_to_blocks("import os\nprint(1)\n")
+            .unwrap_err();
+        assert!(err.contains("第 1 行"), "{err}");
+        let err2 = parse_python_to_blocks("print(1, 2)\n").unwrap_err();
+        assert!(err2.contains("多参数"), "{err2}");
+        assert!(parse_python_to_blocks("").is_err());
+        assert!(parse_python_to_blocks("x = {\"a\": 1}\n").is_err());
     }
 
     #[test]
@@ -5350,7 +7098,7 @@ mod tests {
         collect_targets(&host, egui::pos2(0.0, 200.0), 1, &mut Vec::new(), &mut targets);
         let num = Block::new("math_number", "数字", [48,209,88], "50");
         let slot = host.slot_rect(egui::pos2(0.0, 200.0));
-        let pos = slot.center() - egui::vec2(num.width()/2.0, EXPR_H/2.0);
+        let pos = slot.center() - egui::vec2(2.0, EXPR_H/2.0); // 前端小点对准槽中心
         let t = find_snap(&targets, &num, pos).expect("应吸附到近槽");
         assert_eq!(t.head, 1);
         // 远离 40px 不吸（判定收紧）
@@ -5362,11 +7110,36 @@ mod tests {
         let mut ts = Vec::new();
         collect_targets(&ifb, egui::pos2(0.0, 0.0), 0, &mut Vec::new(), &mut ts);
         let cslot = ifb.slot_rect(egui::pos2(0.0, 0.0));
-        let cpos = cslot.center() - egui::vec2(cmp.width()/2.0, EXPR_H/2.0);
+        let cpos = cslot.center() - egui::vec2(2.0, EXPR_H/2.0);
         assert!(find_snap(&ts, &cmp, cpos).is_some());
         // 语句进 C 腔
         let stmt = Block::new("text_print", "输出", [255,159,10], "");
         assert!(find_snap(&ts, &stmt,
-            egui::pos2(INDENT, BLOCK_H)).is_some());
+            egui::pos2(INDENT - 2.0, BLOCK_H)).is_some());
+        // 变量块前端小点对准比较块左值 10：可嵌入并弹出旧数字块
+        let mut cmp10 = Block::new("compare", "比较", [48,209,88], "<=");
+        cmp10.left_text = "10".into();
+        cmp10.right_text = "10".into();
+        cmp10.x = 100.0; cmp10.y = 100.0;
+        let mut cts = Vec::new();
+        collect_targets(&cmp10, egui::pos2(100.0, 100.0), 0,
+                        &mut Vec::new(), &mut cts);
+        let var_a = Block::var_block("var_get", "变量 A".into(),
+                                     [255,55,95], "", "A");
+        let left = cmp10.cmp_left_rect(egui::pos2(100.0, 100.0));
+        let vpos = left.center() - egui::vec2(2.0, EXPR_H/2.0);
+        let vt = find_snap(&cts, &var_a, vpos).expect("变量前端对准左值应吸附");
+        assert_eq!(vt.kind, SnapKind::Input);
+        let mut canvas = vec![cmp10, var_a];
+        let host_idx = apply_snap(&mut canvas, 1, &vt).expect("应嵌入比较左槽");
+        assert_eq!(canvas[host_idx].input.as_ref().map(|b| b.kind.as_str()),
+                   Some("var_get"));
+        assert!(canvas[host_idx].left_text.is_empty());
+        assert!(canvas.iter().any(|b| b.kind == "math_number"
+            && b.value == "10"), "旧值 10 应弹成数字块");
+        // 整块中心对准但前端小点远离槽：不吸（判定不要整体）
+        let far_pos = left.center() - egui::vec2(60.0, EXPR_H/2.0);
+        assert!(find_snap(&cts, &canvas[host_idx].input.clone().unwrap(),
+                          far_pos).is_none());
     }
 }
