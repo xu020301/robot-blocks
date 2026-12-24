@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.79
+//! RobotBlocks 全 Rust 原生版 v0.80
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.79";
+const VERSION: &str = "0.80";
 /// 代码反向生成示例：模块面板页签与右侧快速面板共用同一份
 const CODE_REVERSE_EXAMPLE: &str =
     "total = 0\nfor i in range(5):\n    total += i\nif total >= 10:\n    print(total)\nelse:\n    print(\"small\")\n";
@@ -31,7 +31,9 @@ const EMBED_SCALE: f32 = (EXPR_H - 6.0) / EXPR_H;
 #[derive(Clone, PartialEq, Debug)]
 enum Value { Num(f64), Bool(bool), Str(String), List(Vec<Value>),
              Tuple(Vec<Value>), Set(Vec<Value>),
-             Dict(Vec<(Value, Value)>), None }
+             Dict(Vec<(Value, Value)>), None,
+             // 类实例：类名 + 实例属性（self.x 赋值写入这里）
+             Object(String, Vec<(String, Value)>) }
 impl Value {
     fn as_num(&self) -> Option<f64> {
         match self { Value::Num(n) => Some(*n),
@@ -63,6 +65,50 @@ impl Value {
                               _ => k.display() }, v.display()))
                     .collect::<Vec<_>>().join(", ")),
             Value::None => "None".into(),
+            Value::Object(class, fields) => {
+                if class == "complex" {
+                    let re = self.field("real").map(|v| v.display())
+                        .unwrap_or_else(|| "0".into());
+                    let im = self.field("imag").map(|v| v.display())
+                        .unwrap_or_else(|| "0".into());
+                    return format!("({re}+{im}j)");
+                }
+                // 异常对象显示消息；普通对象显示类名与属性（学生看得懂）
+                if let Some((_, msg)) = fields.iter()
+                    .find(|(k, _)| k == "__message") {
+                    msg.display()
+                } else if fields.is_empty() {
+                    format!("<{class} 对象>")
+                } else {
+                    format!("<{class} {}>", fields.iter()
+                        .map(|(k, v)| format!("{k}={}", v.display()))
+                        .collect::<Vec<_>>().join(", "))
+                }
+            }
+        }
+    }
+    /// 对象属性读取（实例属性优先）
+    fn field(&self, name: &str) -> Option<Value> {
+        match self {
+            Value::Object(_, fields) => fields.iter()
+                .find(|(k, _)| k == name).map(|(_, v)| v.clone()),
+            _ => None,
+        }
+    }
+    /// 对象属性写入（已有覆盖、没有新增，保持插入顺序）
+    fn set_field(&mut self, name: &str, value: Value) -> Result<(), String> {
+        match self {
+            Value::Object(_, fields) => {
+                if let Some(slot) = fields.iter_mut()
+                    .find(|(k, _)| k == name) {
+                    slot.1 = value;
+                } else {
+                    fields.push((name.to_string(), value));
+                }
+                Ok(())
+            }
+            _ => Err(format!("{} 不是对象，不能设置属性 {name}",
+                             self.display())),
         }
     }
 }
@@ -151,6 +197,12 @@ impl Block {
                     self.right_text)
         } else if self.kind == "py_none" {
             "None".into()
+        } else if self.kind == "attr_get" {
+            let base = self.input.as_ref().map(|e| e.expr_text())
+                .unwrap_or_else(|| self.left_text.clone());
+            format!("{base}.{}", self.value)
+        } else if self.kind == "py_call" {
+            format!("{}({})", self.value, self.left_text)
         } else if self.kind == "py_walrus" {
             format!("{} := {}", self.var(), self.value)
         } else if self.kind == "py_map" {
@@ -185,7 +237,8 @@ impl Block {
         }
         match self.kind.as_str() {
             "repeat" | "if" | "if_else" | "elif" | "while" | "repeat_until" | "for_each"
-            | "module_def" | "py_try" | "py_with" => Shape::CBlock,
+            | "module_def" | "class_def" | "method_def"
+            | "py_try" | "py_with" => Shape::CBlock,
             "math_number" | "var_get" | "compare" | "ultrasonic" | "line_sensor"
             | "light_sensor" | "button_sensor" | "logic_and" | "logic_or"
             | "logic_op" | "logic_not" | "logic_true" | "logic_false" | "logic_bool"
@@ -198,7 +251,8 @@ impl Block {
             | "module_call_expr" | "list_slice" | "list_comp" | "enumerate"
             | "py_convert" | "py_builtin" | "py_method" | "py_ternary"
             | "py_zip" | "py_range" | "dict_create" | "dict_comp" | "tuple_create"
-            | "py_none" | "py_walrus" | "py_map" | "py_open"
+            | "py_none" | "py_walrus" | "py_map" | "py_open" | "attr_get"
+            | "py_call"
                 => Shape::Expr,
             _ => Shape::Statement,
         }
@@ -222,7 +276,8 @@ impl Block {
     /// 定义仍是 C 形带腔（腔内装打包积木），但独立成链、不参与普通吸附；
     /// is_hat 只认程序开始，避免定义被当入口执行/生成 HatNext 目标。
     fn is_hat_shape(&self) -> bool {
-        matches!(self.kind.as_str(), "program_start" | "module_def")
+        matches!(self.kind.as_str(), "program_start" | "module_def"
+            | "class_def" | "method_def")
     }
     /// 双槽表达式：左框 | 运算符 | 右框（比较/逻辑与或/四则运算共用布局）
     fn is_binary_expr(&self) -> bool {
@@ -344,7 +399,11 @@ impl Block {
             "var_change" => format!("{} 增加", self.var()),
             "var_get" => format!("变量 {}", self.var()),
             "module_def" => format!("定义 {}", self.var()),
+            "class_def" => format!("类 {}", self.var()),
+            "method_def" => format!("方法 {}", self.var()),
             "module_call" => format!("调用 {}", self.var()),
+            "method_call" => format!("{}.{}", self.left_text, self.var()),
+            "attr_set" => format!("设 {}.{} 为", self.left_text, self.var()),
             "list_set" => format!("设 {}[{}] 为", self.left_text, self.value),
             "py_unpack" => format!("解包 {} 为", self.left_text),
             "list_method" => format!("{}.{}()", self.left_text, self.value),
@@ -550,6 +609,15 @@ impl Block {
             "logic_bool" => if self.value.trim() == "假" {
                 "False".into()
             } else { "True".into() },
+            "py_call" => format!("{}({})", self.value.trim(),
+                                 self.left_text.trim()),
+            "attr_get" => {
+                let base = match &self.input {
+                    Some(e) => e.expr_code(),
+                    None => self.left_text.trim().to_string(),
+                };
+                format!("{base}.{}", self.value.trim())
+            }
             _ if self.is_unary_expr() => {
                 let inner = match &self.input {
                     Some(e) => e.expr_code(),
@@ -777,8 +845,17 @@ impl Block {
                 out += &format!("{pad}with {}:\n", self.value.trim());
                 out += &self.body_code(indent);
             }
-            "module_def" => {
+            "module_def" | "method_def" => {
                 out += &format!("{pad}def {}({}):\n", self.var(), self.value.trim());
+                out += &self.body_code(indent);
+            }
+            "class_def" => {
+                let bases = self.value.trim();
+                if bases.is_empty() {
+                    out += &format!("{pad}class {}:\n", self.var());
+                } else {
+                    out += &format!("{pad}class {}({bases}):\n", self.var());
+                }
                 out += &self.body_code(indent);
             }
             _ => {
@@ -799,6 +876,16 @@ impl Block {
                             Some(e) => e.expr_code(),
                             None => self.value.trim().to_string(),
                         }),
+                    "method_call" => format!("{}.{}({})",
+                        self.left_text.trim(), self.var(),
+                        match &self.input {
+                            Some(e) => e.expr_code(),
+                            None => self.value.trim().to_string(),
+                        }),
+                    "py_call" => format!("{}({})", self.value.trim(),
+                                         self.left_text.trim()),
+                    "attr_set" => format!("{}.{} = {p}",
+                        self.left_text.trim(), self.var()),
                     "return" => format!("return {p}"),
                     "comment" => {
                         let v = self.value.trim();
@@ -813,13 +900,26 @@ impl Block {
                     "list_set" => format!("{}[{}] = {p}",
                         self.left_text.trim(), self.value.trim()),
                     "py_unpack" => format!("{} = {p}", self.left_text.trim()),
-                    "list_method" => if self.input.is_some() {
-                        format!("{}.{}({p})", self.left_text.trim(),
-                                self.value.trim())
-                    } else {
-                        format!("{}.{}()", self.left_text.trim(),
-                                self.value.trim())
-                    },
+                    "list_method" => {
+                        // insert(下标, 值)/setdefault(键, 值)：首参在 right_text
+                        if matches!(self.value.trim(),
+                                    "insert" | "setdefault")
+                            && !self.right_text.trim().is_empty() {
+                            format!("{}.{}({}, {p})",
+                                self.left_text.trim(), self.value.trim(),
+                                self.right_text.trim())
+                        } else if self.value.trim() == "sort"
+                            && self.right_text.contains("reverse") {
+                            format!("{}.sort({})", self.left_text.trim(),
+                                    self.right_text.trim())
+                        } else if self.input.is_some() {
+                            format!("{}.{}({p})", self.left_text.trim(),
+                                    self.value.trim())
+                        } else {
+                            format!("{}.{}()", self.left_text.trim(),
+                                    self.value.trim())
+                        }
+                    }
                     "list_append" => format!("{}.append({p})",
                         if self.left_text.trim().is_empty() { "None" }
                         else { self.left_text.trim() }),
@@ -1159,7 +1259,16 @@ impl Block {
                 }
             }
             "list_len" => {
-                match self.eval_operand(vars, out, modules, depth)? {
+                let operand = self.eval_operand(vars, out, modules, depth)?;
+                if let Value::Object(class, _) = &operand {
+                    if find_method(class, "__len__", modules, 0).is_some() {
+                        let (ret, _) = call_method(
+                            operand.clone(), class, "__len__",
+                            Vec::new(), vars, out, modules, depth)?;
+                        return Ok(ret);
+                    }
+                }
+                match operand {
                     Value::List(items) | Value::Tuple(items)
                     | Value::Set(items) =>
                         Ok(Value::Num(items.len() as f64)),
@@ -1481,6 +1590,7 @@ impl Block {
                             Value::Tuple(_) => "tuple",
                             Value::Set(_) => "set",
                             Value::Dict(_) => "dict",
+                            Value::Object(class, _) => class.as_str(),
                             Value::None => "NoneType",
                         }))),
                     "repr" => Ok(Value::Str(match &v {
@@ -1505,7 +1615,13 @@ impl Block {
                             "tuple" => matches!(&v, Value::Tuple(_)),
                             "set" => matches!(&v, Value::Set(_)),
                             "dict" => matches!(&v, Value::Dict(_)),
-                            _ => false,
+                            "object" => true,
+                            other => match &v {
+                                Value::Object(class, _) =>
+                                    is_instance_of(class, other,
+                                                   modules, 0),
+                                _ => false,
+                            },
                         });
                         Ok(Value::Bool(hit))
                     }
@@ -1611,8 +1727,563 @@ impl Block {
                     _ => Err(format!("内置函数 {} 暂不支持", self.value)),
                 }
             }
-            "py_method" => {
+            // 通用内置函数：id/deepcopy/getattr/divmod/pow/iter/next/
+            // eval/exec/dir/vars/globals/callable/hash/ascii/bytearray/
+            // bytes/complex/frozenset/slice/memoryview/issubclass 等
+            "py_call" => {
+                let fname = self.value.trim().to_string();
+                let arg_texts = split_args(&self.left_text);
+                let mut eval_arg = |i: usize,
+                                    vars: &mut HashMap<String, Value>,
+                                    out: &mut Vec<String>|
+                    -> Result<Value, String> {
+                    py_expr(arg_texts[i].trim(), 0)?
+                        .eval_expr(vars, out, modules, depth)
+                };
+                let need = |lo: usize, hi: usize|
+                    -> Result<(), String> {
+                    if arg_texts.len() >= lo && arg_texts.len() <= hi {
+                        Ok(())
+                    } else {
+                        Err(format!("{fname} 需要 {lo}~{hi} 个参数，实际 {} 个",
+                                    arg_texts.len()))
+                    }
+                };
+                match fname.as_str() {
+                    "id" => {
+                        need(1, 1)?;
+                        // 变量/路径按名字稳定编号（同一变量多次 id 相同），
+                        // 字面量按内容编号
+                        let key = arg_texts[0].trim().to_string();
+                        let seed = if py_is_ident(&key)
+                            || key.contains('.') || key.contains('[') {
+                            format!("var:{key}")
+                        } else {
+                            format!("val:{}", eval_arg(0, vars, out)?
+                                .display())
+                        };
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::
+                            DefaultHasher::new();
+                        seed.hash(&mut h);
+                        Ok(Value::Num((h.finish() % 1_000_000_000)
+                                      as f64))
+                    }
+                    "hash" => {
+                        need(1, 1)?;
+                        let v = eval_arg(0, vars, out)?;
+                        if matches!(v, Value::List(_) | Value::Dict(_)
+                                    | Value::Set(_)) {
+                            return Err("unhashable type：列表/字典/集合不能 hash".into());
+                        }
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::
+                            DefaultHasher::new();
+                        v.display().hash(&mut h);
+                        Ok(Value::Num((h.finish() % 1_000_000_000)
+                                      as f64))
+                    }
+                    // deepcopy/copy：Value 本身深克隆，改副本不影响原值
+                    "deepcopy" | "deep_copy" | "copy"
+                    | "copy.deepcopy" | "copy.copy" => {
+                        need(1, 1)?;
+                        Ok(eval_arg(0, vars, out)?.clone())
+                    }
+                    "getattr" => {
+                        need(2, 3)?;
+                        let obj = eval_arg(0, vars, out)?;
+                        let attr = eval_arg(1, vars, out)?.display();
+                        match obj.field(&attr) {
+                            Some(v) => Ok(v),
+                            None => {
+                                if let Value::Object(class, _) = &obj {
+                                    if let Some(v) = class_attr_value(
+                                        class, &attr, vars, out,
+                                        modules, depth) {
+                                        return Ok(v);
+                                    }
+                                }
+                                if arg_texts.len() == 3 {
+                                    eval_arg(2, vars, out)
+                                } else {
+                                    Err(format!("对象没有属性 {attr}"))
+                                }
+                            }
+                        }
+                    }
+                    "hasattr" => {
+                        need(2, 2)?;
+                        let obj = eval_arg(0, vars, out)?;
+                        let attr = eval_arg(1, vars, out)?.display();
+                        let hit = obj.field(&attr).is_some()
+                            || match &obj {
+                                Value::Object(class, _) =>
+                                    class_attr_value(class, &attr, vars,
+                                        out, modules, depth).is_some()
+                                    || find_method(class, &attr,
+                                        modules, 0).is_some(),
+                                _ => false,
+                            };
+                        Ok(Value::Bool(hit))
+                    }
+                    "setattr" => {
+                        need(3, 3)?;
+                        let attr = eval_arg(1, vars, out)?.display();
+                        let v = eval_arg(2, vars, out)?;
+                        py_assign_path(
+                            &format!("{}.{attr}",
+                                     arg_texts[0].trim()),
+                            v, vars, out, modules, depth)?;
+                        Ok(Value::None)
+                    }
+                    "delattr" => {
+                        need(2, 2)?;
+                        let attr = eval_arg(1, vars, out)?.display();
+                        let (root, segs) = py_path_segments(
+                            arg_texts[0].trim(), vars, out, modules,
+                            depth)?;
+                        match py_container_mut(vars, &root, &segs)? {
+                            Value::Object(_, fields) => {
+                                fields.retain(|(k, _)| k != &attr);
+                                Ok(Value::None)
+                            }
+                            _ => Err("delattr 需要对象".into()),
+                        }
+                    }
+                    "callable" => {
+                        need(1, 1)?;
+                        let name = arg_texts[0].trim();
+                        if py_is_ident(name) {
+                            return Ok(Value::Bool(
+                                modules.contains_key(name)
+                                || modules.contains_key(
+                                    &format!("class:{name}"))
+                                || is_builtin_name(name)
+                                || matches!(vars.get(name),
+                                    Some(Value::Object(c, _))
+                                    if find_method(c, "__call__",
+                                        modules, 0).is_some())));
+                        }
+                        let v = eval_arg(0, vars, out)?;
+                        Ok(Value::Bool(match &v {
+                            Value::Object(c, _) => find_method(
+                                c, "__call__", modules, 0).is_some(),
+                            _ => false,
+                        }))
+                    }
+                    "dir" => {
+                        need(0, 1)?;
+                        if arg_texts.is_empty() {
+                            let mut names: Vec<Value> = vars.keys()
+                                .filter(|k| !k.starts_with("__"))
+                                .map(|k| Value::Str(k.clone()))
+                                .collect();
+                            names.sort_by(|a, b|
+                                a.display().cmp(&b.display()));
+                            return Ok(Value::List(names));
+                        }
+                        let obj = eval_arg(0, vars, out)?;
+                        let mut names: Vec<String> = Vec::new();
+                        if let Value::Object(class, fields) = &obj {
+                            names.extend(fields.iter()
+                                .map(|(k, _)| k.clone()));
+                            let mut cls = vec![class.clone()];
+                            cls.extend(class_bases(class, modules));
+                            for c in cls {
+                                for key in modules.keys() {
+                                    if let Some(m) = key.strip_prefix(
+                                        &format!("{c}.")) {
+                                        names.push(m.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        names.sort();
+                        names.dedup();
+                        Ok(Value::List(names.into_iter()
+                            .map(Value::Str).collect()))
+                    }
+                    "vars" | "globals" | "locals" => {
+                        need(0, 1)?;
+                        if fname == "vars" && arg_texts.len() == 1 {
+                            let obj = eval_arg(0, vars, out)?;
+                            return match obj {
+                                Value::Object(_, fields) => Ok(
+                                    Value::Dict(fields.into_iter()
+                                        .map(|(k, v)|
+                                            (Value::Str(k), v))
+                                        .collect())),
+                                _ => Err("vars 需要对象".into()),
+                            };
+                        }
+                        let mut pairs: Vec<(Value, Value)> = vars.iter()
+                            .filter(|(k, _)| !k.starts_with("__"))
+                            .map(|(k, v)|
+                                (Value::Str(k.clone()), v.clone()))
+                            .collect();
+                        pairs.sort_by(|a, b|
+                            a.0.display().cmp(&b.0.display()));
+                        Ok(Value::Dict(pairs))
+                    }
+                    "divmod" => {
+                        need(2, 2)?;
+                        let a = eval_arg(0, vars, out)?.as_num()
+                            .ok_or("divmod 操作数不是数值")?;
+                        let b = eval_arg(1, vars, out)?.as_num()
+                            .ok_or("divmod 操作数不是数值")?;
+                        if b == 0.0 {
+                            return Err("divmod 除数不能为 0".into());
+                        }
+                        Ok(Value::Tuple(vec![
+                            Value::Num((a / b).floor()),
+                            Value::Num(a - (a / b).floor() * b)]))
+                    }
+                    "pow" => {
+                        need(2, 3)?;
+                        let a = eval_arg(0, vars, out)?.as_num()
+                            .ok_or("pow 操作数不是数值")?;
+                        let b = eval_arg(1, vars, out)?.as_num()
+                            .ok_or("pow 操作数不是数值")?;
+                        let r = a.powf(b);
+                        if arg_texts.len() == 3 {
+                            let m = eval_arg(2, vars, out)?.as_num()
+                                .ok_or("pow 模数不是数值")?;
+                            if m == 0.0 {
+                                return Err("pow 模数不能为 0".into());
+                            }
+                            Ok(Value::Num(r % m))
+                        } else {
+                            Ok(Value::Num(r))
+                        }
+                    }
+                    "ascii" => {
+                        need(1, 1)?;
+                        let v = eval_arg(0, vars, out)?;
+                        let text = match &v {
+                            Value::Str(t) => format!("'{t}'"),
+                            _ => v.display(),
+                        };
+                        Ok(Value::Str(text.chars().map(|c|
+                            if c.is_ascii() { c.to_string() }
+                            else { format!("\\u{:04x}", c as u32) })
+                            .collect()))
+                    }
+                    "bytearray" | "bytes" | "memoryview" => {
+                        need(0, 2)?;
+                        if arg_texts.is_empty() {
+                            return Ok(Value::List(Vec::new()));
+                        }
+                        match eval_arg(0, vars, out)? {
+                            Value::Str(t) => Ok(Value::List(
+                                t.bytes().map(|b|
+                                    Value::Num(b as f64)).collect())),
+                            Value::Num(n) => Ok(Value::List(
+                                vec![Value::Num(0.0);
+                                     (n as usize).min(10000)])),
+                            v => Ok(Value::List(py_iter_items(v)?)),
+                        }
+                    }
+                    "complex" => {
+                        need(0, 2)?;
+                        let (re, im) = if arg_texts.is_empty() {
+                            (0.0, 0.0)
+                        } else if arg_texts.len() == 1 {
+                            match eval_arg(0, vars, out)? {
+                                Value::Num(n) => (n, 0.0),
+                                Value::Str(t) => {
+                                    let t = t.trim().trim_end_matches('j');
+                                    match t.split_once('+') {
+                                        Some((a, b)) => (
+                                            a.trim().parse().unwrap_or(0.0),
+                                            b.trim().parse().unwrap_or(0.0)),
+                                        None => (t.parse().unwrap_or(0.0),
+                                                 0.0),
+                                    }
+                                }
+                                _ => return Err(
+                                    "complex 参数不合法".into()),
+                            }
+                        } else {
+                            (eval_arg(0, vars, out)?.as_num()
+                                .ok_or("complex 实部不是数值")?,
+                             eval_arg(1, vars, out)?.as_num()
+                                .ok_or("complex 虚部不是数值")?)
+                        };
+                        Ok(Value::Object("complex".into(), vec![
+                            ("real".into(), Value::Num(re)),
+                            ("imag".into(), Value::Num(im))]))
+                    }
+                    "frozenset" => {
+                        need(0, 1)?;
+                        if arg_texts.is_empty() {
+                            return Ok(Value::Set(Vec::new()));
+                        }
+                        let mut uniq: Vec<Value> = Vec::new();
+                        for it in py_iter_items(
+                            eval_arg(0, vars, out)?)? {
+                            if !uniq.contains(&it) { uniq.push(it); }
+                        }
+                        Ok(Value::Set(uniq))
+                    }
+                    "slice" => {
+                        need(1, 3)?;
+                        let mut parts = Vec::new();
+                        for i in 0..arg_texts.len() {
+                            parts.push(eval_arg(i, vars, out)?);
+                        }
+                        Ok(Value::Tuple(parts))
+                    }
+                    "iter" => {
+                        need(1, 1)?;
+                        let items = py_iter_items(
+                            eval_arg(0, vars, out)?)?;
+                        Ok(Value::Object("__iterator".into(), vec![
+                            ("items".into(), Value::List(items)),
+                            ("index".into(), Value::Num(0.0))]))
+                    }
+                    "next" => {
+                        need(1, 2)?;
+                        let it = eval_arg(0, vars, out)?;
+                        let (items, index) = match &it {
+                            Value::Object(c, _) if c == "__iterator" => (
+                                it.field("items").unwrap_or(
+                                    Value::List(Vec::new())),
+                                it.field("index")
+                                    .and_then(|v| v.as_num())
+                                    .unwrap_or(0.0) as usize),
+                            _ => return Err(
+                                "next 需要 iter() 得到的迭代器".into()),
+                        };
+                        let list = py_iter_items(items)?;
+                        if index >= list.len() {
+                            if arg_texts.len() == 2 {
+                                return eval_arg(1, vars, out);
+                            }
+                            return Err("StopIteration：迭代器已取完"
+                                .into());
+                        }
+                        let value = list[index].clone();
+                        // 写回推进后的迭代器（变量路径时）
+                        let mut new_it = it.clone();
+                        let _ = new_it.set_field("index",
+                            Value::Num((index + 1) as f64));
+                        let _ = py_assign_path(
+                            arg_texts[0].trim(), new_it, vars, out,
+                            modules, depth);
+                        Ok(value)
+                    }
+                    "eval" => {
+                        need(1, 1)?;
+                        let code = eval_arg(0, vars, out)?.display();
+                        py_expr(code.trim(), 0)?
+                            .eval_expr(vars, out, modules, depth)
+                    }
+                    "exec" => {
+                        need(1, 1)?;
+                        let code = eval_arg(0, vars, out)?.display();
+                        let (chain, _, _) =
+                            parse_python_to_blocks(&code)?;
+                        let mut merged = modules.clone();
+                        collect_modules(&chain, &mut merged);
+                        chain.run(vars, out, &merged, depth, 0, 0);
+                        Ok(Value::None)
+                    }
+                    "compile" => {
+                        need(1, 3)?;
+                        eval_arg(0, vars, out)
+                    }
+                    "help" => {
+                        need(0, 1)?;
+                        Ok(Value::Str(
+                            "积木试运行内置函数：print/len/range/abs/round/\
+                             int/float/str/list/dict/set/tuple/sum/min/max/\
+                             sorted/reversed/enumerate/zip/map/filter/id/\
+                             deepcopy/getattr/setattr/hasattr/divmod/pow/\
+                             iter/next/eval/exec/dir/vars/callable/hash/\
+                             ascii/bytearray/bytes/complex/frozenset/\
+                             slice/isinstance/type/repr/format/chr/ord/\
+                             bin/hex/oct/input/open".into()))
+                    }
+                    "breakpoint" => Ok(Value::None),
+                    "issubclass" => {
+                        need(2, 2)?;
+                        let a = arg_texts[0].trim();
+                        let b = arg_texts[1].trim()
+                            .trim_matches(|c| c == '(' || c == ')');
+                        Ok(Value::Bool(b.split(',').any(|t|
+                            is_instance_of(a, t.trim(), modules, 0))))
+                    }
+                    "staticmethod" | "classmethod" | "property" => {
+                        need(1, 1)?;
+                        let name = arg_texts[0].trim();
+                        if py_is_ident(name) {
+                            Ok(Value::Str(name.to_string()))
+                        } else {
+                            eval_arg(0, vars, out)
+                        }
+                    }
+                    "print" => {
+                        let mut parts = Vec::new();
+                        for i in 0..arg_texts.len() {
+                            parts.push(eval_arg(i, vars, out)?
+                                .display());
+                        }
+                        out.push(parts.join(" "));
+                        Ok(Value::None)
+                    }
+                    "object" => {
+                        need(0, 0)?;
+                        Ok(Value::Object("object".into(), Vec::new()))
+                    }
+                    "__import__" => {
+                        need(1, 1)?;
+                        let name = eval_arg(0, vars, out)?.display();
+                        if py_is_common_module(
+                            name.split('.').next().unwrap_or("")) {
+                            Ok(Value::Object(
+                                format!("module:{name}"), Vec::new()))
+                        } else {
+                            Err(format!("模块 {name} 暂不支持导入"))
+                        }
+                    }
+                    "aiter" | "anext" => Err(format!(
+                        "{fname} 是异步内置，试运行暂不支持")),
+                    _ => Err(format!("内置函数 {fname} 暂不支持")),
+                }
+            }
+            "attr_get" => {
+                let attr = self.value.trim().to_string();
+                // 类名.属性：类属性（实例不存在时）
+                let base_text = self.left_text.trim().to_string();
+                if py_is_ident(&base_text)
+                    && modules.contains_key(&format!("class:{base_text}"))
+                    && !vars.contains_key(&base_text) {
+                    return class_attr_value(&base_text, &attr, vars, out,
+                                            modules, depth)
+                        .ok_or_else(|| format!(
+                            "类 {base_text} 没有属性 {attr}"));
+                }
                 let base = self.eval_operand(vars, out, modules, depth)?;
+                match &base {
+                    Value::Object(class, _) => {
+                        if let Some(v) = base.field(&attr) {
+                            Ok(v)
+                        } else if let Some(v) = class_attr_value(
+                            class, &attr, vars, out, modules, depth) {
+                            Ok(v)
+                        } else {
+                            Err(format!("对象 {class} 没有属性 {attr}"))
+                        }
+                    }
+                    Value::Dict(pairs) => pairs.iter()
+                        .find(|(k, _)| k.display() == attr)
+                        .map(|(_, v)| v.clone())
+                        .ok_or_else(|| format!("字典没有键 {attr}")),
+                    _ => Err(format!("{} 没有属性 {attr}",
+                                     base.display())),
+                }
+            }
+            "py_method" => {
+                // super().方法(args)：调父类方法，self 写回当前 self 变量
+                if self.left_text.trim() == "super()" {
+                    let cur_class = vars.get("__current_class")
+                        .map(|v| v.display()).unwrap_or_default();
+                    let self_name = vars.get("__current_self")
+                        .map(|v| v.display())
+                        .unwrap_or_else(|| "self".into());
+                    let obj = vars.get(&self_name).cloned()
+                        .ok_or_else(|| "super() 只能在方法里用"
+                            .to_string())?;
+                    let parent = class_bases(&cur_class, modules)
+                        .into_iter().next()
+                        .ok_or_else(|| format!(
+                            "类 {cur_class} 没有父类，不能用 super()"))?;
+                    let mut margs: Vec<(Option<String>, Value)> =
+                        Vec::new();
+                    for part in split_args(&self.right_text) {
+                        let (kw, text) = match py_find_assign(&part, "=") {
+                            Some(i) if py_is_ident(part[..i].trim()) =>
+                                (Some(part[..i].trim().to_string()),
+                                 part[i + 1..].trim().to_string()),
+                            _ => (None, part.clone()),
+                        };
+                        margs.push((kw, py_expr(&text, 0)?
+                            .eval_expr(vars, out, modules, depth)?));
+                    }
+                    let (ret, new_obj) = call_method(
+                        obj, &parent, self.value.trim(), margs,
+                        vars, out, modules, depth)?;
+                    vars.insert(self_name, new_obj);
+                    return Ok(ret);
+                }
+                // 类名.方法(args)：静态/类方法，或显式传 self
+                let base_text = self.left_text.trim().to_string();
+                if py_is_ident(&base_text)
+                    && modules.contains_key(&format!("class:{base_text}"))
+                    && !vars.contains_key(&base_text)
+                    && find_method(&base_text, self.value.trim(),
+                                   modules, 0).is_some() {
+                    let mut margs: Vec<(Option<String>, Value)> =
+                        Vec::new();
+                    for part in split_args(&self.right_text) {
+                        let (kw, text) = match py_find_assign(&part, "=") {
+                            Some(i) if py_is_ident(part[..i].trim()) =>
+                                (Some(part[..i].trim().to_string()),
+                                 part[i + 1..].trim().to_string()),
+                            _ => (None, part.clone()),
+                        };
+                        margs.push((kw, py_expr(&text, 0)?
+                            .eval_expr(vars, out, modules, depth)?));
+                    }
+                    // 首参是实例则按实例方法调，否则静态方法
+                    if let Some((None, Value::Object(class, _))) =
+                        margs.first().cloned() {
+                        let obj = margs.remove(0).1;
+                        let (ret, new_obj) = call_method(
+                            obj, &class, self.value.trim(), margs,
+                            vars, out, modules, depth)?;
+                        let _ = new_obj;
+                        return Ok(ret);
+                    }
+                    let dummy = Value::Object(base_text.clone(),
+                                              Vec::new());
+                    // 静态方法首参非 self 不绑实例；类方法 cls 绑占位对象
+                    let (ret, _) = call_method(
+                        dummy, &base_text, self.value.trim(), margs,
+                        vars, out, modules, depth)?;
+                    return Ok(ret);
+                }
+                let base = self.eval_operand(vars, out, modules, depth)?;
+                // 对象方法：obj.方法(args)，修改后的 self 写回原路径
+                if let Value::Object(class, _) = &base {
+                    let class = class.clone();
+                    if find_method(&class, self.value.trim(),
+                                   modules, 0).is_some() {
+                        let mut margs: Vec<(Option<String>, Value)> =
+                            Vec::new();
+                        for part in split_args(&self.right_text) {
+                            let (kw, text) =
+                                match py_find_assign(&part, "=") {
+                                    Some(i) if py_is_ident(
+                                        part[..i].trim()) =>
+                                        (Some(part[..i].trim()
+                                            .to_string()),
+                                         part[i + 1..].trim()
+                                            .to_string()),
+                                    _ => (None, part.clone()),
+                                };
+                            margs.push((kw, py_expr(&text, 0)?
+                                .eval_expr(vars, out, modules, depth)?));
+                        }
+                        let (ret, new_obj) = call_method(
+                            base, &class, self.value.trim(), margs,
+                            vars, out, modules, depth)?;
+                        // 写回：base 是变量/属性/下标路径时真更新原对象
+                        let _ = py_assign_path(&base_text, new_obj, vars,
+                                               out, modules, depth);
+                        return Ok(ret);
+                    }
+                }
                 if self.value.trim() == "format" {
                     let mut positional = Vec::new();
                     let mut named: Vec<(String, Value)> = Vec::new();
@@ -1632,8 +2303,30 @@ impl Block {
                 }
                 let mut args = Vec::new();
                 for part in split_args(&self.right_text) {
+                    // sort(reverse=True) 表达式形式
+                    if self.value.trim() == "sort"
+                        && part.trim().starts_with("reverse=") {
+                        args.push(Value::Bool(
+                            part.trim().ends_with("True")));
+                        continue;
+                    }
                     args.push(py_expr(&part, 0)?
                         .eval_expr(vars, out, modules, depth)?);
+                }
+                // 修改型方法表达式形式：x.append(v)/self.items.append((1,2))/
+                // a[0].append(v)/嵌套 append， 按路径真改原容器，返回 None
+                // （pop/setdefault 返回取出的值，与 Python 一致）
+                if matches!(self.value.trim(), "append" | "extend"
+                    | "insert" | "remove" | "pop" | "clear" | "sort"
+                    | "reverse" | "add" | "discard" | "update"
+                    | "setdefault") {
+                    if let Ok((root, segs)) = py_path_segments(
+                        &base_text, vars, out, modules, depth) {
+                        let container =
+                            py_container_mut(vars, &root, &segs)?;
+                        return py_container_method(
+                            self.value.trim(), container, args);
+                    }
                 }
                 py_method_eval(&self.value, base, args)
             }
@@ -2023,7 +2716,78 @@ impl Block {
                     }
                 }
             }
-            "module_def" => Flow::Normal, // 定义不执行，调用时才跑 body
+            "py_call" => {
+                // 内置函数作语句：真求值，返回值丢弃
+                if let Err(e) = self.eval_expr(vars, out, modules, depth) {
+                    out.push(format!("错误：{e}"));
+                }
+                Flow::Normal
+            }
+            "module_def" | "method_def" => Flow::Normal,
+            // 类定义：类属性求值存档（实例化时作初始字段），方法不执行
+            "class_def" => {
+                let mut cur = self.body.as_deref();
+                while let Some(b) = cur {
+                    if b.kind == "var_set" {
+                        match b.eval_param(vars, out, modules, depth) {
+                            Ok(v) => {
+                                vars.insert(format!(
+                                    "__classattr_{}_{}",
+                                    self.var(), b.var()), v);
+                            }
+                            Err(e) => out.push(format!(
+                                "错误：{e}（类 {} 属性 {}）",
+                                self.var(), b.var())),
+                        }
+                    } else if !matches!(b.kind.as_str(),
+                        "method_def" | "comment" | "class_def") {
+                        let mut single = b.clone();
+                        single.next = None;
+                        single.run(vars, out, modules, depth,
+                                   loop_depth, fn_depth);
+                    }
+                    cur = b.next.as_deref();
+                }
+                Flow::Normal
+            }
+            // 属性赋值 obj.x = v / self.x = v / Class.x = v
+            "attr_set" => {
+                match self.eval_param(vars, out, modules, depth) {
+                    Ok(v) => {
+                        let base = self.left_text.trim().to_string();
+                        if py_is_ident(&base)
+                            && modules.contains_key(
+                                &format!("class:{base}"))
+                            && !vars.contains_key(&base) {
+                            vars.insert(format!(
+                                "__classattr_{base}_{}", self.var()), v);
+                        } else if let Err(e) = py_assign_path(
+                            &format!("{base}.{}", self.var()), v,
+                            vars, out, modules, depth) {
+                            out.push(format!("错误：{e}（属性赋值）"));
+                        }
+                    }
+                    Err(e) => out.push(format!("错误：{e}（属性赋值）")),
+                }
+                Flow::Normal
+            }
+            // 方法调用语句 obj.方法(args) / super().方法(args)：
+            // 走表达式求值（含 self 写回），返回值丢弃
+            "method_call" => {
+                let mut expr = Block::new("py_method", self.var(),
+                                          self.colour, self.var());
+                expr.left_text = self.left_text.clone();
+                expr.right_text = match &self.input {
+                    Some(e) => e.expr_code(),
+                    None => self.value.clone(),
+                };
+                expr.input = py_expr(self.left_text.trim(), 0).ok()
+                    .map(Box::new);
+                if let Err(e) = expr.eval_expr(vars, out, modules, depth) {
+                    out.push(format!("错误：{e}"));
+                }
+                Flow::Normal
+            }
             "module_call" => {
                 match self.eval_call_args(vars, out, modules, depth) {
                     Ok(args) => {
@@ -2042,18 +2806,31 @@ impl Block {
                 }
             }
             "list_append" => {
+                // 向【列表】添加【元素】：列表可为变量/self.items/
+                // a[0]/obj.tags 等路径，元素可为元组/嵌套列表/调用结果
                 let name = self.left_text.trim().to_string();
                 if name.is_empty() {
                     out.push("错误：空值：列表名未填写".into());
                 } else {
                     match self.eval_param(vars, out, modules, depth) {
-                        Ok(item) => match vars.get_mut(&name) {
-                            Some(Value::List(items)) => items.push(item),
-                            Some(_) => out.push(format!(
-                                "错误：{name} 不是列表，不能添加")),
-                            None => out.push(format!(
-                                "错误：空值：列表 {name} 未创建")),
-                        },
+                        Ok(item) => {
+                            let path = py_path_segments(
+                                &name, vars, out, modules, depth);
+                            match path {
+                                Ok((root, segs)) =>
+                                    match py_container_mut(
+                                        vars, &root, &segs) {
+                                        Ok(Value::List(items)) =>
+                                            items.push(item),
+                                        Ok(_) => out.push(format!(
+                                            "错误：{name} 不是列表，不能添加")),
+                                        Err(e) => out.push(format!(
+                                            "错误：{e}（添加元素）")),
+                                    },
+                                Err(e) => out.push(format!(
+                                    "错误：{e}（添加元素）")),
+                            }
+                        }
                         Err(e) => out.push(format!("错误：{e}（添加元素）")),
                     }
                 }
@@ -2164,6 +2941,29 @@ impl Block {
                     if vars.remove(target).is_none() {
                         out.push(format!("错误：变量 {target} 不存在，无法删除"));
                     }
+                } else if target.contains('.')
+                    && !target.contains('[') {
+                    // del obj.attr：按路径删对象字段
+                    let (base, attr) = target.rsplit_once('.').unwrap();
+                    let path = py_path_segments(
+                        base.trim(), vars, out, modules, depth);
+                    match path {
+                        Ok((root, segs)) => match py_container_mut(
+                            vars, &root, &segs) {
+                            Ok(Value::Object(_, fields)) => {
+                                let before = fields.len();
+                                fields.retain(|(k, _)| k != attr.trim());
+                                if fields.len() == before {
+                                    out.push(format!(
+                                        "错误：属性 {} 不存在，无法删除",
+                                        attr.trim()));
+                                }
+                            }
+                            _ => out.push(format!(
+                                "错误：无法删除 {target}")),
+                        },
+                        Err(e) => out.push(format!("错误：{e}")),
+                    }
                 } else if let Some((base, inside)) = py_bracket_parts(target) {
                     let key = py_expr(inside, 0)
                         .and_then(|b| b.eval_expr(vars, out, modules, depth));
@@ -2207,13 +3007,20 @@ impl Block {
                             .ok_or_else(|| "空值：insert 下标不是数值".to_string()))
                         .map(|n| n as i64)
                 } else { Ok(0) };
+                // 容器路径：变量/self.items/a[0].tags 都按路径改原容器
+                let (root, segs) = py_path_segments(
+                    &name, vars, out, modules, depth)
+                    .unwrap_or_else(|_| (name.clone(), Vec::new()));
+                let mut handled = false;
                 // 文件 write/writelines/close、集合 add/discard/*_update、
                 // 字典 setdefault（变量类型分发）
                 match self.value.trim() {
                     "write" | "writelines" => {
-                        let path = vars.get(&name)
-                            .and_then(|v| py_file_path(v));
-                        match (path, arg) {
+                        let path = py_expr(&name, 0)
+                            .and_then(|b| b.eval_expr(
+                                vars, out, modules, depth))
+                            .ok().and_then(|v| py_file_path(&v));
+                        match (path, arg.clone()) {
                             (Some(path), Some(v)) => {
                                 let text = if self.value.trim() == "write" {
                                     v.display()
@@ -2231,11 +3038,11 @@ impl Block {
                             _ => out.push(format!(
                                 "错误：{name} 不是打开的文件，无法 write")),
                         }
-                        return Flow::Normal;
+                        handled = true;
                     }
-                    "close" => return Flow::Normal,
+                    "close" => { handled = true; }
                     "add" | "discard" => {
-                        match (arg, vars.get_mut(&name)) {
+                        match (arg.clone(), py_container_mut(vars, &root, &segs).ok()) {
                             (Some(v), Some(Value::Set(items))) => {
                                 if self.value.trim() == "add" {
                                     if !items.contains(&v) { items.push(v); }
@@ -2247,13 +3054,13 @@ impl Block {
                                 "错误：{name} 不是集合，无法 {}",
                                 self.value.trim())),
                         }
-                        return Flow::Normal;
+                        handled = true;
                     }
                     "intersection_update" | "difference_update"
                     | "symmetric_difference_update" => {
-                        let other = arg.and_then(|v|
+                        let other = arg.clone().and_then(|v|
                             py_iter_items(v).ok()).unwrap_or_default();
-                        if let Some(Value::Set(items)) = vars.get_mut(&name) {
+                        if let Some(Value::Set(items)) = py_container_mut(vars, &root, &segs).ok() {
                             match self.value.trim() {
                                 "intersection_update" =>
                                     items.retain(|x| other.contains(x)),
@@ -2272,13 +3079,13 @@ impl Block {
                         } else {
                             out.push(format!("错误：{name} 不是集合"));
                         }
-                        return Flow::Normal;
+                        handled = true;
                     }
                     "setdefault" => {
                         let key = py_expr(&self.right_text, 0)
                             .and_then(|b| b.eval_expr(
                                 vars, out, modules, depth));
-                        match (key, arg, vars.get_mut(&name)) {
+                        match (key, arg.clone(), py_container_mut(vars, &root, &segs).ok()) {
                             (Ok(k), Some(v), Some(Value::Dict(pairs))) => {
                                 if !pairs.iter().any(|(ek, _)| *ek == k) {
                                     pairs.push((k, v));
@@ -2287,12 +3094,12 @@ impl Block {
                             _ => out.push(format!(
                                 "错误：setdefault 需要字典 {name}")),
                         }
-                        return Flow::Normal;
+                        handled = true;
                     }
                     _ => {}
                 }
-                if self.value.trim() == "update" {
-                    match (arg, vars.get_mut(&name)) {
+                if !handled && self.value.trim() == "update" {
+                    match (arg.clone(), py_container_mut(vars, &root, &segs).ok()) {
                         (Some(Value::Dict(more)), Some(Value::Dict(pairs))) => {
                             for (k, v) in more {
                                 if let Some(slot) = pairs.iter_mut()
@@ -2313,9 +3120,9 @@ impl Block {
                         _ => out.push(format!(
                             "错误：update 需要字典/集合且 {name} 类型匹配")),
                     }
-                    return Flow::Normal;
+                    handled = true;
                 }
-                match vars.get_mut(&name) {
+                if !handled { match py_container_mut(vars, &root, &segs).ok() {
                     Some(Value::Set(items))
                         if matches!(self.value.trim(),
                             "clear" | "remove" | "pop") => {
@@ -2390,7 +3197,7 @@ impl Block {
                     },
                     _ => out.push(format!(
                         "错误：空值：列表 {name} 未创建或不是列表")),
-                }
+                } }
                 Flow::Normal
             }
             "py_unpack" => {
@@ -2512,7 +3319,23 @@ impl Block {
             }
             "text_print" => {
                 match self.eval_param(vars, out, modules, depth) {
-                    Ok(v) => out.push(v.display()),
+                    Ok(v) => {
+                        // print(obj) 走 __str__，没有再走 __repr__
+                        let shown = if let Value::Object(class, _) = &v {
+                            let m = ["__str__", "__repr__"].iter()
+                                .find(|m| find_method(
+                                    class, m, modules, 0).is_some());
+                            match m {
+                                Some(m) => call_method(
+                                    v.clone(), class, m, Vec::new(),
+                                    vars, out, modules, depth)
+                                    .map(|(r, _)| r.display())
+                                    .unwrap_or_else(|_| v.display()),
+                                None => v.display(),
+                            }
+                        } else { v.display() };
+                        out.push(shown);
+                    }
                     Err(e) => out.push(format!("错误：{e}（输出内容）")),
                 }
                 Flow::Normal
@@ -2633,6 +3456,7 @@ fn py_truthy(v: &Value) -> bool {
         Value::List(items) | Value::Tuple(items) | Value::Set(items) =>
             !items.is_empty(),
         Value::Dict(pairs) => !pairs.is_empty(),
+        Value::Object(_, _) => true,
         Value::None => false,
     }
 }
@@ -2970,6 +3794,143 @@ fn py_file_content(path: &str) -> String {
         .unwrap_or_default())
 }
 /// 常见方法试运行：列表/文本/字典方法
+
+/// 修改型容器方法（append/extend/insert/remove/pop/clear/sort/reverse/
+/// add/discard/update/setdefault）：直接改原容器，返回值同 Python
+fn py_container_method(name: &str, container: &mut Value,
+                       args: Vec<Value>) -> Result<Value, String> {
+    let need = |n: usize| -> Result<(), String> {
+        if args.len() == n { Ok(()) } else {
+            Err(format!(".{name}() 需要 {n} 个参数，实际 {} 个",
+                        args.len()))
+        }
+    };
+    match (name, &mut *container) {
+        ("append", Value::List(items)) => {
+            need(1)?; items.push(args[0].clone()); Ok(Value::None)
+        }
+        ("extend", Value::List(items)) => {
+            need(1)?;
+            items.extend(py_iter_items(args[0].clone())?);
+            Ok(Value::None)
+        }
+        ("insert", Value::List(items)) => {
+            need(2)?;
+            let idx = args[0].as_num()
+                .ok_or_else(|| "insert 下标不是数值".to_string())? as i64;
+            let i = if idx < 0 {
+                (idx + items.len() as i64).max(0) as usize
+            } else { (idx as usize).min(items.len()) };
+            items.insert(i, args[1].clone());
+            Ok(Value::None)
+        }
+        ("remove", Value::List(items)) => {
+            need(1)?;
+            match items.iter().position(|x| *x == args[0]) {
+                Some(i) => { items.remove(i); Ok(Value::None) }
+                None => Err("列表里没有这个元素，无法 remove".into()),
+            }
+        }
+        ("pop", Value::List(items)) => {
+            if args.len() > 1 {
+                return Err(".pop() 最多 1 个参数".into());
+            }
+            let idx = args.first().and_then(|a| a.as_num())
+                .map(|n| n as i64).unwrap_or(-1);
+            let i = if idx < 0 { idx + items.len() as i64 } else { idx };
+            if i < 0 || i as usize >= items.len() {
+                Err("pop 下标越界（列表为空或下标不存在）".into())
+            } else {
+                Ok(items.remove(i as usize))
+            }
+        }
+        ("clear", Value::List(items)) => {
+            need(0)?; items.clear(); Ok(Value::None)
+        }
+        ("clear", Value::Dict(pairs)) => {
+            need(0)?; pairs.clear(); Ok(Value::None)
+        }
+        ("clear", Value::Set(items)) => {
+            need(0)?; items.clear(); Ok(Value::None)
+        }
+        ("sort", Value::List(items)) => {
+            items.sort_by(|a, b| match (a.as_num(), b.as_num()) {
+                (Some(x), Some(y)) => x.partial_cmp(&y)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                _ => a.display().cmp(&b.display()),
+            });
+            if matches!(args.first(), Some(Value::Bool(true))) {
+                items.reverse();
+            }
+            Ok(Value::None)
+        }
+        ("reverse", Value::List(items)) => {
+            need(0)?; items.reverse(); Ok(Value::None)
+        }
+        ("add", Value::Set(items)) => {
+            need(1)?;
+            if !items.contains(&args[0]) { items.push(args[0].clone()); }
+            Ok(Value::None)
+        }
+        ("discard", Value::Set(items)) => {
+            need(1)?;
+            items.retain(|x| *x != args[0]);
+            Ok(Value::None)
+        }
+        ("remove", Value::Set(items)) => {
+            need(1)?;
+            if items.contains(&args[0]) {
+                items.retain(|x| *x != args[0]);
+                Ok(Value::None)
+            } else {
+                Err("集合里没有这个元素，无法 remove".into())
+            }
+        }
+        ("pop", Value::Set(items)) => {
+            need(0)?;
+            items.pop().ok_or_else(|| "pop 空集合".to_string())
+        }
+        ("update", Value::Dict(pairs)) => {
+            need(1)?;
+            match &args[0] {
+                Value::Dict(more) => {
+                    for (k, v) in more {
+                        if let Some(slot) = pairs.iter_mut()
+                            .find(|(ek, _)| ek == k) {
+                            slot.1 = v.clone();
+                        } else {
+                            pairs.push((k.clone(), v.clone()));
+                        }
+                    }
+                    Ok(Value::None)
+                }
+                _ => Err("update 需要字典参数".into()),
+            }
+        }
+        ("update", Value::Set(items)) => {
+            need(1)?;
+            for x in py_iter_items(args[0].clone())? {
+                if !items.contains(&x) { items.push(x); }
+            }
+            Ok(Value::None)
+        }
+        ("setdefault", Value::Dict(pairs)) => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(".setdefault() 需要 1~2 个参数".into());
+            }
+            if let Some((_, v)) = pairs.iter()
+                .find(|(k, _)| *k == args[0]) {
+                Ok(v.clone())
+            } else {
+                let v = args.get(1).cloned().unwrap_or(Value::None);
+                pairs.push((args[0].clone(), v.clone()));
+                Ok(v)
+            }
+        }
+        _ => Err(format!("该值没有方法 .{name}() 或类型不匹配")),
+    }
+}
+
 fn py_method_eval(name: &str, base: Value, args: Vec<Value>)
     -> Result<Value, String> {
     let arg = args.first().cloned();
@@ -3316,9 +4277,360 @@ fn eval_cond_text(expr: &str, vars: &HashMap<String, Value>) -> Result<bool, Str
 
 /// 调用模块：绑定参数（保存/恢复同名变量），执行 body，返回 return 值。
 /// 模块内 break/continue 不穿透到调用处循环（loop_depth 重置为 0）。
+
+// ---------- 类/对象/路径容器（class 支持） ----------
+// 路径段：self.items、a[0].tags、obj.child.name 这类容器定位，
+// append/方法/属性赋值都按路径真修改 vars 里的原容器，不改克隆副本
+#[derive(Clone, Debug)]
+enum PathSeg { Attr(String), Index(Value) }
+
+/// 解析容器路径文本为 (根变量名, 段列表)，下标表达式先求值
+fn py_path_segments(base: &str, vars: &mut HashMap<String, Value>,
+                    out: &mut Vec<String>,
+                    modules: &HashMap<String, Block>, depth: usize)
+    -> Result<(String, Vec<PathSeg>), String> {
+    let t = base.trim();
+    let mut i = 0usize;
+    let bytes = t.as_bytes();
+    while i < t.len() && (bytes[i].is_ascii_alphanumeric()
+        || bytes[i] == b'_' || bytes[i] >= 0x80) {
+        i += t[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    let root = t[..i].trim().to_string();
+    if !py_is_ident(&root) {
+        return Err(format!("容器「{base}」不是可修改的变量路径"));
+    }
+    let mut segs = Vec::new();
+    while i < t.len() {
+        match bytes[i] {
+            b'.' => {
+                i += 1;
+                let start = i;
+                while i < t.len() && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_' || bytes[i] >= 0x80) {
+                    i += t[i..].chars().next()
+                        .map(|c| c.len_utf8()).unwrap_or(1);
+                }
+                let attr = t[start..i].trim().to_string();
+                if !py_is_ident(&attr) {
+                    return Err(format!("属性名「{attr}」不合法"));
+                }
+                segs.push(PathSeg::Attr(attr));
+            }
+            b'[' => {
+                // 找配对 ]（引号/嵌套括号内不算）
+                let mut d = 0i32;
+                let mut quote: Option<char> = None;
+                let mut end = None;
+                for (j, c) in t[i..].char_indices() {
+                    match quote {
+                        Some(q) => if c == q { quote = None; },
+                        None => match c {
+                            '"' | '\'' => quote = Some(c),
+                            '[' | '(' | '{' => d += 1,
+                            ']' | ')' | '}' => {
+                                d -= 1;
+                                if d == 0 { end = Some(i + j); break; }
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+                let end = end.ok_or_else(||
+                    format!("容器「{base}」下标括号不完整"))?;
+                let inside = t[i + 1..end].trim();
+                if inside.contains(':') {
+                    return Err("切片容器不能直接 append/赋值".into());
+                }
+                let key = py_expr(inside, 0)?
+                    .eval_expr(vars, out, modules, depth)?;
+                segs.push(PathSeg::Index(key));
+                i = end + 1;
+            }
+            b' ' | b'\t' => i += 1,
+            _ => return Err(format!("容器「{base}」不是可修改的变量路径")),
+        }
+    }
+    Ok((root, segs))
+}
+
+/// 按路径取可变容器引用（对象属性/列表下标/字典键逐层走）
+fn py_container_mut<'a>(vars: &'a mut HashMap<String, Value>,
+                        root: &str, segs: &[PathSeg])
+    -> Result<&'a mut Value, String> {
+    let mut cur = vars.get_mut(root)
+        .ok_or_else(|| format!("空值：变量 {root} 未赋值"))?;
+    for seg in segs {
+        cur = match seg {
+            PathSeg::Attr(attr) => match &mut *cur {
+                Value::Object(_, fields) => fields.iter_mut()
+                    .find(|(k, _)| k == attr).map(|(_, v)| v)
+                    .ok_or_else(|| format!("属性 {attr} 不存在"))?,
+                _ => return Err(format!("该值没有属性 {attr}")),
+            },
+            PathSeg::Index(key) => match &mut *cur {
+                Value::List(items) => {
+                    let idx = key.as_num()
+                        .ok_or_else(|| "下标不是数值".to_string())? as i64;
+                    let i = if idx < 0 { idx + items.len() as i64 }
+                            else { idx };
+                    if i < 0 || i as usize >= items.len() {
+                        return Err(format!("下标越界：下标 {idx} 不存在"));
+                    }
+                    &mut items[i as usize]
+                }
+                Value::Dict(pairs) => pairs.iter_mut()
+                    .find(|(k, _)| k == key).map(|(_, v)| v)
+                    .ok_or_else(|| format!("键不存在：{}",
+                                            key.display()))?,
+                _ => return Err("该值不能用下标取项".into()),
+            },
+        };
+    }
+    Ok(cur)
+}
+
+/// 按路径文本写回值（方法调用后 self 写回、属性赋值、setattr 共用）
+fn py_assign_path(base: &str, value: Value,
+                  vars: &mut HashMap<String, Value>,
+                  out: &mut Vec<String>,
+                  modules: &HashMap<String, Block>, depth: usize)
+    -> Result<(), String> {
+    let (root, segs) = py_path_segments(base, vars, out, modules, depth)?;
+    if segs.is_empty() {
+        vars.insert(root, value);
+        return Ok(());
+    }
+    let (last, parents) = segs.split_last().unwrap();
+    let parent = py_container_mut(vars, &root, parents)?;
+    match last {
+        PathSeg::Attr(attr) => parent.set_field(attr, value),
+        PathSeg::Index(key) => match &mut *parent {
+            Value::List(items) => {
+                let idx = key.as_num()
+                    .ok_or_else(|| "下标不是数值".to_string())? as i64;
+                let i = if idx < 0 { idx + items.len() as i64 }
+                        else { idx };
+                if i < 0 || i as usize >= items.len() {
+                    Err(format!("下标越界：下标 {idx} 不存在"))
+                } else {
+                    items[i as usize] = value;
+                    Ok(())
+                }
+            }
+            Value::Dict(pairs) => {
+                if let Some(slot) = pairs.iter_mut()
+                    .find(|(k, _)| k == key) {
+                    slot.1 = value;
+                } else {
+                    pairs.push((key.clone(), value));
+                }
+                Ok(())
+            }
+            _ => Err("该值不能用下标赋值".into()),
+        },
+    }
+}
+
+/// 类的基类名列表（class_def 的 value 存基类文本）
+fn class_bases(class: &str, modules: &HashMap<String, Block>)
+    -> Vec<String> {
+    modules.get(&format!("class:{class}"))
+        .map(|def| split_args(&def.value).into_iter()
+            .map(|b| b.trim().split('.').last().unwrap_or("")
+                .trim().to_string())
+            .filter(|b| py_is_ident(b) && b != "object")
+            .collect())
+        .unwrap_or_default()
+}
+
+/// 查方法定义（含继承链），返回 (定义所在类, 方法块)
+fn find_method(class: &str, method: &str,
+               modules: &HashMap<String, Block>, depth: usize)
+    -> Option<(String, Block)> {
+    if depth > 20 { return None; }
+    if let Some(def) = modules.get(&format!("{class}.{method}")) {
+        return Some((class.to_string(), def.clone()));
+    }
+    for base in class_bases(class, modules) {
+        if let Some(found) = find_method(&base, method, modules, depth + 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// 类属性值：运行期改过的优先，其次类体赋值（含继承）
+fn class_attr_value(class: &str, attr: &str,
+                    vars: &mut HashMap<String, Value>,
+                    out: &mut Vec<String>,
+                    modules: &HashMap<String, Block>, depth: usize)
+    -> Option<Value> {
+    if let Some(v) = vars.get(&format!("__classattr_{class}_{attr}")) {
+        return Some(v.clone());
+    }
+    if let Some(def) = modules.get(&format!("class:{class}")).cloned() {
+        let mut cur = def.body.as_deref();
+        while let Some(b) = cur {
+            if b.kind == "var_set" && b.var() == attr {
+                return b.eval_param(vars, out, modules, depth).ok();
+            }
+            cur = b.next.as_deref();
+        }
+    }
+    for base in class_bases(class, modules) {
+        if let Some(v) = class_attr_value(&base, attr, vars, out,
+                                          modules, depth + 1) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// 是否为某类或其子类实例（isinstance 用）
+fn is_instance_of(class: &str, target: &str,
+                  modules: &HashMap<String, Block>, depth: usize) -> bool {
+    if class == target || target == "object" { return true; }
+    if depth > 20 { return false; }
+    class_bases(class, modules).iter()
+        .any(|b| is_instance_of(b, target, modules, depth + 1))
+}
+
+/// 调用方法：绑定 self、执行、返回 (返回值, 修改后的 self)
+fn call_method(obj: Value, class: &str, method: &str,
+               args: Vec<(Option<String>, Value)>,
+               vars: &mut HashMap<String, Value>,
+               out: &mut Vec<String>,
+               modules: &HashMap<String, Block>, depth: usize)
+    -> Result<(Value, Value), String> {
+    let (owner, def) = find_method(class, method, modules, 0)
+        .ok_or_else(|| format!("类 {class} 没有方法 {method}"))?;
+    let first_param = split_args(&def.value).first()
+        .map(|p| p.split('=').next().unwrap_or(p)
+            .split(':').next().unwrap_or(p).trim().to_string())
+        .unwrap_or_default();
+    // 首参 self/cls 才绑实例；无 self 的按静态方法调用
+    let (full_args, self_name) =
+        if matches!(first_param.as_str(), "self" | "cls") {
+            let mut a = vec![(None, obj.clone())];
+            a.extend(args);
+            (a, Some(first_param))
+        } else {
+            (args, None)
+        };
+    // super() 上下文：当前类与 self 变量名
+    let saved_class = vars.insert("__current_class".into(),
+                                  Value::Str(owner.clone()));
+    let saved_self = self_name.as_ref().map(|n|
+        vars.insert("__current_self".into(), Value::Str(n.clone())));
+    let result = call_module_inner(
+        &format!("{owner}.{method}"), full_args, vars, out, modules,
+        depth, self_name.as_deref());
+    match saved_class {
+        Some(v) => { vars.insert("__current_class".into(), v); }
+        None => { vars.remove("__current_class"); }
+    }
+    if self_name.is_some() {
+        match saved_self.flatten() {
+            Some(v) => { vars.insert("__current_self".into(), v); }
+            None => { vars.remove("__current_self"); }
+        }
+    }
+    let (ret, new_self) = result?;
+    Ok((ret, new_self.unwrap_or(obj)))
+}
+
+/// 实例化类：类属性作初始字段、跑 __init__（含继承），返回对象
+fn instantiate_class(class: &str, args: Vec<(Option<String>, Value)>,
+                     vars: &mut HashMap<String, Value>,
+                     out: &mut Vec<String>,
+                     modules: &HashMap<String, Block>, depth: usize)
+    -> Result<Value, String> {
+    if depth >= 50 {
+        return Err(format!("类 {class} 实例化递归过深，已停止"));
+    }
+    if !modules.contains_key(&format!("class:{class}")) {
+        return Err(format!("类 {class} 未定义"));
+    }
+    // 初始字段：基类类属性在前、本类在后（同名覆盖）
+    let mut fields: Vec<(String, Value)> = Vec::new();
+    let collect_attrs = |cls: &str,
+                             vars: &mut HashMap<String, Value>,
+                             out: &mut Vec<String>,
+                             fields: &mut Vec<(String, Value)>| {
+        if let Some(d) = modules.get(&format!("class:{cls}")).cloned() {
+            let mut cur = d.body.as_deref();
+            while let Some(b) = cur {
+                if b.kind == "var_set" {
+                    if let Ok(v) = b.eval_param(vars, out, modules, depth) {
+                        if let Some(slot) = fields.iter_mut()
+                            .find(|(k, _)| k == b.var()) {
+                            slot.1 = v;
+                        } else {
+                            fields.push((b.var().to_string(), v));
+                        }
+                    }
+                }
+                cur = b.next.as_deref();
+            }
+        }
+    };
+    for base in class_bases(class, modules) {
+        collect_attrs(&base, vars, out, &mut fields);
+    }
+    collect_attrs(class, vars, out, &mut fields);
+    let obj = Value::Object(class.to_string(), fields);
+    if find_method(class, "__init__", modules, 0).is_some() {
+        let (_, new_obj) = call_method(obj, class, "__init__", args,
+                                       vars, out, modules, depth)?;
+        Ok(new_obj)
+    } else if args.is_empty() {
+        Ok(obj)
+    } else {
+        Err(format!("类 {class} 没有 __init__，不能传入 {} 个参数",
+                    args.len()))
+    }
+}
+
 fn call_module(name: &str, args: Vec<(Option<String>, Value)>, vars: &mut HashMap<String, Value>,
                out: &mut Vec<String>, modules: &HashMap<String, Block>,
                depth: usize) -> Result<Value, String> {
+    // 类名调用即实例化；异常类名调用造异常对象；其余走模块/函数
+    if modules.contains_key(&format!("class:{name}")) {
+        return instantiate_class(name, args, vars, out, modules, depth);
+    }
+    if is_exception_name(name) && !modules.contains_key(name) {
+        let msg = args.first().map(|(_, v)| v.display())
+            .unwrap_or_default();
+        return Ok(Value::Object(name.to_string(), vec![
+            ("__message".into(), Value::Str(msg)),
+            ("args".into(), Value::Tuple(
+                args.into_iter().map(|(_, v)| v).collect())),
+        ]));
+    }
+    if name == "object" && args.is_empty() {
+        return Ok(Value::Object("object".into(), Vec::new()));
+    }
+    call_module_inner(name, args, vars, out, modules, depth, None)
+        .map(|(v, _)| v)
+}
+
+/// 内置异常类名（ValueError("x") 等可直接造异常对象）
+fn is_exception_name(name: &str) -> bool {
+    matches!(name, "Exception" | "ValueError" | "TypeError" | "KeyError"
+        | "IndexError" | "ZeroDivisionError" | "NameError"
+        | "AttributeError" | "RuntimeError" | "StopIteration"
+        | "FileNotFoundError" | "IOError" | "OSError" | "ImportError"
+        | "AssertionError" | "NotImplementedError" | "OverflowError"
+        | "RecursionError" | "ArithmeticError" | "LookupError")
+}
+
+fn call_module_inner(name: &str, args: Vec<(Option<String>, Value)>,
+                     vars: &mut HashMap<String, Value>,
+                     out: &mut Vec<String>,
+                     modules: &HashMap<String, Block>, depth: usize,
+                     self_param: Option<&str>)
+    -> Result<(Value, Option<Value>), String> {
     if depth >= 50 {
         return Err(format!("模块 {name} 递归调用过深，已停止"));
     }
@@ -3398,6 +4710,8 @@ fn call_module(name: &str, args: Vec<(Option<String>, Value)>, vars: &mut HashMa
     let flow = def.body.as_ref()
         .map(|b| b.run(vars, out, modules, depth + 1, 0, 1))
         .unwrap_or(Flow::Normal);
+    // 方法调用：恢复参数前取回修改后的 self（self.x 赋值/append 结果）
+    let new_self = self_param.and_then(|n| vars.get(n).cloned());
     for (param, old) in saved.into_iter().rev() {
         match old {
             Some(v) => { vars.insert(param, v); }
@@ -3405,9 +4719,10 @@ fn call_module(name: &str, args: Vec<(Option<String>, Value)>, vars: &mut HashMa
         }
     }
     match flow {
-        Flow::Return(v) => Ok(v),
+        Flow::Return(v) => Ok((v, new_self)),
         Flow::Error => Err(format!("模块 {name} 执行已停止")),
-        _ => Ok(Value::Num(0.0)),
+        // 无 return 返回 None（与 Python 一致）
+        _ => Ok((Value::None, new_self)),
     }
 }
 
@@ -3455,6 +4770,18 @@ fn math_func_eval(name: &str, n: f64) -> Result<f64, String> {
 fn collect_modules(block: &Block, map: &mut HashMap<String, Block>) {
     if block.kind == "module_def" {
         map.insert(block.var().to_string(), block.clone());
+    }
+    if block.kind == "class_def" {
+        map.insert(format!("class:{}", block.var()), block.clone());
+    }
+    if block.kind == "method_def" {
+        // left_text 存所属类名，键为 类.方法
+        let key = if block.left_text.trim().is_empty() {
+            block.var().to_string()
+        } else {
+            format!("{}.{}", block.left_text.trim(), block.var())
+        };
+        map.insert(key, block.clone());
     }
     if let Some(body) = &block.body { collect_modules(body, map); }
     if let Some(body2) = &block.body2 { collect_modules(body2, map); }
@@ -4476,6 +5803,25 @@ fn py_fstring(s: &str, line: usize) -> Result<Option<Block>, String> {
     Ok(Some(acc))
 }
 /// 解析表达式为可嵌入的表达式积木；不支持的写法报错（带行号）
+/// Python 内置函数名全表（callable 判定/语句分发共用）
+fn is_builtin_name(name: &str) -> bool {
+    matches!(name, "abs" | "aiter" | "all" | "anext" | "any" | "ascii"
+        | "bin" | "bool" | "breakpoint" | "bytearray" | "bytes"
+        | "callable" | "chr" | "classmethod" | "compile" | "complex"
+        | "delattr" | "dict" | "dir" | "divmod" | "enumerate" | "eval"
+        | "exec" | "filter" | "float" | "format" | "frozenset"
+        | "getattr" | "globals" | "hasattr" | "hash" | "help" | "hex"
+        | "id" | "input" | "int" | "isinstance" | "issubclass" | "iter"
+        | "len" | "list" | "locals" | "map" | "max" | "memoryview"
+        | "min" | "next" | "object" | "oct" | "open" | "ord" | "pow"
+        | "print" | "property" | "range" | "repr" | "reversed"
+        | "round" | "set" | "setattr" | "slice" | "sorted"
+        | "staticmethod" | "str" | "sum" | "super" | "tuple" | "type"
+        | "vars" | "zip" | "__import__"
+        // copy 库常用（deepcopy 报错修复：模块 id/deep_copy 未定义）
+        | "deepcopy" | "deep_copy" | "copy")
+}
+
 fn py_expr(src: &str, line: usize) -> Result<Block, String> {
     // 元组字面量 (1, 2) / (1,) / ()：外层括号包住整段且内含顶层逗号
     let raw = src.trim();
@@ -5047,6 +6393,39 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
     if py_call_args(s, "defaultdict").is_some() {
         return Ok(Block::new("dict_create", "字典", [175,82,222], ""));
     }
+    // 通用内置函数 id/deepcopy/getattr/divmod/pow/iter/next/eval/
+    // exec/dir/vars/callable/hash/ascii/bytearray/bytes/complex/
+    // frozenset/slice/memoryview/issubclass/print 表达式等
+    for fname in ["id", "hash", "deepcopy", "deep_copy", "copy",
+                  "copy.deepcopy", "copy.copy", "getattr", "hasattr",
+                  "setattr", "delattr", "callable", "dir", "vars",
+                  "globals", "locals", "divmod", "pow", "ascii",
+                  "bytearray", "bytes", "memoryview", "complex",
+                  "frozenset", "slice", "iter", "next", "eval", "exec",
+                  "compile", "help", "breakpoint", "issubclass",
+                  "staticmethod", "classmethod", "property", "print",
+                  "object", "__import__", "aiter", "anext"] {
+        if let Some(args) = py_call_args(s, fname) {
+            for a in &args {
+                let a = match py_find_assign(a, "=") {
+                    Some(i) if py_is_ident(a[..i].trim()) =>
+                        a[i + 1..].trim(),
+                    _ => a.trim(),
+                };
+                // callable/issubclass/staticmethod 的名字参数不求值校验
+                if !a.is_empty()
+                    && !matches!(fname, "callable" | "issubclass"
+                                 | "staticmethod" | "classmethod"
+                                 | "property") {
+                    py_expr(a, line)?;
+                }
+            }
+            let mut b = Block::new("py_call", fname, [175,82,222],
+                                   fname);
+            b.left_text = args.join(", ");
+            return Ok(b);
+        }
+    }
     // 常见库模块调用模拟：np.array(x)/plt.figure()/datetime.now() 等
     // 试运行返回首参（无参返回 None），生成代码原样保留调用
     if s.ends_with(')') {
@@ -5123,6 +6502,24 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
                 b.right_text = args.join(", ");
                 b.input = Some(Box::new(py_expr(base, line)?));
                 return Ok(b);
+            }
+        }
+    }
+    // 属性读取 base.attr（self.x/obj.name/a.b.c/items[0].x）
+    if !s.ends_with(')') {
+        if let Some(dot) = s.rfind('.') {
+            let (base, attr) = (s[..dot].trim(), s[dot + 1..].trim());
+            if py_is_ident(attr) && !base.is_empty()
+                && base.parse::<f64>().is_err()
+                && !matches!(base, "math" | "random" | "os" | "sys"
+                             | "time" | "json") {
+                if let Ok(base_block) = py_expr(base, line) {
+                    let mut b = Block::new("attr_get", attr,
+                                           [255,55,95], attr);
+                    b.left_text = base.to_string();
+                    b.input = Some(Box::new(base_block));
+                    return Ok(b);
+                }
             }
         }
     }
@@ -5230,6 +6627,26 @@ fn py_make_assign(target: &str, rhs: &str, no: usize,
         py_set_param(&mut b, rhs, no)?;
         return Ok(b);
     }
+    // 属性赋值 obj.x / self.x / a.b.c / items[0].x
+    if let Some(dot) = target.rfind('.') {
+        let (base, attr) = (target[..dot].trim(),
+                            target[dot + 1..].trim());
+        if py_is_ident(attr) && !base.is_empty()
+            && base.parse::<f64>().is_err() {
+            // base 须是合法表达式（变量/属性链/下标链）
+            py_expr(base, no)?;
+            let root = base.split(|c| c == '.' || c == '[')
+                .next().unwrap_or("").trim();
+            if py_is_ident(root) && !vars.contains(&root.to_string()) {
+                vars.push(root.to_string());
+            }
+            let mut b = Block::var_block("attr_set",
+                format!("设 {base}.{attr} 为"), [255,55,95], "", attr);
+            b.left_text = base.to_string();
+            py_set_param(&mut b, rhs, no)?;
+            return Ok(b);
+        }
+    }
     if let Some((base, inside)) = py_bracket_parts(target) {
         if py_find_top_char(inside, ':').is_some() {
             for part in inside.split(':') {
@@ -5263,7 +6680,7 @@ fn py_make_assign(target: &str, rhs: &str, no: usize,
         }
     }
     Err(py_err(no, &format!(
-        "赋值目标「{target}」暂不支持（支持变量/列表[下标]/列表[切片]/解包）")))
+        "赋值目标「{target}」暂不支持（支持变量/属性/列表[下标]/列表[切片]/解包）")))
 }
 /// 三引号字符串整体判定："""...""" / '''...'''（可带 r 前缀，
 /// 内容可跨行）。整段恰为一个三引号字符串才返回内容，
@@ -5401,7 +6818,7 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
         || t.starts_with("global ") || t.starts_with("nonlocal ") {
         return Ok(Some(Block::new("comment", "注释", [255,159,10], t)));
     }
-    for kw in ["import ", "from ", "class ", "yield",
+    for kw in ["import ", "from ", "yield",
                "async ", "await "] {
         if t.starts_with(kw) {
             return Err(py_err(no, &format!("「{}」暂不支持",
@@ -5654,6 +7071,74 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
         b.body = body.map(Box::new);
         return Ok(Some(b));
     }
+    // class 类名[(基类)]: 类体含方法 def/类属性/文档字符串/pass
+    if let Some(rest) = t.strip_prefix("class ") {
+        let head = rest.strip_suffix(':')
+            .ok_or_else(|| py_err(no, "class 行末需要冒号"))?.trim();
+        let (name, bases) = match head.find('(') {
+            Some(open) => {
+                if !head.ends_with(')') {
+                    return Err(py_err(no, "class 基类括号不完整"));
+                }
+                (head[..open].trim(),
+                 head[open + 1..head.len() - 1].trim())
+            }
+            None => (head, ""),
+        };
+        if !py_is_ident(name) {
+            return Err(py_err(no, &format!("类名「{name}」不合法")));
+        }
+        for base in split_args(bases) {
+            let base = base.trim();
+            if base.starts_with("metaclass=") {
+                return Err(py_err(no, "class metaclass 暂不支持"));
+            }
+            if !base.split('.').all(py_is_ident) {
+                return Err(py_err(no,
+                    &format!("基类「{base}」不合法")));
+            }
+        }
+        if !modules.contains(&name.to_string()) {
+            modules.push(name.to_string());
+        }
+        // 类体逐条解析：def 转 method_def（left_text=类名），
+        // 其余（类属性赋值/注释/pass/嵌套类）原样保留
+        let Some(first) = lines.get(*idx) else {
+            return Err(py_err(no, "class 类体为空"));
+        };
+        if first.indent <= indent {
+            return Err(py_err(first.no, "class 类体需要缩进"));
+        }
+        let body_indent = first.indent;
+        let mut blocks = Vec::new();
+        while *idx < lines.len() && lines[*idx].indent == body_indent {
+            if let Some(mut b) =
+                py_parse_stmt(lines, idx, vars, modules)? {
+                // 方法链头可能是装饰器注释链，逐个转换链上 def
+                let mut cur = Some(&mut b);
+                while let Some(block) = cur {
+                    if block.kind == "module_def" {
+                        block.kind = "method_def".into();
+                        block.label = format!("方法 {}", block.var());
+                        block.left_text = name.to_string();
+                        let mname = format!("{name}.{}", block.var());
+                        if !modules.contains(&mname) {
+                            modules.push(mname);
+                        }
+                    }
+                    cur = block.next.as_deref_mut();
+                }
+                blocks.push(b);
+            }
+        }
+        if *idx < lines.len() && lines[*idx].indent > body_indent {
+            return Err(py_err(lines[*idx].no, "缩进不一致"));
+        }
+        let mut b = Block::var_block("class_def",
+            format!("类 {name}"), [94,92,230], bases, name);
+        b.body = py_chain(blocks).map(Box::new);
+        return Ok(Some(b));
+    }
     if let Some(rest) = t.strip_prefix("def ") {
         let head = rest.strip_suffix(':')
             .ok_or_else(|| py_err(no, "def 行末需要冒号"))?.trim();
@@ -5829,6 +7314,9 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
                         };
                         py_expr(a, no)?;
                     }
+                    if is_builtin_name(fname) {
+                        return Ok(Some(py_expr(t, no)?));
+                    }
                     let mut b = Block::var_block(
                         "module_call", format!("调用 {fname}"),
                         [0,168,150], &args.join(", "), fname);
@@ -5839,6 +7327,108 @@ fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
                     return Ok(Some(b));
                 }
             }
+        }
+    }
+    // 方法调用语句 base.方法(args)：base 可为变量/self.x/a[0]/
+    // obj.child/super()，append 各种形式（元组/嵌套参数）都在这里
+    if t.ends_with(')') && py_find_assign(t, "=").is_none() {
+        // 找最后一个顶层点，其后是完整 方法(args)
+        let mut dots = Vec::new();
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        for (i, c) in t.char_indices() {
+            match quote {
+                Some(q) => if c == q { quote = None; },
+                None => match c {
+                    '"' | '\'' => quote = Some(c),
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    '.' if depth == 0 => dots.push(i),
+                    _ => {}
+                },
+            }
+        }
+        for dot in dots.into_iter().rev() {
+            let (base, rest) = (t[..dot].trim(), t[dot + 1..].trim());
+            if base.is_empty() || base.parse::<f64>().is_ok() {
+                continue;
+            }
+            let Some(open) = rest.find('(') else { continue };
+            let method = rest[..open].trim();
+            if !py_is_ident(method) { continue; }
+            let Some(args) = py_call_args(rest, method) else {
+                continue;
+            };
+            // base 须合法表达式（super() 特殊放行）
+            if base != "super()" && py_expr(base, no).is_err() {
+                continue;
+            }
+            for a in &args {
+                let a = match py_find_assign(a, "=") {
+                    Some(i) if py_is_ident(a[..i].trim()) =>
+                        a[i + 1..].trim(),
+                    _ => a.trim(),
+                };
+                if !a.is_empty() { py_expr(a, no)?; }
+            }
+            let root = base.split(|c| c == '.' || c == '[' || c == '(')
+                .next().unwrap_or("").trim();
+            if py_is_ident(root) && root != "super"
+                && !vars.contains(&root.to_string()) {
+                vars.push(root.to_string());
+            }
+            if matches!(format!("{base}.{method}").as_str(),
+                        "copy.deepcopy" | "copy.copy") {
+                return Ok(Some(py_expr(t, no)?));
+            }
+            if method == "append" {
+                if args.len() != 1 {
+                    return Err(py_err(no,
+                        "append 只支持单参数（元组请写 append((x, y))）"));
+                }
+                let mut b = Block::new("list_append", "向",
+                                       [175,82,222], "");
+                b.left_text = base.to_string();
+                py_set_param(&mut b, &args[0], no)?;
+                return Ok(Some(b));
+            }
+            if matches!(method, "sort" | "reverse" | "clear" | "pop"
+                | "extend" | "remove" | "insert" | "update" | "add"
+                | "discard" | "write" | "writelines" | "close"
+                | "setdefault" | "intersection_update"
+                | "difference_update" | "symmetric_difference_update") {
+                let mut b = Block::new("list_method", method,
+                                       [175,82,222], method);
+                b.left_text = base.to_string();
+                if !args.is_empty() {
+                    if matches!(method, "insert" | "setdefault")
+                        && args.len() == 2 {
+                        b.right_text = args[0].trim().to_string();
+                        py_set_param(&mut b, &args[1], no)?;
+                    } else if method == "sort" && args.len() == 1
+                        && args[0].trim().starts_with("reverse=") {
+                        b.right_text = args[0].trim().to_string();
+                    } else if args.len() == 1 {
+                        if py_find_assign(&args[0], "=")
+                            .map(|i| py_is_ident(args[0][..i].trim()))
+                            .unwrap_or(false) {
+                            return Err(py_err(no, &format!(
+                                ".{method}() 关键字参数暂不支持")));
+                        }
+                        py_set_param(&mut b, &args[0], no)?;
+                    } else {
+                        return Err(py_err(no, &format!(
+                            ".{method}() 参数个数不对")));
+                    }
+                }
+                return Ok(Some(b));
+            }
+            // 普通对象方法调用语句
+            let mut b = Block::var_block("method_call",
+                format!("{base}.{method}"), [0,168,150],
+                &args.join(", "), method);
+            b.left_text = base.to_string();
+            return Ok(Some(b));
         }
     }
     // 列表方法语句 name.sort()/reverse()/extend(x)/remove(x)/pop()/clear()
@@ -6142,7 +7732,7 @@ fn parse_python_to_blocks(code: &str)
                 continue;
             }
         }
-        let (no, ind, mut acc) = match pending.take() {
+        let (no, ind, acc) = match pending.take() {
             Some((no, ind, acc)) => (no, ind, format!("{acc} {text}")),
             None => (i + 1, indent, text),
         };
@@ -6182,7 +7772,8 @@ fn parse_python_to_blocks(code: &str)
         }
         // 单行复合语句：if/for/while/def/else/try/except/finally 头: 语句
         let mut expanded_lines = vec![(indent, text.clone())];
-        for kw in ["if ", "elif ", "for ", "while ", "def ", "else:",
+        for kw in ["if ", "elif ", "for ", "while ", "def ", "class ",
+                   "else:",
                    "try:", "except", "finally:"] {
             if text.starts_with(kw) {
                 if let Some(colon) = py_find_top_char(&text, ':') {
@@ -6306,7 +7897,7 @@ fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: usize,
     // 帽子上方不可插入（帽子下方走 HatNext）；表达式不走语句插入。
     // 模块定义同属帽子类型：上方不生成插入目标，独立成链。
     if block.shape() != Shape::Expr && !block.is_hat()
-        && block.kind != "module_def" {
+        && !block.is_hat_shape() {
         let top = egui::Rect::from_min_size(origin,
             egui::vec2(block.width(), BLOCK_H) * scale);
         out.push(SnapTarget { head, path: path.clone(),
@@ -6372,7 +7963,7 @@ fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: usize,
     }
     // 参数槽（语句/C形头部右侧；模块定义参数名槽不吸附表达式）
     if block.shape() != Shape::Expr && block.has_param()
-        && block.kind != "module_def" {
+        && !block.is_hat_shape() {
         out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Input,
             rect: sr(block.slot_rect(origin)),
             bool_slot: block.is_condition_slot() , capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
@@ -6435,7 +8026,7 @@ fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: usize,
         }
         None => {
             // 模块定义底栏无凸口：下方不生成链尾目标，不能往定义下接链
-            if block.shape() != Shape::Expr && block.kind != "module_def" {
+            if block.shape() != Shape::Expr && !block.is_hat_shape() {
                 let tail = egui::Rect::from_min_size(
                     origin + egui::vec2(0.0, block.height() - 8.0) * scale,
                     egui::vec2(block.width(), 32.0) * scale);
@@ -6486,7 +8077,7 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
     // 模块定义与「程序开始」同属帽子类型，独立成链、不参与普通吸附：
     // 拖定义到帽子下方/链头/中间/链尾/C腔都不吸附（腔内装积木是
     // 别人吸进定义 body，不受此限）；定义上方/下方目标 collect 已不生成。
-    if drag.kind == "module_def" { return None; }
+    if drag.is_hat_shape() && !drag.is_hat() { return None; }
     // 帽子块此前被整体排除：拖「程序开始」到链上方永远不建链，
     // 视觉堆叠成假连接。帽子只允许插入链头上方（其底边接链头），
     // 不进 C腔/链尾/链中间。
@@ -6539,7 +8130,7 @@ fn snap_candidate(targets: &[SnapTarget], drag: &Block,
             }
             SnapKind::AdoptInput => {
                 // 语句自上而下压到独立表达式上：表达式收进语句参数槽
-                if is_expr || drag.is_hat() || drag.kind == "module_def"
+                if is_expr || drag.is_hat() || drag.is_hat_shape()
                     || !drag.has_param() { continue; }
                 if drag.is_condition_slot() && !t.bool_slot && !t.flex {
                     continue;
@@ -7109,7 +8700,7 @@ fn block_svg(block: &Block, depth: usize) -> (String, f32, f32) {
             let inner = block.body_h();
             let total = block.height();
             let y1 = BLOCK_H; let y2 = BLOCK_H + inner;
-            if block.kind == "module_def" {
+            if block.is_hat_shape() {
                 // 定义帽子外型：与程序开始同款圆顶、无上凹口，保留 C 腔；
                 // 底栏无下凸口，独立成链不接普通链
                 format!("M 1 {hb} Q 1 2 {dome} 2 H {wr} Q {w1} 2 {w1} 12 \
@@ -7155,7 +8746,7 @@ fn block_svg(block: &Block, depth: usize) -> (String, f32, f32) {
         Shape::Expr => EXPR_H,
         Shape::Statement => BLOCK_H + 6.0,
         Shape::CBlock => block.height()
-            + if block.kind == "module_def" { 0.0 } else { 6.0 },
+            + if block.is_hat_shape() { 0.0 } else { 6.0 },
     };
     (format!("<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}' \
                viewBox='0 0 {w} {h}'><path d='{path}' fill='{fill}' \
@@ -7417,7 +9008,7 @@ fn outline_quad(pts: &mut Vec<egui::Vec2>, ctrl: egui::Vec2, end: egui::Vec2) {
 fn block_outline_points(block: &Block) -> Vec<egui::Vec2> {
     let w = block.width();
     let mut pts: Vec<egui::Vec2> = Vec::new();
-    let mut push = |pts: &mut Vec<egui::Vec2>, x: f32, y: f32| {
+    let push = |pts: &mut Vec<egui::Vec2>, x: f32, y: f32| {
         pts.push(egui::vec2(x, y));
     };
     if block.is_bool_expr() {
@@ -7482,7 +9073,7 @@ fn block_outline_points(block: &Block) -> Vec<egui::Vec2> {
             let (ind, indr) = (INDENT + 2.0, INDENT + 10.0);
             let y1 = BLOCK_H;
             let y2 = BLOCK_H + block.body_h();
-            if block.kind == "module_def" {
+            if block.is_hat_shape() {
                 // 定义帽子圆顶（与程序开始同款），无上凹口
                 push(&mut pts, 1.0, BLOCK_H - 11.0);
                 outline_quad(&mut pts, egui::vec2(1.0, 2.0),
@@ -7524,7 +9115,7 @@ fn block_outline_points(block: &Block) -> Vec<egui::Vec2> {
             push(&mut pts, w1, total - 9.0);
             outline_quad(&mut pts, egui::vec2(w1, total - 1.0),
                          egui::vec2(wr, total - 1.0));
-            if block.kind == "module_def" {
+            if block.is_hat_shape() {
                 // 定义底栏无下凸口，左侧直边回圆顶起点闭合
                 push(&mut pts, 9.0, total - 1.0);
                 outline_quad(&mut pts, egui::vec2(1.0, total - 1.0),
@@ -7801,6 +9392,8 @@ fn block_search_alias(kind: &str) -> &'static str {
         "input" => "输入 input",
         "var_set" | "var_change" | "var_get" => "变量 赋值 增加 取值 variable",
         "module_def" | "module_call" | "module_call_expr" => "模块 函数 定义 调用 function",
+        "class_def" | "method_def" | "method_call" | "attr_get"
+        | "attr_set" => "类 对象 方法 属性 class object self 实例",
         "return" => "返回 return",
         "comment" => "注释 comment",
         k if k.starts_with("ext_car_") => "小车 智能小车 前进 后退 左转 右转 停止 速度 car 扩展",
@@ -8341,6 +9934,9 @@ const FAQ: &[Faq] = &[
     Faq { title: "模块与返回", core: &["模块", "函数", "自定义积木", "返回", "调用"],
         keys: &["定义", "打包", "参数"],
         answer: "把一组积木打包成模块：先在「模块」分类建模块，用「定义」腔装积木，之后「调用」就能重复用。定义和「程序开始」同属帽子类型、独立放画布，不用接进主链；调用接在程序开始下方。定义里放「返回」积木，调用表达式就能拿到结果值。" },
+    Faq { title: "类与对象", core: &["class", "类与对象", "对象", "self"],
+        keys: &["__init__", "方法", "实例", "属性", "继承"],
+        answer: "代码反向生成支持 class：类里写 __init__ 初始化、self.属性 保存数据、方法定义行为，类名() 创建对象，对象.属性 读、对象.方法() 调用，支持继承和 super()。append 支持 self.列表.append(元素)、元组参数和嵌套列表。" },
     Faq { title: "随机数", core: &["随机", "random"],
         keys: &["抽奖", "任意"],
         answer: "「随机」积木在最小到最大之间随机取一个数（含两端），每次运行可能不同。做抽奖、随机方向都用它。" },
@@ -9235,7 +10831,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.79 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.80 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -10364,7 +11960,7 @@ impl App {
         // 模块定义先生成，保证调用在定义之后；定义后面挂的语句链
         // 不随定义提升，按原顺序在主流程生成（与试运行一致）
         for b in &self.canvas {
-            if b.kind == "module_def" {
+            if matches!(b.kind.as_str(), "module_def" | "class_def") {
                 let mut def = b.clone();
                 def.next = None;
                 code += &def.code(0);
@@ -10374,7 +11970,7 @@ impl App {
         let has_hat = self.canvas.iter().any(|b| b.is_hat());
         for b in &self.canvas {
             if b.shape() != Shape::Expr && (!has_hat || b.is_hat()) {
-                if b.kind == "module_def" {
+                if matches!(b.kind.as_str(), "module_def" | "class_def") {
                     if let Some(next) = &b.next { code += &next.code(0); }
                 } else {
                     code += &b.code(0);
@@ -11501,7 +13097,7 @@ impl eframe::App for App {
             let flyout_ready = self.flyout_spring.value > 0.9;
             egui::SidePanel::left("flyout").exact_width(panel_w).resizable(false).show(ctx, |ui| {
                 // 展开/收起动画期间面板不可交互，防截断积木误触生成
-                ui.set_enabled(flyout_ready);
+                if !flyout_ready { ui.disable(); }
                 let scroll_h = ui.available_height().max(100.0);
                 egui::ScrollArea::vertical().id_salt("flyout_scroll")
                     .max_height(scroll_h).show(ui, |ui| {
@@ -12216,10 +13812,6 @@ impl eframe::App for App {
             // 删除显示固定 54x54；默认判定在 in_trash_zone 扩大为 72x72
             let trash_rect = trash_base;
             // 功能区 = 画布左侧分类栏+子功能面板区域，拖链松手在此删除
-            let over_function_area = |p: egui::Pos2| {
-                p.x < canvas_rect.min.x
-                    && p.y >= canvas_rect.top() && p.y <= canvas_rect.bottom()
-            };
             // 拖拽速度跟踪（指数平滑，停住时快速衰减防误判）
             let dragging_now = self.drag_chain.is_some()
                 || self.detach_drag.is_some();
@@ -14347,6 +15939,53 @@ mod tests {
             "13".to_string(),
             "{'a': 1, 'b': 2}".to_string(),
             "[1, 2, 3]".to_string()]);
+
+        // class：__init__/属性/方法/类属性/继承/super/__str__/isinstance
+        let class_code = "class Animal:\n    kind = \"animal\"\n    def __init__(self, name):\n        self.name = name\n        self.tags = []\n    def speak(self):\n        return self.name + \" speaks\"\nclass Dog(Animal):\n    def __init__(self, name, age):\n        super().__init__(name)\n        self.age = age\n    def speak(self):\n        return self.name + \" barks\"\n    def add_tag(self, tag):\n        self.tags.append(tag)\n        self.tags.append((tag, self.age))\n    def __str__(self):\n        return \"Dog:\" + self.name\nd = Dog(\"旺财\", 3)\nprint(d.name)\nprint(d.age)\nprint(d.kind)\nprint(d.speak())\nd.add_tag(\"cute\")\nprint(d.tags)\nprint(d)\nprint(isinstance(d, Animal))\nd.age += 1\nprint(d.age)\nprint(getattr(d, \"name\"))\nsetattr(d, \"age\", 10)\nprint(d.age)\nprint(hasattr(d, \"name\"))\n";
+        let (chain_c, _, modules_c) =
+            parse_python_to_blocks(class_code).unwrap();
+        assert!(modules_c.contains(&"Dog".to_string()));
+        assert!(chain_c.code(0).contains("class Dog(Animal):"),
+                "{}", chain_c.code(0));
+        assert!(chain_c.code(0).contains("def __init__(self, name, age):"));
+        let mut map_c = HashMap::new();
+        collect_modules(&chain_c, &mut map_c);
+        let mut out_c = Vec::new();
+        chain_c.run(&mut HashMap::new(), &mut out_c, &map_c, 0, 0, 0);
+        assert_eq!(out_c, vec![
+            "旺财".to_string(), "3".to_string(), "animal".to_string(),
+            "旺财 barks".to_string(),
+            "[cute, (cute, 3)]".to_string(), "Dog:旺财".to_string(),
+            "True".to_string(), "4".to_string(), "旺财".to_string(),
+            "10".to_string(), "True".to_string()]);
+        // append 各种形式：self.x/嵌套下标/元组参数/嵌套列表/表达式形式
+        let append_code = "class Box:\n    def __init__(self):\n        self.items = []\n    def put(self, x):\n        self.items.append(x)\n        self.items.append((x, x + 1))\nb = Box()\nb.put(1)\nprint(b.items)\ngrid = [[], []]\ngrid[0].append(9)\ngrid[1].append([7, 8])\nprint(grid)\npts = []\npts.append((1, 2))\npts.append((3, 4))\nprint(pts)\nprint(pts[0])\nnested = []\nnested.append([1, [2, 3]])\nprint(nested)\n";
+        let (chain_a, _, _) = parse_python_to_blocks(append_code).unwrap();
+        let mut map_a = HashMap::new();
+        collect_modules(&chain_a, &mut map_a);
+        let mut out_a = Vec::new();
+        chain_a.run(&mut HashMap::new(), &mut out_a, &map_a, 0, 0, 0);
+        assert_eq!(out_a, vec![
+            "[1, (1, 2)]".to_string(), "[[9], [[7, 8]]]".to_string(),
+            "[(1, 2), (3, 4)]".to_string(), "(1, 2)".to_string(),
+            "[[1, [2, 3]]]".to_string()]);
+        // 内置函数全补齐：id/deepcopy/divmod/pow/iter/next/dir/vars 等
+        let builtin_code = "import copy\na = [1, [2]]\nb = copy.deepcopy(a)\nb[1].append(3)\nprint(a)\nprint(b)\nc = deepcopy(a)\nprint(c)\nprint(id(a) == id(a))\nprint(id(a) == id(b))\nprint(divmod(17, 5))\nprint(pow(2, 10))\nprint(pow(2, 10, 100))\nit = iter([10, 20])\nprint(next(it))\nprint(next(it))\nprint(next(it, 99))\nprint(callable(len))\nprint(ascii(\"hi\"))\nprint(bytearray(\"AB\"))\nprint(complex(1, 2))\nprint(sorted(frozenset([2, 1, 2])))\nprint(eval(\"1 + 2 * 3\"))\nexec(\"z = 41\")\nprint(z + 1)\nprint(hash(\"x\") == hash(\"x\"))\nprint(slice(1, 5))\n";
+        let (chain_bi, _, _) =
+            parse_python_to_blocks(builtin_code).unwrap();
+        let mut out_bi = Vec::new();
+        chain_bi.run(&mut HashMap::new(), &mut out_bi, &HashMap::new(),
+                     0, 0, 0);
+        assert_eq!(out_bi, vec![
+            "[1, [2]]".to_string(), "[1, [2, 3]]".to_string(),
+            "[1, [2]]".to_string(), "True".to_string(),
+            "False".to_string(), "(3, 2)".to_string(),
+            "1024".to_string(), "24".to_string(), "10".to_string(),
+            "20".to_string(), "99".to_string(), "True".to_string(),
+            "'hi'".to_string(), "[65, 66]".to_string(),
+            "(1+2j)".to_string(), "[1, 2]".to_string(),
+            "7".to_string(), "42".to_string(), "True".to_string(),
+            "(1, 5)".to_string()]);
 
         // AI 生成代码：围栏提取 + 受限提示词 + 块数 + 解析失败带行号
         assert_eq!(extract_python_code(
