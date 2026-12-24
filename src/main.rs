@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.76
+//! RobotBlocks 全 Rust 原生版 v0.77
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6991,7 +6991,7 @@ fn draw_slot(ctx: &egui::Context, cache: &mut TexCache,
             let origin = slot.min + egui::vec2(
                 ((slot.width() - e.width() * scale) / 2.0).max(0.0), 0.0);
             draw_block_depth(ctx, cache, painter, e, origin, scale, depth + 1);
-        , capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false }
+        }
         None => {
             if bool_slot {
                 painter.add(egui::Shape::convex_polygon(hexagon_points(slot),
@@ -8995,7 +8995,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.76 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.77 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
