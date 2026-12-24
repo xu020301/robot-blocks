@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! RobotBlocks 全 Rust 原生版 v0.87
+//! RobotBlocks 全 Rust 原生版 v0.88
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -7,7 +7,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.87";
+const VERSION: &str = "0.88";
 /// 界面语言（中/英）：顶栏小地球图标切换，持久化 settings.json
 /// 的 ui_language；积木绘制层无 App 引用，用全局标志同步，
 /// App.lang_en 为真值源，启动/切换时写入。
