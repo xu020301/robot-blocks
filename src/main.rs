@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.80
+//! RobotBlocks 全 Rust 原生版 v0.81
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.80";
+const VERSION: &str = "0.81";
 /// 代码反向生成示例：模块面板页签与右侧快速面板共用同一份
 const CODE_REVERSE_EXAMPLE: &str =
     "total = 0\nfor i in range(5):\n    total += i\nif total >= 10:\n    print(total)\nelse:\n    print(\"small\")\n";
@@ -66,6 +66,13 @@ impl Value {
                     .collect::<Vec<_>>().join(", ")),
             Value::None => "None".into(),
             Value::Object(class, fields) => {
+                if class == "__cycle_ref" {
+                    return match self.field("__cycle") {
+                        Some(Value::Str(k)) if k == "list" => "[...]".into(),
+                        Some(Value::Str(k)) if k == "dict" => "{...}".into(),
+                        _ => "<...>".into(),
+                    };
+                }
                 if class == "complex" {
                     let re = self.field("real").map(|v| v.display())
                         .unwrap_or_else(|| "0".into());
@@ -86,6 +93,20 @@ impl Value {
                 }
             }
         }
+    }
+    /// 循环引用标记（d['self']=d / a.append(a)）：树形 Value 无法真成环，
+    /// 用标记占位，读取时解析回父容器，显示 {...}/[...] 与 Python 一致
+    fn is_cycle_ref(&self) -> bool {
+        matches!(self, Value::Object(c, _) if c == "__cycle_ref")
+    }
+    fn cycle_marker_for(v: &Value) -> Value {
+        let kind = match v {
+            Value::Dict(_) => "dict",
+            Value::List(_) | Value::Tuple(_) | Value::Set(_) => "list",
+            _ => "object",
+        };
+        Value::Object("__cycle_ref".into(), vec![
+            ("__cycle".into(), Value::Str(kind.into()))])
     }
     /// 对象属性读取（实例属性优先）
     fn field(&self, name: &str) -> Option<Value> {
@@ -1226,7 +1247,9 @@ impl Block {
                 let key = self.eval_side(false, vars, out, modules, depth)?;
                 if let Value::Dict(pairs) = &list {
                     return pairs.iter().find(|(k, _)| *k == key)
-                        .map(|(_, v)| v.clone())
+                        .map(|(_, v)| if v.is_cycle_ref() {
+                            list.clone()
+                        } else { v.clone() })
                         .ok_or_else(|| format!("键不存在：{}", key.display()));
                 }
                 let idx = key.as_num()
@@ -1240,6 +1263,8 @@ impl Block {
                         if i < 0 || i as usize >= items.len() {
                             Err(format!("下标越界：下标 {idx} 不存在（共 {} 项）",
                                         items.len()))
+                        } else if items[i as usize].is_cycle_ref() {
+                            Ok(Value::List(items.clone()))
                         } else {
                             Ok(items[i as usize].clone())
                         }
@@ -1733,6 +1758,25 @@ impl Block {
             "py_call" => {
                 let fname = self.value.trim().to_string();
                 let arg_texts = split_args(&self.left_text);
+                // 用户定义优先于内置：def deep_copy(obj, memo=None) 后
+                // deep_copy(v, memo) 走用户模块，不被内置别名截胡
+                if modules.contains_key(&fname)
+                    || modules.contains_key(&format!("class:{fname}")) {
+                    let mut call_args: Vec<(Option<String>, Value)> =
+                        Vec::new();
+                    for part in &arg_texts {
+                        let (kw, text) = match py_find_assign(part, "=") {
+                            Some(i) if py_is_ident(part[..i].trim()) =>
+                                (Some(part[..i].trim().to_string()),
+                                 part[i + 1..].trim().to_string()),
+                            _ => (None, part.clone()),
+                        };
+                        call_args.push((kw, py_expr(&text, 0)?
+                            .eval_expr(vars, out, modules, depth)?));
+                    }
+                    return call_module(&fname, call_args, vars, out,
+                                       modules, depth);
+                }
                 let mut eval_arg = |i: usize,
                                     vars: &mut HashMap<String, Value>,
                                     out: &mut Vec<String>|
@@ -1755,13 +1799,16 @@ impl Block {
                         // 变量/路径按名字稳定编号（同一变量多次 id 相同），
                         // 字面量按内容编号
                         let key = arg_texts[0].trim().to_string();
-                        let seed = if py_is_ident(&key)
-                            || key.contains('.') || key.contains('[') {
-                            format!("var:{key}")
-                        } else {
-                            format!("val:{}", eval_arg(0, vars, out)?
-                                .display())
-                        };
+                        // 身份键 + 内容：同一变量多次 id 相同，
+                        // 递归参数 obj 换了值 id 不同（memo 才能区分），
+                        // c['self'] 与 c 身份键相同 id 相同，
+                        // 深拷贝副本与原值变量不同 id 不同
+                        let val = eval_arg(0, vars, out)?;
+                        let ident = py_expr(&key, 0).ok()
+                            .and_then(|b| b.identity_key(
+                                vars, out, modules, depth))
+                            .unwrap_or_else(|| format!("expr:{key}"));
+                        let seed = format!("{ident}|{}", val.display());
                         use std::hash::{Hash, Hasher};
                         let mut h = std::collections::hash_map::
                             DefaultHasher::new();
@@ -1786,7 +1833,9 @@ impl Block {
                     // deepcopy/copy：Value 本身深克隆，改副本不影响原值
                     "deepcopy" | "deep_copy" | "copy"
                     | "copy.deepcopy" | "copy.copy" => {
-                        need(1, 1)?;
+                        // deepcopy(x, memo) 双参形式也接受（memo 忽略，
+                        // Value 深克隆本身不共享子结构）
+                        need(1, 2)?;
                         Ok(eval_arg(0, vars, out)?.clone())
                     }
                     "getattr" => {
@@ -2167,7 +2216,8 @@ impl Block {
                 match &base {
                     Value::Object(class, _) => {
                         if let Some(v) = base.field(&attr) {
-                            Ok(v)
+                            if v.is_cycle_ref() { Ok(base.clone()) }
+                            else { Ok(v) }
                         } else if let Some(v) = class_attr_value(
                             class, &attr, vars, out, modules, depth) {
                             Ok(v)
@@ -2320,6 +2370,15 @@ impl Block {
                     | "insert" | "remove" | "pop" | "clear" | "sort"
                     | "reverse" | "add" | "discard" | "update"
                     | "setdefault") {
+                    // a.append(a) 表达式形式：循环引用标记占位
+                    let mut args = args;
+                    if self.value.trim() == "append"
+                        && self.right_text.trim() == base_text
+                        && args.len() == 1
+                        && matches!(args[0], Value::List(_)
+                            | Value::Dict(_) | Value::Object(_, _)) {
+                        args[0] = Value::cycle_marker_for(&args[0].clone());
+                    }
                     if let Ok((root, segs)) = py_path_segments(
                         &base_text, vars, out, modules, depth) {
                         let container =
@@ -2385,12 +2444,110 @@ impl Block {
         // Python 真值：变量/列表/文本/字典按空与零判定
         Ok(py_truthy(&self.eval_expr(vars, out, modules, depth)?))
     }
+    /// 身份键：变量（别名归一）/属性/下标路径的规范标识；
+    /// 循环引用标记解析回父容器（c['self'] 的身份就是 c）
+    fn identity_key(&self, vars: &mut HashMap<String, Value>,
+                    out: &mut Vec<String>,
+                    modules: &HashMap<String, Block>, depth: usize)
+        -> Option<String> {
+        match self.kind.as_str() {
+            "var_get" => Some(format!("var:{}",
+                canonical_var(self.var(), vars))),
+            "py_none" => Some("none".into()),
+            "attr_get" => {
+                let base = self.input.as_deref()?;
+                if !matches!(base.kind.as_str(),
+                             "var_get" | "attr_get" | "list_get") {
+                    return None;
+                }
+                let base_val = base.eval_expr(vars, out, modules, depth)
+                    .ok()?;
+                if let Some(v) = base_val.field(self.value.trim()) {
+                    if v.is_cycle_ref() {
+                        return base.identity_key(vars, out, modules, depth);
+                    }
+                }
+                Some(format!("{}.{}",
+                    base.identity_key(vars, out, modules, depth)?,
+                    self.value.trim()))
+            }
+            "list_get" => {
+                let base = self.input.as_deref()?;
+                let key_expr = self.input2.as_deref()?;
+                if !matches!(base.kind.as_str(),
+                             "var_get" | "attr_get" | "list_get") {
+                    return None;
+                }
+                let base_val = base.eval_expr(vars, out, modules, depth)
+                    .ok()?;
+                let key = key_expr.eval_expr(vars, out, modules, depth)
+                    .ok()?;
+                let raw = match &base_val {
+                    Value::Dict(pairs) => pairs.iter()
+                        .find(|(k, _)| *k == key).map(|(_, v)| v.clone()),
+                    Value::List(items) | Value::Tuple(items) => {
+                        let idx = key.as_num()? as i64;
+                        let i = if idx < 0 {
+                            idx + items.len() as i64
+                        } else { idx };
+                        if i < 0 || i as usize >= items.len() {
+                            None
+                        } else {
+                            Some(items[i as usize].clone())
+                        }
+                    }
+                    _ => None,
+                };
+                if raw.map(|v| v.is_cycle_ref()).unwrap_or(false) {
+                    return base.identity_key(vars, out, modules, depth);
+                }
+                Some(format!("{}[{}]",
+                    base.identity_key(vars, out, modules, depth)?,
+                    key.display()))
+            }
+            _ => None,
+        }
+    }
     /// 比较求值：左右任一空值报错；文本只支持 ==/!= 与字典序
     fn eval_compare(&self, vars: &mut HashMap<String, Value>,
                     out: &mut Vec<String>, modules: &HashMap<String, Block>,
                     depth: usize) -> Result<bool, String> {
         let lv = self.eval_side(true, vars, out, modules, depth)?;
         let rv = self.eval_side(false, vars, out, modules, depth)?;
+        if matches!(self.cmp_op(), "is" | "is not") {
+            // 身份比较：同变量/别名/同路径/循环引用回父容器为同一对象；
+            // 内容相等但不同变量的容器不是同一对象（c is not d）
+            let left_owned;
+            let left_expr: &Block = match &self.input {
+                Some(e) => e,
+                None => {
+                    left_owned = py_expr(&self.left_text, 0)?;
+                    &left_owned
+                }
+            };
+            let right_owned;
+            let right_expr: &Block = match &self.input2 {
+                Some(e) => e,
+                None => {
+                    right_owned = py_expr(&self.right_text, 0)?;
+                    &right_owned
+                }
+            };
+            let lk = left_expr.identity_key(vars, out, modules, depth);
+            let rk = right_expr.identity_key(vars, out, modules, depth);
+            let same = match (&lk, &rk) {
+                (Some(a), Some(b)) if a.starts_with("var:")
+                    && b.starts_with("var:") => a == b,
+                _ => match (&lv, &rv) {
+                    (Value::None, Value::None) => true,
+                    (Value::Bool(a), Value::Bool(b)) => a == b,
+                    (Value::Num(a), Value::Num(b)) => a == b,
+                    (Value::Str(a), Value::Str(b)) => a == b,
+                    _ => false,
+                },
+            };
+            return Ok(if self.cmp_op() == "is" { same } else { !same });
+        }
         if matches!(self.cmp_op(), "in" | "not in") {
             let found = match &rv {
                 Value::List(items) | Value::Tuple(items)
@@ -2755,6 +2912,14 @@ impl Block {
                 match self.eval_param(vars, out, modules, depth) {
                     Ok(v) => {
                         let base = self.left_text.trim().to_string();
+                        // node.next = node / self.next = self：循环引用
+                        let v = if matches!(&self.input,
+                                Some(e) if e.kind == "var_get"
+                                    && e.var() == base)
+                            && matches!(v, Value::Object(_, _)
+                                | Value::Dict(_) | Value::List(_)) {
+                            Value::cycle_marker_for(&v)
+                        } else { v };
                         if py_is_ident(&base)
                             && modules.contains_key(
                                 &format!("class:{base}"))
@@ -2814,6 +2979,15 @@ impl Block {
                 } else {
                     match self.eval_param(vars, out, modules, depth) {
                         Ok(item) => {
+                            // a.append(a)：循环引用标记占位
+                            let item = if matches!(&self.input,
+                                    Some(e) if e.kind == "var_get"
+                                        && e.var() == name)
+                                && matches!(item, Value::List(_)
+                                    | Value::Dict(_)
+                                    | Value::Object(_, _)) {
+                                Value::cycle_marker_for(&item)
+                            } else { item };
                             let path = py_path_segments(
                                 &name, vars, out, modules, depth);
                             match path {
@@ -3100,12 +3274,13 @@ impl Block {
                 }
                 if !handled && self.value.trim() == "update" {
                     match (arg.clone(), py_container_mut(vars, &root, &segs).ok()) {
-                        (Some(Value::Dict(more)), Some(Value::Dict(pairs))) => {
-                            for (k, v) in more {
+                        (Some(v), Some(Value::Dict(pairs)))
+                            if py_dict_pairs(&v).is_some() => {
+                            for (k, val) in py_dict_pairs(&v).unwrap() {
                                 if let Some(slot) = pairs.iter_mut()
                                     .find(|(ek, _)| *ek == k) {
-                                    slot.1 = v;
-                                } else { pairs.push((k, v)); }
+                                    slot.1 = val;
+                                } else { pairs.push((k, val)); }
                             }
                         }
                         (Some(v), Some(Value::Set(items))) => {
@@ -3216,6 +3391,17 @@ impl Block {
                 let name = self.left_text.trim().to_string();
                 match self.eval_param(vars, out, modules, depth) {
                     Ok(rhs) => {
+                        // d['self'] = d / a[0] = a：循环引用标记占位
+                        let rhs = if !self.value.contains(':')
+                            && matches!(&self.input,
+                                Some(e) if e.kind == "var_get"
+                                    && e.var() == name)
+                            && matches!(vars.get(&name),
+                                Some(Value::Dict(_)) | Some(Value::List(_))
+                                | Some(Value::Object(_, _))) {
+                            Value::cycle_marker_for(
+                                vars.get(&name).unwrap())
+                        } else { rhs };
                         if self.value.contains(':') {
                             // 切片赋值：步长 1 可改变长度，扩展切片须等长
                             match py_slice_spec(&self.value, vars, out, modules, depth) {
@@ -3342,7 +3528,27 @@ impl Block {
             }
             "var_set" => {
                 match self.eval_param(vars, out, modules, depth) {
-                    Ok(v) => { vars.insert(self.var().to_string(), v); }
+                    Ok(v) => {
+                        // 别名记录：b = a 时 b 与 a 同一对象（is/id 用）
+                        let alias_key = format!("__alias_{}", self.var());
+                        match &self.input {
+                            Some(e) if e.kind == "var_get"
+                                && matches!(v, Value::List(_)
+                                    | Value::Dict(_) | Value::Set(_)
+                                    | Value::Tuple(_)
+                                    | Value::Object(_, _)) => {
+                                let src = canonical_var(e.var(), vars);
+                                if src != self.var() {
+                                    vars.insert(alias_key,
+                                                Value::Str(src));
+                                } else {
+                                    vars.remove(&alias_key);
+                                }
+                            }
+                            _ => { vars.remove(&alias_key); }
+                        }
+                        vars.insert(self.var().to_string(), v);
+                    }
                     Err(e) => out.push(format!("错误：{e}（赋值）")),
                 }
                 Flow::Normal
@@ -3448,6 +3654,17 @@ fn parse_val(s: &str, vars: &HashMap<String, Value>) -> Option<f64> {
 }
 
 /// Python 真值：0/空文本/空列表/False 为假
+/// 变量别名归一：b = a 后 b 的身份键归到 a（var_set 时记录 __alias_b）
+fn canonical_var(name: &str, vars: &HashMap<String, Value>) -> String {
+    let mut cur = name.to_string();
+    for _ in 0..20 {
+        match vars.get(&format!("__alias_{cur}")) {
+            Some(Value::Str(next)) if next != &cur => cur = next.clone(),
+            _ => break,
+        }
+    }
+    cur
+}
 fn py_truthy(v: &Value) -> bool {
     match v {
         Value::Bool(b) => *b,
@@ -3469,6 +3686,27 @@ fn py_iter_items(v: Value) -> Result<Vec<Value>, String> {
             .map(|c| Value::Str(c.to_string())).collect()),
         Value::Dict(pairs) => Ok(pairs.into_iter().map(|(k, _)| k).collect()),
         _ => Err("空值：对象不可迭代（不是列表/文本）".into()),
+    }
+}
+/// dict.update 参数展开：字典本身或键值对可迭代
+/// （生成器 (k, v) for ... 求值为元组列表）
+fn py_dict_pairs(v: &Value) -> Option<Vec<(Value, Value)>> {
+    match v {
+        Value::Dict(pairs) => Some(pairs.clone()),
+        Value::List(items) | Value::Tuple(items) | Value::Set(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    Value::List(kv) | Value::Tuple(kv)
+                        if kv.len() == 2 => {
+                        out.push((kv[0].clone(), kv[1].clone()));
+                    }
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
     }
 }
 /// 解包赋值：names 与值个数须一致（单名直接赋值）
@@ -3892,19 +4130,19 @@ fn py_container_method(name: &str, container: &mut Value,
         }
         ("update", Value::Dict(pairs)) => {
             need(1)?;
-            match &args[0] {
-                Value::Dict(more) => {
+            match py_dict_pairs(&args[0]) {
+                Some(more) => {
                     for (k, v) in more {
                         if let Some(slot) = pairs.iter_mut()
-                            .find(|(ek, _)| ek == k) {
-                            slot.1 = v.clone();
+                            .find(|(ek, _)| *ek == k) {
+                            slot.1 = v;
                         } else {
-                            pairs.push((k.clone(), v.clone()));
+                            pairs.push((k, v));
                         }
                     }
                     Ok(Value::None)
                 }
-                _ => Err("update 需要字典参数".into()),
+                None => Err("update 需要字典或键值对可迭代".into()),
             }
         }
         ("update", Value::Set(items)) => {
@@ -4182,7 +4420,12 @@ fn split_args(s: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
-    for c in s.chars() {
+    // 生成器表达式顶层 for 之后的逗号是循环变量分隔，不是参数分隔：
+    // update((k, v) for k, v in d.items()) 整体是一个参数
+    let mut in_generator = false;
+    let chars: Vec<char> = s.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        let c = *c;
         match quote {
             Some(q) => {
                 cur.push(c);
@@ -4192,11 +4435,19 @@ fn split_args(s: &str) -> Vec<String> {
                 '"' | '\'' => { quote = Some(c); cur.push(c); }
                 '(' | '[' | '{' => { depth += 1; cur.push(c); }
                 ')' | ']' | '}' => { depth -= 1; cur.push(c); }
-                ',' if depth == 0 => {
+                ',' if depth == 0 && !in_generator => {
                     parts.push(cur.trim().to_string());
                     cur = String::new();
                 }
-                _ => cur.push(c),
+                _ => {
+                    if depth == 0 && c == 'f'
+                        && chars[i..].starts_with(&['f', 'o', 'r', ' '])
+                        && (i == 0 || !chars[i - 1].is_alphanumeric()
+                            && chars[i - 1] != '_') {
+                        in_generator = true;
+                    }
+                    cur.push(c);
+                }
             },
         }
     }
@@ -4703,8 +4954,13 @@ fn call_module_inner(name: &str, args: Vec<(Option<String>, Value)>,
         }
     }
     let mut saved: Vec<(String, Option<Value>)> = Vec::new();
+    let mut saved_alias: Vec<(String, Option<Value>)> = Vec::new();
     for (param, arg) in params.iter().zip(args) {
         saved.push((param.clone(), vars.get(param).cloned()));
+        // 参数身份独立：清掉同名变量旧别名，恢复时还原
+        let alias_key = format!("__alias_{param}");
+        saved_alias.push((alias_key.clone(),
+                          vars.remove(&alias_key)));
         vars.insert(param.clone(), arg);
     }
     let flow = def.body.as_ref()
@@ -4716,6 +4972,12 @@ fn call_module_inner(name: &str, args: Vec<(Option<String>, Value)>,
         match old {
             Some(v) => { vars.insert(param, v); }
             None => { vars.remove(&param); }
+        }
+    }
+    for (alias_key, old) in saved_alias.into_iter().rev() {
+        match old {
+            Some(v) => { vars.insert(alias_key, v); }
+            None => { vars.remove(&alias_key); }
         }
     }
     match flow {
@@ -5891,7 +6153,7 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
     }
     // 成员/身份比较 in / not in / is / is not
     for (kw, op) in [("not in", "not in"), ("in", "in"),
-                     ("is not", "!="), ("is", "==")] {
+                     ("is not", "is not"), ("is", "is")] {
         // 多词关键词逐词定位：先找首词再核对后续
         let first = kw.split(' ').next().unwrap();
         let mut search_from = 0usize;
@@ -6569,7 +6831,12 @@ fn py_expr(src: &str, line: usize) -> Result<Block, String> {
 /// 给语句块参数槽填表达式（文本 + 嵌入表达式块，试运行真求值）
 fn py_set_param(block: &mut Block, expr: &str, line: usize)
     -> Result<(), String> {
-    block.value = expr.trim().to_string();
+    // list_set 的 value 存下标/键、list_method 的 value 存方法名，
+    // 不能被参数文本覆盖（否则 d['self']=d 把 d 当键、
+    // copy.extend(生成器) 方法名丢失）；参数只进 input 槽
+    if !matches!(block.kind.as_str(), "list_set" | "list_method") {
+        block.value = expr.trim().to_string();
+    }
     block.input = Some(Box::new(py_expr(expr, line)?));
     Ok(())
 }
@@ -9454,7 +9721,8 @@ fn settings_path() -> std::path::PathBuf {
 }
 /// AI 助手配置（参考 QwenPaw 模型导入）：服务商列表 + Base URL/API Key
 /// + 拉取/手填模型列表 + 勾选启用模型 + 选默认模型。
-/// AI 功能暂时中断：入口隐藏、默认关闭（配置代码保留）；不预置启用任何模型，
+/// AI 功能保留并显示在模块面板「AI 助手配置」页签，默认关闭不开启；
+/// 不预置启用任何模型，
 /// 未配置模型时只显示入口、不能对话。Key 只存本地 settings.json，
 /// 界面密码框遮罩、不回显明文。
 #[derive(Clone)]
@@ -9493,7 +9761,7 @@ const DEFAULT_SOUL: &str = include_str!("../SOUL.md");
 
 #[derive(Clone)]
 struct AiSettings {
-    assistant_on: bool, // AI 功能暂时中断：默认关闭且入口隐藏，配置代码保留
+    assistant_on: bool, // 启动开关显示在模块面板，默认关闭；关时无悬浮助手
     soul: String,
     selected_provider: String,
     providers: Vec<AiProviderConfig>,
@@ -9579,8 +9847,9 @@ fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>,
     let ai_value = value.as_ref().and_then(|v| v.get("ai_assistant"));
     let mut ai = AiSettings::default();
     if let Some(ai_obj) = ai_value {
-        // AI 功能暂时中断研究：无论旧配置如何都默认关闭、入口隐藏；
-        // 服务商/Key/SOUL 等配置仍照常读入保留，恢复时改回即可。
+        // AI 默认关闭不开启：每次启动都关，旧配置存了开启也不自动开；
+        // 入口与开关显示在模块面板，用户在面板里手动开启才生效。
+        // 服务商/Key/SOUL 等配置照常读入保留。
         ai.assistant_on = false;
         if let Some(soul) = ai_obj.get("soul").and_then(|t| t.as_str()) {
             if !soul.trim().is_empty() { ai.soul = soul.to_string(); }
@@ -9738,7 +10007,7 @@ fn check_latest_version() -> String {
 }
 
 
-/// AI 助手请求（暂时中断，入口隐藏）：用户自选 OpenAI 兼容接口。
+/// AI 助手请求（默认关闭，模块面板开启后可用）：用户自选 OpenAI 兼容接口。
 /// 内容会发送到用户配置的接口；第三方/免费模型可能用对话训练，
 /// 界面里明示勿发隐私，失败/限流如实报错。
 
@@ -9849,7 +10118,7 @@ const FAQ: &[Faq] = &[
         answer: "开发板在分类栏底部的模块面板里导入，目前 OpenMV/K230/ESP32 等还是「未开通」，只能看不能装。已开通的功能扩展导入后，功能列表会新增分类，试运行是模拟值。" },
     Faq { title: "模块面板", core: &["模块面板", "扩展面板"],
         keys: &["打开", "在哪", "芯片"],
-        answer: "点分类栏最底部的芯片图标打开模块面板，里面有模块列表、代码反向生成两个页签，面板可以拖动和缩放。AI 助手功能暂时中断，入口已隐藏。" },
+        answer: "点分类栏最底部的芯片图标打开模块面板，里面有模块面板、AI 助手配置、代码反向生成三个页签，面板可以拖动和缩放。AI 助手默认关闭，开关就在模块面板里，手动开启后右下角才出现悬浮助手。" },
     Faq { title: "AI 模型配置", core: &["模型配置", "配置ai", "配置模型", "连通测试", "闪电", "api key", "apikey"],
         keys: &["ai", "模型", "连接", "测试"],
         answer: "模块面板「AI 助手配置」页签：选服务商→拉取模型列表（或手填）→勾选启用→选默认模型。模型行尾的小闪电可以单独测这个模型通不通，显示延迟或失败原因。助教推荐非推理的免费模型。" },
@@ -9861,7 +10130,7 @@ const FAQ: &[Faq] = &[
         answer: "SOUL 是 AI 助教的人格说明，在模块面板「AI 助手配置」里可以改、单独保存，也能打开/导出 SOUL.md 文件，改乱了可以重置为默认。" },
     Faq { title: "AI 生成代码", core: &["生成代码模式", "ai生成代码", "生成积木模式", "描述生成"],
         keys: &["ai", "生成", "程序"],
-        answer: "AI 生成代码功能暂时中断，入口已隐藏。代码反向生成仍可用：粘贴 Python 到模块面板代码反向框，点「解析并生成积木」。" },
+        answer: "AI 生成代码在模块面板「AI 助手配置」页签里，默认关闭：先打开面板上方的启动开关并配置好模型，再描述需求生成，代码会自动写入代码反向框，检查后点「解析并生成积木」。" },
     Faq { title: "代码反向生成", core: &["反向生成", "代码变积木", "粘贴代码"],
         keys: &["python", "解析"],
         answer: "右侧「查看代码」旁点「反向生成」（或模块面板「代码反向生成」页签）粘贴 Python 代码，点解析就生成积木链。支持基础语法（print/赋值/if/for/while/def 等）、三引号文档字符串、常见库 import（无操作/模拟），超出范围会报行号、整段不生成，改掉那行再试。" },
@@ -9957,7 +10226,7 @@ const FAQ: &[Faq] = &[
         answer: "右侧面板上方有搜索框，输入名字或意思（如「延时」「大于」）就能找到积木，点一下创建、拖出来放画布，也可以定位到左侧列表。" },
     Faq { title: "画布缩放整理", core: &["缩放", "画布", "整理积木", "积木不见了"],
         keys: &["放大", "缩小", "平移", "找不到"],
-        answer: "画布右下角 +、-、复位调缩放，拖空白处平移。积木太乱时右键空白选「整理积木」自动排齐。" },
+        answer: "画布右下角 +、- 调缩放，复位把缩放回 1 并以全部积木的几何中心对齐画布中心，拖空白处平移。积木太乱时右键空白选「整理积木」自动排齐。" },
     Faq { title: "扩展导入", core: &["扩展", "导入功能"],
         keys: &["启用", "停用", "收藏"],
         answer: "模块面板里导入已开通的功能扩展，功能列表会新增对应分类；停用后分类消失，画布上残留的该扩展积木试运行会报错说明。常用扩展可以收藏。" },
@@ -10620,6 +10889,31 @@ fn point_in_triangle(p: egui::Pos2, tri: [egui::Pos2; 3]) -> bool {
     !(neg && pos)
 }
 
+/// 全部积木链包围盒并集的几何中心（画布坐标）；无积木返回 None。
+fn blocks_geometric_center(blocks: &[Block]) -> Option<egui::Pos2> {
+    let mut min = egui::pos2(f32::INFINITY, f32::INFINITY);
+    let mut max = egui::pos2(f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for b in blocks {
+        min.x = min.x.min(b.x);
+        min.y = min.y.min(b.y);
+        max.x = max.x.max(b.x + b.chain_width());
+        max.y = max.y.max(b.y + b.chain_height());
+    }
+    if blocks.is_empty() { None }
+    else { Some(egui::pos2((min.x + max.x) / 2.0, (min.y + max.y) / 2.0)) }
+}
+
+/// 复位（zoom 回到 1.0）时的 pan：让积木几何中心落在画布中心，
+/// 而不是把平移清零后积木偏在左上。无积木时 pan 归零。
+/// 屏幕坐标 = canvas_rect.min + pan + 画布坐标 * zoom，
+/// 故 pan = 画布中心 - canvas_rect.min - 几何中心（zoom=1）。
+fn reset_view_pan(canvas_rect: egui::Rect, blocks: &[Block]) -> egui::Vec2 {
+    match blocks_geometric_center(blocks) {
+        Some(center) => canvas_rect.center() - canvas_rect.min - center.to_vec2(),
+        None => egui::Vec2::ZERO,
+    }
+}
+
 /// 拖拽链屏幕包围盒（删除判定以积木本体为准，不看鼠标）
 fn block_screen_rect(b: &Block, canvas_rect: egui::Rect,
                      pan: egui::Vec2, zoom: f32) -> egui::Rect {
@@ -10781,7 +11075,7 @@ struct App {
     ai_pending_input_tokens: usize,
     ai_last_usage: String, // 本次用量一行（真实 usage 或估算/缓存）
     ai_assistant_rect: Option<egui::Rect>, // 上帧矩形，画布屏蔽点击/缩放
-    ai_settings: AiSettings,       // 启动默认开启，用户自选接口/模型/Key
+    ai_settings: AiSettings,       // 默认关闭，开关在模块面板，用户自选接口/模型/Key
     ai_config_msg: String,
     ai_model_input: String,        // 手填模型名
     ai_model_search: String,       // 模型列表搜索（学 QwenPaw 筛选）
@@ -10831,7 +11125,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.80 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.81 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -11008,7 +11302,7 @@ impl App {
                                         ui.set_width(panel_w - 68.0);
                                         ui.strong("模型导入");
                                         ui.label(egui::RichText::new(
-                                            "启动开关在本面板上方（默认开启）。选服务商，填 Base URL + API Key，\
+                                            "启动开关在本面板上方（默认关闭）。选服务商，填 Base URL + API Key，\
                                              拉取或手填模型，勾选启用并选默认模型后即可对话。")
                                             .size(11.0)
                                             .color(ui.visuals().weak_text_color()));
@@ -11627,10 +11921,16 @@ impl App {
             let _ = tx.send(ai_chat(provider, model, messages, max_tokens));
         });
     }
-    /// AI 生成代码：输入框在右侧终端区，描述需求 -> AI 生成
-    /// 受限 Python -> 写入代码反向输入框。未配置/空描述如实报错。
+    /// AI 生成代码：输入框在模块面板「AI 助手配置」页签，描述需求
+    /// -> AI 生成受限 Python -> 写入代码反向输入框。
+    /// 默认关闭：未开启/未配置/空描述如实报错，不发请求。
     fn start_ai_blocks_generation(&mut self, prompt: String) {
         if self.ai_blocks_rx.is_some() { return; }
+        if !self.ai_settings.assistant_on {
+            self.ai_blocks_msg =
+                "错误：AI 助手默认关闭，请先打开模块面板上方的启动开关。".into();
+            return;
+        }
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() {
             self.ai_blocks_msg = "错误：先描述想要的程序，如「重复 5 次输出计数」".into();
@@ -11695,7 +11995,7 @@ impl App {
             }
         }
         self.output.push(self.ai_blocks_msg.clone());
-        // 输入在终端区、代码框在模块面板：生成后自动打开代码反向页签
+        // 生成后自动切到代码反向页签看写入的代码
         self.ext_tab = "code".into();
         self.show_extension_manager = true;
         self.ext_panel_just_opened = true;
@@ -13278,7 +13578,7 @@ impl eframe::App for App {
           }
         }
 
-        // 模块面板（AI 生成输入在终端区，代码写入代码反向页签）
+        // 模块面板（模块列表 / AI 助手配置 / 代码反向生成三页签）
         if self.ext_tab == "ai" { self.ext_tab = "code".into(); }
         if self.show_extension_manager {
             let ext_list = self.extensions.clone();
@@ -13289,6 +13589,7 @@ impl eframe::App for App {
             let mut toggles: Vec<(String, bool)> = Vec::new();
             let mut fav_toggles: Vec<String> = Vec::new();
             let mut code_reverse_generate = false;
+            let mut ai_generate_request = false;
             let mut hover_preview: Option<Extension> = None;
             // 筛选选项：全部/收藏/最近/已启用 + 各扩展分类
             let mut filters: Vec<String> = vec!["全部".into(), "收藏".into(),
@@ -13416,8 +13717,8 @@ impl eframe::App for App {
                             2.2, bar_colour);
                     }
                     ui.horizontal(|ui| {
-                        // AI 助手配置页签已隐藏（功能暂时中断，配置代码保留）
                         for (tab, label) in [("modules", "模块面板"),
+                                             ("ai_config", "AI 助手配置"),
                                              ("code", "代码反向生成")] {
                             let selected = self.ext_tab == tab;
                             if ui.add_sized([132.0, 30.0],
@@ -13426,6 +13727,25 @@ impl eframe::App for App {
                                 self.ext_tab = tab.into();
                             }
                         }
+                    });
+                    // AI 启动开关常驻模块面板（默认关闭不开启）：
+                    // 关时右下角无悬浮助手、AI 生成代码不可用，
+                    // 配置保留在「AI 助手配置」页签。
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.checkbox(&mut self.ai_settings.assistant_on,
+                                       "启动 AI 助手").changed() {
+                            if !self.ai_settings.assistant_on {
+                                self.show_ai_assistant = false;
+                            }
+                            self.save_all_settings();
+                        }
+                        ui.label(egui::RichText::new(
+                            if self.ai_settings.assistant_on {
+                                "已开启：右下角显示悬浮助手；下次启动仍默认关闭。"
+                            } else {
+                                "默认关闭：不显示悬浮助手，AI 生成代码不可用；配置在「AI 助手配置」页签。"
+                            }).size(12.0)
+                            .color(ui.visuals().weak_text_color()));
                     });
                     blank_rects.push(ui.separator().rect);
                     if self.ext_tab == "modules" {
@@ -13463,8 +13783,44 @@ impl eframe::App for App {
                     if self.ext_tab == "ai_config" {
                         ui.label(egui::RichText::new("AI 助手配置").strong().size(16.0));
                         ui.label(egui::RichText::new(
-                            "服务商、模型、API Key、连通测试与助教人格（SOUL）都在这里配置；启动开关在本面板上方。悬浮 AI 助手只识别终端输出并匹配常见问题，AI 生成代码在右侧终端区、直接调用这里配置的 API，生成后写入代码反向框。")
+                            "服务商、模型、API Key、连通测试与助教人格（SOUL）都在这里配置；启动开关在本面板上方，默认关闭。开启后悬浮 AI 助手只识别终端输出并匹配常见问题；AI 生成代码也在本页签，直接调用这里配置的 API，生成后写入代码反向框。")
                             .size(12.0).color(ui.visuals().weak_text_color()));
+                        ui.horizontal(|ui| {
+                            ui.strong("AI 生成代码");
+                            ui.label(egui::RichText::new(
+                                if self.ai_settings.assistant_on {
+                                    "描述需求，生成后自动写入代码反向框"
+                                } else { "默认关闭，先打开上方启动开关" })
+                                .size(12.0)
+                                .color(ui.visuals().weak_text_color()));
+                        });
+                        ui.add(egui::TextEdit::multiline(
+                                &mut self.ai_blocks_prompt)
+                            .hint_text("描述想要的程序，如：重复 5 次输出计数")
+                            .desired_rows(2)
+                            .desired_width(ui.available_width()));
+                        ui.horizontal(|ui| {
+                            let generating = self.ai_blocks_rx.is_some();
+                            if ui.add_enabled(
+                                    self.ai_settings.assistant_on
+                                        && !generating,
+                                    egui::Button::new(if generating {
+                                        "生成中..."
+                                    } else { "生成代码" })).clicked() {
+                                ai_generate_request = true;
+                            }
+                            if !self.ai_blocks_msg.is_empty() {
+                                let is_err = self.ai_blocks_msg
+                                    .starts_with("错误");
+                                ui.label(egui::RichText::new(
+                                    &self.ai_blocks_msg).size(12.0)
+                                    .color(if is_err {
+                                        egui::Color32::from_rgb(255, 59, 48)
+                                    } else {
+                                        ui.visuals().weak_text_color()
+                                    }));
+                            }
+                        });
                         let fill_h = (ui.available_height() - 8.0).max(80.0);
                         egui::ScrollArea::vertical().id_salt("ai_config")
                             .auto_shrink([false, false])
@@ -13708,6 +14064,10 @@ impl eframe::App for App {
             if code_reverse_generate && self.apply_code_reverse() {
                 self.show_extension_manager = false;
             }
+            if ai_generate_request {
+                let prompt = self.ai_blocks_prompt.clone();
+                self.start_ai_blocks_generation(prompt);
+            }
             for id in fav_toggles {
                 if self.favorite_extensions.contains(&id) {
                     self.favorite_extensions.retain(|x| x != &id);
@@ -13895,7 +14255,10 @@ impl eframe::App for App {
                     match label {
                         "+" => self.zoom = (self.zoom * 1.15).min(2.5),
                         "-" => self.zoom = (self.zoom / 1.15).max(0.4),
-                        _ => { self.zoom = 1.0; self.pan = egui::Vec2::ZERO; }
+                        // 复位：缩放回 1.0，并以全部积木的几何中心
+                        // 对齐画布中心（无积木时平移归零）
+                        _ => { self.zoom = 1.0;
+                               self.pan = reset_view_pan(canvas_rect, &self.canvas); }
                     }
                     if label != "复位" {
                         self.pan = center - canvas_rect.min - before * self.zoom;
@@ -14569,7 +14932,7 @@ impl eframe::App for App {
                                         }
                                         // 同类功能下拉切换：比较/四则/逻辑与或
                                         let op_options: &[&str] = match b.kind.as_str() {
-                                            "compare" => &["<", ">", "<=", ">=", "==", "!="],
+                                            "compare" => &["<", ">", "<=", ">=", "==", "!=", "is", "is not"],
                                             "math_arith" => &["+", "-", "*", "/", "%"],
                                             "logic_op" => &["与", "或"],
                                             _ => &[],
@@ -14949,7 +15312,7 @@ impl eframe::App for App {
         }
 
         // AI 助手悬浮帮助：右下角按钮 + 聊天面板（类似网页悬浮客服）。
-        // AI 功能暂时中断：assistant_on 恒为 false，按钮和面板都不显示。
+        // 默认关闭：只在模块面板手动开启后才显示按钮和面板。
         if self.ai_settings.assistant_on {
             let screen = ctx.screen_rect();
             let panel_w = (screen.width() - 36.0).clamp(280.0, 380.0);
@@ -15987,6 +16350,23 @@ mod tests {
             "7".to_string(), "42".to_string(), "True".to_string(),
             "(1, 5)".to_string()]);
 
+        // 用户定义 deep_copy(obj, memo=None) 优先于内置别名：
+        // 循环引用 d['self']=d、生成器 extend/update、is/is not
+        let deep_code = "def deep_copy(obj, memo=None):\n    if memo is None:\n        memo = {}\n    if id(obj) in memo:\n        return memo[id(obj)]\n    if isinstance(obj, dict):\n        copy = {}\n        memo[id(obj)] = copy\n        copy.update((k, deep_copy(v, memo)) for k, v in obj.items())\n        return copy\n    if isinstance(obj, list):\n        copy = []\n        memo[id(obj)] = copy\n        copy.extend(deep_copy(item, memo) for item in obj)\n        return copy\n    return obj\nd = {\"a\": [1, 2]}\nd[\"self\"] = d\nc = deep_copy(d)\nprint(c[\"self\"] is c)\nprint(c is not d)\nprint(c[\"a\"])\nc[\"a\"].append(3)\nprint(d[\"a\"])\nprint(c)\ne = d\nprint(e is d)\na = []\na.append(a)\nprint(a[0] is a)\nprint(a)\nprint(deepcopy([1], {}))\n";
+        let (chain_dc, _, _) =
+            parse_python_to_blocks(deep_code).unwrap();
+        let mut map_dc = HashMap::new();
+        collect_modules(&chain_dc, &mut map_dc);
+        let mut out_dc = Vec::new();
+        chain_dc.run(&mut HashMap::new(), &mut out_dc, &map_dc,
+                     0, 0, 0);
+        assert_eq!(out_dc, vec![
+            "True".to_string(), "True".to_string(),
+            "[1, 2]".to_string(), "[1, 2]".to_string(),
+            "{'a': [1, 2, 3], 'self': {...}}".to_string(),
+            "True".to_string(), "True".to_string(),
+            "[[...]]".to_string(), "[1]".to_string()]);
+
         // AI 生成代码：围栏提取 + 受限提示词 + 块数 + 解析失败带行号
         assert_eq!(extract_python_code(
             "好的\n```python\nprint(1)\n```\n完成"), "print(1)");
@@ -16676,7 +17056,7 @@ mod tests {
 
     #[test]
     fn ai_assistant_user_configured() {
-        // AI 暂时中断：默认关闭、服务商列表齐全、无任何模型预置启用
+        // AI 显示在模块面板、默认关闭、服务商齐全、无模型预置启用
         let mut settings = AiSettings::default();
         assert!(!settings.assistant_on);
         let names: Vec<&str> = settings.providers.iter()
@@ -16783,6 +17163,29 @@ mod tests {
         let key1 = ai_model_test_key(&provider, "kilo-auto/free");
         provider.base_url = "https://example.com/v1".into();
         assert_ne!(key1, ai_model_test_key(&provider, "kilo-auto/free"));
+    }
+
+    #[test]
+    fn reset_centers_blocks_geometric_center() {
+        let canvas = egui::Rect::from_min_size(
+            egui::pos2(200.0, 100.0), egui::vec2(800.0, 600.0));
+        // 无积木：pan 归零
+        assert_eq!(reset_view_pan(canvas, &[]), egui::Vec2::ZERO);
+        assert_eq!(blocks_geometric_center(&[]), None);
+        // 两条链散布：几何中心 = 包围盒并集中心，复位后落在画布中心
+        let mut a = Block::new("text_print", "输出", [255,159,10], "1");
+        a.x = -300.0; a.y = 500.0;
+        let mut b = Block::new("text_print", "输出", [255,159,10], "2");
+        b.x = 900.0; b.y = -200.0;
+        let blocks = vec![a, b];
+        let center = blocks_geometric_center(&blocks).unwrap();
+        let expect = egui::pos2(
+            (-300.0 + 900.0 + blocks[1].chain_width()) / 2.0,
+            (-200.0 + 500.0 + blocks[0].chain_height()) / 2.0);
+        assert_eq!(center, expect);
+        let pan = reset_view_pan(canvas, &blocks);
+        // zoom=1 时几何中心的屏幕坐标应正好是画布中心
+        assert_eq!(canvas.min + pan + center.to_vec2(), canvas.center());
     }
 
     #[test]
