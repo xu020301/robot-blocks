@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! RobotBlocks 全 Rust 原生版 v0.85
+//! RobotBlocks 全 Rust 原生版 v0.86
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -7,7 +7,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.84";
+const VERSION: &str = "0.86";
 /// 界面语言（中/英）：顶栏小地球图标切换，持久化 settings.json
 /// 的 ui_language；积木绘制层无 App 引用，用全局标志同步，
 /// App.lang_en 为真值源，启动/切换时写入。
@@ -10182,34 +10182,170 @@ fn version_newer(latest: &str, current: &str) -> bool {
     }
     false
 }
-/// 查询 GitHub Releases 最新版（阻塞调用，须在线程里跑）。
-/// 只提示不下载安装；网络失败/无发布如实返回说明。
-fn check_latest_version() -> String {
+/// 自动更新事件：检查/下载在后台线程，安装重启回 UI 线程
+/// （先自动保存再替换，避免丢积木）。
+enum UpdateEvent {
+    Status(String),
+    Available { tag: String, url: String, size: u64 },
+    Progress(String),
+    ReadyToRestart(std::path::PathBuf),
+    Failed(String),
+}
+/// 查询 GitHub Releases 最新版（阻塞，线程里跑）：
+/// 有新版且带 robot-blocks.exe 资产时返回下载地址。
+fn check_latest_version() -> UpdateEvent {
     let url = "https://api.github.com/repos/xu020301/robot-blocks/releases/latest";
     match ureq::get(url)
         .set("User-Agent", "RobotBlocks")
         .set("Accept", "application/vnd.github+json")
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(15))
         .call() {
         Ok(resp) => match resp.into_string() {
             Ok(text) => {
-                let tag = serde_json::from_str::<serde_json::Value>(&text).ok()
-                    .and_then(|v| v.get("tag_name")
-                        .and_then(|t| t.as_str()).map(|t| t.to_string()));
+                let v = serde_json::from_str::<serde_json::Value>(&text).ok();
+                let tag = v.as_ref()
+                    .and_then(|v| v.get("tag_name"))
+                    .and_then(|t| t.as_str()).map(|t| t.to_string());
                 match tag {
-                    Some(tag) if version_newer(&tag, VERSION) =>
-                        format!("发现新版本 {tag}（当前 v{VERSION}），\
-                                 请到 GitHub Releases 下载"),
-                    Some(tag) =>
-                        format!("已是最新版本（最新 {tag}，当前 v{VERSION}）"),
-                    None => "检查更新失败：响应里没有版本号".into(),
+                    Some(tag) if version_newer(&tag, VERSION) => {
+                        let asset = v.as_ref()
+                            .and_then(|v| v.get("assets"))
+                            .and_then(|a| a.as_array())
+                            .and_then(|arr| arr.iter().find(|a|
+                                a.get("name").and_then(|n| n.as_str())
+                                    == Some("robot-blocks.exe"))
+                                .or_else(|| arr.iter().find(|a|
+                                    a.get("name").and_then(|n| n.as_str())
+                                        .map(|n| n.ends_with(".exe"))
+                                        .unwrap_or(false))));
+                        match asset {
+                            Some(a) => UpdateEvent::Available {
+                                tag,
+                                url: a.get("browser_download_url")
+                                    .and_then(|u| u.as_str())
+                                    .unwrap_or("").to_string(),
+                                size: a.get("size")
+                                    .and_then(|n| n.as_u64()).unwrap_or(0),
+                            },
+                            None => UpdateEvent::Status(format!(
+                                "发现新版本 {tag}，但该 Release 没有 exe 资产，无法自动更新")),
+                        }
+                    }
+                    Some(tag) => UpdateEvent::Status(format!(
+                        "已是最新版本（最新 {tag}，当前 v{VERSION}）")),
+                    None => UpdateEvent::Failed(
+                        "检查更新失败：响应里没有版本号".into()),
                 }
             }
-            Err(e) => format!("检查更新失败：读取响应出错 {e}"),
+            Err(e) => UpdateEvent::Failed(
+                format!("检查更新失败：读取响应出错 {e}")),
         },
-        Err(ureq::Error::Status(404, _)) =>
-            "暂无正式发布版本（GitHub Releases 为空）".into(),
-        Err(e) => format!("检查更新失败（网络）：{e}"),
+        Err(ureq::Error::Status(404, _)) => UpdateEvent::Status(
+            "暂无正式发布版本（GitHub Releases 为空）".into()),
+        Err(e) => UpdateEvent::Failed(
+            format!("检查更新失败（网络）：{e}")),
+    }
+}
+/// 真下载新版 exe 到当前 exe 旁的 .new 文件，带进度；
+/// 校验大小与 MZ 头，任一步失败如实报错、不动现版本。
+fn download_update(url: &str, size: u64,
+                   tx: &std::sync::mpsc::Sender<UpdateEvent>) {
+    use std::io::{Read, Write};
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => { let _ = tx.send(UpdateEvent::Failed(
+            format!("更新失败：找不到当前程序路径 {e}"))); return; }
+    };
+    let tmp = exe.with_extension("exe.new");
+    let resp = match ureq::get(url)
+        .set("User-Agent", "RobotBlocks")
+        .timeout(std::time::Duration::from_secs(600))
+        .call() {
+        Ok(r) => r,
+        Err(e) => { let _ = tx.send(UpdateEvent::Failed(
+            format!("下载更新失败（网络）：{e}"))); return; }
+    };
+    let mut reader = resp.into_reader();
+    let mut file = match std::fs::File::create(&tmp) {
+        Ok(f) => f,
+        Err(e) => { let _ = tx.send(UpdateEvent::Failed(format!(
+            "下载更新失败：无法写入 {}（{e}），请把程序放到可写目录",
+            tmp.display()))); return; }
+    };
+    let mut buf = [0u8; 65536];
+    let (mut done, mut last_pct) = (0u64, u64::MAX);
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(e) = file.write_all(&buf[..n]) {
+                    let _ = std::fs::remove_file(&tmp);
+                    let _ = tx.send(UpdateEvent::Failed(
+                        format!("下载更新失败：写文件出错 {e}")));
+                    return;
+                }
+                done += n as u64;
+                if size > 0 {
+                    let pct = done * 100 / size;
+                    if pct != last_pct {
+                        last_pct = pct;
+                        let _ = tx.send(UpdateEvent::Progress(format!(
+                            "正在下载更新 {pct}%（{:.1}/{:.1} MB）",
+                            done as f64 / 1048576.0,
+                            size as f64 / 1048576.0)));
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                let _ = tx.send(UpdateEvent::Failed(
+                    format!("下载更新失败：读取中断 {e}")));
+                return;
+            }
+        }
+    }
+    if let Err(e) = file.flush() {
+        let _ = tx.send(UpdateEvent::Failed(
+            format!("下载更新失败：{e}"))); return;
+    }
+    drop(file);
+    if size > 0 && done != size {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = tx.send(UpdateEvent::Failed(format!(
+            "下载更新失败：文件不完整（{done}/{size} 字节），已丢弃")));
+        return;
+    }
+    let head_ok = std::fs::read(&tmp)
+        .map(|b| b.len() > 1_000_000 && &b[..2] == b"MZ")
+        .unwrap_or(false);
+    if !head_ok {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = tx.send(UpdateEvent::Failed(
+            "下载更新失败：文件校验不通过（非 Windows exe），已丢弃".into()));
+        return;
+    }
+    let _ = tx.send(UpdateEvent::ReadyToRestart(tmp));
+}
+/// 替换当前 exe 并返回其路径：运行中的 exe 不能覆盖，
+/// 但可改名——旧版改 .old、新版改回原名，失败回滚。
+fn install_update(tmp: &std::path::Path)
+        -> Result<std::path::PathBuf, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("找不到当前程序路径：{e}"))?;
+    let old = exe.with_extension("exe.old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&exe, &old)
+        .map_err(|e| format!("替换失败（改名旧版）：{e}"))?;
+    if let Err(e) = std::fs::rename(tmp, &exe) {
+        let _ = std::fs::rename(&old, &exe); // 回滚
+        return Err(format!("替换失败（启用新版）：{e}，已恢复旧版"));
+    }
+    Ok(exe)
+}
+/// 启动时清掉上次更新留下的 .old 旧版
+fn cleanup_old_exe() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::fs::remove_file(exe.with_extension("exe.old"));
     }
 }
 
@@ -11273,7 +11409,10 @@ struct App {
     ai_blocks_pending_cache_key: Option<String>,
     ai_blocks_input_tokens: usize,
     update_status: String,
-    update_rx: Option<std::sync::mpsc::Receiver<String>>,
+    update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
+    pending_update: Option<(String, String, u64)>, // tag/url/size
+    update_auto_install: bool, // 本次检查是否自动下载安装（启动/开启时）
+    update_downloading: bool,
     show_ai_assistant: bool,       // 右下角悬浮 AI 助手面板
     ai_input: String,
     ai_messages: Vec<(bool, String)>, // (是否用户, 内容)
@@ -11334,7 +11473,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.85 就绪".to_string()];
+        let mut output0 = vec![format!("RobotBlocks v{VERSION} 就绪").to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false, lang_en: lang_en0,
@@ -11388,7 +11527,8 @@ impl Default for App {
                ai_blocks_msg: String::new(), ai_blocks_rx: None,
                ai_blocks_pending_cache_key: None, ai_blocks_input_tokens: 0,
                update_status: String::new(),
-               update_rx: None,
+               update_rx: None, pending_update: None,
+               update_auto_install: false, update_downloading: false,
                show_ai_assistant: false,
                ai_input: String::new(),
                ai_messages: Vec::new(),
@@ -11410,8 +11550,9 @@ impl Default for App {
                ai_model_test_rx: None, ai_model_testing: None,
                ai_model_test_results: HashMap::new() };
         app.rebuild_cats();
+        cleanup_old_exe();
         if app.auto_update {
-            app.start_update_check();
+            app.start_update_check(true);
         }
         app
     }
@@ -11432,15 +11573,28 @@ impl App {
             "Language: English".into()
         } else { "界面语言：中文".into() });
     }
-    /// 线程里查最新版，结果经 channel 回 UI，不卡界面、不自动下载
-    fn start_update_check(&mut self) {
+    /// 线程里查最新版；auto_install 时有新版直接下载安装重启，
+    /// 手动检查只提示，点「下载并更新」才装。
+    fn start_update_check(&mut self, auto_install: bool) {
         if self.update_rx.is_some() { return; }
+        self.update_auto_install = auto_install;
         self.update_status = "正在检查更新...".into();
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let (tx, rx) = std::sync::mpsc::channel::<UpdateEvent>();
         self.update_rx = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(check_latest_version());
         });
+    }
+    /// 后台下载新版，进度经 channel 回 UI
+    fn start_update_download(&mut self) {
+        if self.update_downloading { return; }
+        let Some((tag, url, size)) = self.pending_update.clone()
+            else { return; };
+        self.update_downloading = true;
+        self.update_status = format!("正在下载 {tag} ...");
+        let (tx, rx) = std::sync::mpsc::channel::<UpdateEvent>();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || download_update(&url, size, &tx));
     }
     /// AI 上下文：当前生成代码 + 选中积木 + 最近输出（含报错），
     /// 只带学习相关内容，截断防超长。
@@ -12623,22 +12777,82 @@ impl eframe::App for App {
                 self.flyout_spring.target = 0.0;
             }
         }
-        // 更新检查结果回 UI
-        if let Some(rx) = &self.update_rx {
-            match rx.try_recv() {
-                Ok(msg) => {
-                    self.update_status = msg.clone();
-                    self.output.push(msg);
-                    self.update_rx = None;
+        // 更新检查/下载结果回 UI
+        if self.update_rx.is_some() {
+            let mut events = Vec::new();
+            let mut disconnected = false;
+            if let Some(rx) = &self.update_rx {
+                loop {
+                    match rx.try_recv() {
+                        Ok(ev) => events.push(ev),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true; break;
+                        }
+                    }
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.update_status = "检查更新失败：线程异常结束".into();
-                    self.update_rx = None;
+            }
+            if events.is_empty() && !disconnected {
+                ctx.request_repaint_after(
+                    std::time::Duration::from_millis(200));
+            }
+            for ev in events {
+                match ev {
+                    UpdateEvent::Status(msg) => {
+                        self.update_status = msg.clone();
+                        self.output.push(msg);
+                        self.update_rx = None;
+                    }
+                    UpdateEvent::Available { tag, url, size } => {
+                        self.update_status = format!(
+                            "发现新版本 {tag}（当前 v{VERSION}）");
+                        self.output.push(self.update_status.clone());
+                        self.pending_update = Some((tag, url, size));
+                        self.update_rx = None;
+                        if self.update_auto_install {
+                            self.start_update_download();
+                        }
+                    }
+                    UpdateEvent::Progress(msg) => {
+                        self.update_status = msg;
+                    }
+                    UpdateEvent::ReadyToRestart(tmp) => {
+                        self.update_downloading = false;
+                        self.update_rx = None;
+                        self.write_autosave(); // 重启前保存积木
+                        match install_update(&tmp) {
+                            Ok(exe) => {
+                                self.update_status =
+                                    "更新完成，正在重启...".into();
+                                match std::process::Command::new(&exe)
+                                    .spawn() {
+                                    Ok(_) => std::process::exit(0),
+                                    Err(e) => {
+                                        self.update_status = format!(
+                                            "新版已替换但启动失败：{e}，请手动重新打开程序");
+                                        self.output.push(
+                                            self.update_status.clone());
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                self.update_status = e.clone();
+                                self.output.push(e);
+                            }
+                        }
+                    }
+                    UpdateEvent::Failed(msg) => {
+                        self.update_downloading = false;
+                        self.update_status = msg.clone();
+                        self.output.push(msg);
+                        self.update_rx = None;
+                    }
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(
-                        std::time::Duration::from_millis(200));
-                }
+            }
+            if disconnected && self.update_rx.is_some() {
+                self.update_downloading = false;
+                self.update_status = "更新失败：线程异常结束".into();
+                self.update_rx = None;
             }
         }
         // AI 助手结果回 UI（后台线程请求，不卡界面）
@@ -13017,20 +13231,34 @@ impl eframe::App for App {
                         "https://github.com/xu020301/robot-blocks");
                     ui.separator();
                     if ui.checkbox(&mut self.auto_update,
-                        if en { "Auto update (check on start)" } else { "自动更新（启动时检查新版本）" }).changed() {
+                        if en { "Auto update (download & install on start)" } else { "自动更新（启动时检查并自动下载安装）" }).changed() {
                         self.save_all_settings();
                         if self.auto_update {
-                            self.start_update_check();
+                            self.start_update_check(true);
                         } else {
                             self.update_status =
                                 "自动更新已关闭，可手动检查".into();
                         }
                     }
                     ui.label(egui::RichText::new(
-                        if en { "Check and notify only" } else { "只检查并提示，不自动下载安装" })
+                        if en { "Downloads the new exe, replaces this one and restarts; blocks are autosaved first" } else { "真下载新版 exe 替换本程序并重启，重启前自动保存积木" })
                         .size(11.0).color(ui.visuals().weak_text_color()));
                     if ui.button(if en { "Check for updates" } else { "检查更新" }).clicked() {
-                        self.start_update_check();
+                        self.start_update_check(false);
+                    }
+                    if let Some((tag, _, _)) = &self.pending_update {
+                        let label = if self.update_downloading {
+                            if en { "Downloading...".to_string() }
+                            else { "下载中...".to_string() }
+                        } else if en {
+                            format!("Download & update to {tag}")
+                        } else {
+                            format!("下载并更新到 {tag}")
+                        };
+                        if ui.add_enabled(!self.update_downloading,
+                            egui::Button::new(label)).clicked() {
+                            self.start_update_download();
+                        }
                     }
                     if !self.update_status.is_empty() {
                         ui.label(&self.update_status);
@@ -13243,26 +13471,26 @@ impl eframe::App for App {
             });
             ui.separator();
             ui.label(if en { "Terminal (system commands)" } else { "终端（系统命令）" });
-            // 常用快捷指令
-            let shortcuts: [(&str, &str); 8] = if en {
-                [("Dir", "dir"), ("Path", "cd"), ("Cargo", "cargo --version"),
-                 ("Rust", "rustc --version"), ("Git status", "git status"),
-                 ("Git pull", "git pull"), ("Serial", "mode"),
-                 ("Clear", "__clear__")]
-            } else {
-                [("目录", "dir"), ("当前路径", "cd"), ("Cargo版本", "cargo --version"),
-                 ("Rust版本", "rustc --version"), ("Git状态", "git status"),
-                 ("Git同步", "git pull"), ("串口列表", "mode"),
-                 ("清屏", "__clear__")]
-            };
-            let mut run_cmd: Option<String> = None;
-            ui.horizontal_wrapped(|ui| {
-                for (label, cmd) in shortcuts {
-                    if ui.small_button(label).clicked() {
-                        run_cmd = Some(cmd.to_string());
+            // 终端快捷只保留正式两项：串口列表（真枚举）/清屏
+            ui.horizontal(|ui| {
+                if ui.button(if en { "Serial ports" } else { "串口列表" }).clicked() {
+                    self.refresh_serial_ports();
+                    if self.serial_ports.is_empty() {
+                        self.output.push(if en {
+                            "No serial device".into()
+                        } else { "未检测到串口设备".into() });
+                    } else {
+                        let ports = self.serial_ports.join(", ");
+                        self.output.push(if en {
+                            format!("Serial ports: {ports}")
+                        } else { format!("串口列表：{ports}") });
                     }
                 }
+                if ui.button(if en { "Clear" } else { "清屏" }).clicked() {
+                    self.output.clear();
+                }
             });
+            let mut run_cmd: Option<String> = None;
             let resp = ui.text_edit_singleline(&mut self.term_input);
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 run_cmd = Some(self.term_input.trim().to_string());
