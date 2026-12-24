@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.73
+//! RobotBlocks 全 Rust 原生版 v0.74
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -4781,7 +4781,7 @@ const FAQ: &[Faq] = &[
         answer: "模块面板「代码反向生成」页签粘贴 Python 代码，点解析就生成积木链。支持基础语法（print/赋值/if/for/while/def 等），超出范围会报行号、整段不生成，改掉那行再试。" },
     Faq { title: "目标语言", core: &["micropython", "python区别", "目标语言"],
         keys: &["代码", "区别"],
-        answer: "设置里可以切换生成 Python 还是 MicroPython，右侧代码预览会跟着变。积木逻辑一样，区别主要在导入库的写法，MicroPython 是给开发板用的精简版。" },
+        answer: "设置里可以切换生成 Python 还是 MicroPython，点右侧「查看代码」打开独立面板会跟着变。积木逻辑一样，区别主要在导入库的写法，MicroPython 是给开发板用的精简版。" },
     Faq { title: "硬件感知为空", core: &["硬件分类", "感知分类", "为什么是空", "暂无功能"],
         keys: &["硬件", "感知"],
         answer: "「硬件」「感知」分类先留空，等开发板模块开通后，电机、传感器等积木会从模块面板导入进来。现在可以用已开通的功能扩展先练逻辑。" },
@@ -5608,6 +5608,7 @@ struct App {
     var_msg: String,
     theme_manual: bool,
     copy_msg: String,
+    right_collapsed: bool,   // 右侧栏收缩到边栏（只留窄边，点开恢复）
     show_code_panel: bool,   // 代码预览独立展开面板
     show_output_panel: bool, // 输出独立展开面板
     code_panel_rect: Option<egui::Rect>,
@@ -5739,7 +5740,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.73 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.74 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -5754,7 +5755,7 @@ impl Default for App {
                press_springs: HashMap::new(), trash_spring: Spring::new(1.0),
                variables: variables0, new_var_input: String::new(),
                var_msg: String::new(), theme_manual: false, copy_msg: String::new(),
-               show_code_panel: false, show_output_panel: false,
+               right_collapsed: false, show_code_panel: false, show_output_panel: false,
                code_panel_rect: None, output_panel_rect: None,
                modules: modules0, new_module_input: String::new(),
                module_msg: String::new(), flyout_drag: None, canvas_rect: None,
@@ -7429,10 +7430,25 @@ impl eframe::App for App {
         let mut search_drag: Option<(Block, egui::Vec2)> = None;
         let mut search_locate: Option<usize> = None;
 
-        // 右侧代码预览 + 输出 + 真终端
-        egui::SidePanel::right("code").exact_width(350.0).resizable(false).show(ctx, |ui| {
+        // 右侧查看代码入口 + 输出 + 真终端（可收缩到边栏，只留窄边）
+        let right_w = if self.right_collapsed { 38.0 } else { 350.0 };
+        egui::SidePanel::right("code").exact_width(right_w).resizable(false).show(ctx, |ui| {
+          if self.right_collapsed {
             ui.add_space(6.0);
-            ui.heading("搜索积木");
+            // 窄边竖排按钮：点开恢复右侧栏
+            let btn = egui::Button::new("打\n开\n右\n侧\n栏")
+                .min_size(egui::vec2(26.0, 150.0));
+            if ui.add(btn).on_hover_text("展开右侧栏").clicked() {
+                self.right_collapsed = false;
+            }
+          } else {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.heading("搜索积木");
+                if ui.small_button("收起").on_hover_text("收缩右侧栏到边栏").clicked() {
+                    self.right_collapsed = true;
+                }
+            });
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.search_query)
                     .hint_text("积木名/分类，如：如果、循环、变量")
@@ -7474,27 +7490,15 @@ impl eframe::App for App {
                 }
                 ui.separator();
             }
+            // 右侧不常驻代码预览框，想看点按钮打开独立代码面板
             ui.horizontal(|ui| {
-                ui.heading(format!("代码预览（{}）", self.target_lang.name()));
-                if ui.small_button(if self.show_code_panel {
-                    "收起" } else { "展开" }).clicked() {
+                if ui.button(if self.show_code_panel {
+                    "收起代码" } else { "查看代码" }).clicked() {
                     self.show_code_panel = !self.show_code_panel;
                     if !self.show_code_panel { self.code_panel_rect = None; }
                 }
-            });
-            let code = self.generated_code();
-            // 代码预览框固定高度：同输出框方案，内容再多也只在框内滚动，
-            // 不随行数长高把下方输出/试运行/终端往下压。
-            // auto_shrink 双关（横向填满右栏、滑动栏贴右）+ min/max 同高，
-            // 代码很少时也占满固定高，布局纹丝不动。
-            let code_h = if searching { 150.0 } else { 250.0 };
-            egui::ScrollArea::vertical().id_salt("code")
-                .auto_shrink([false, false])
-                .min_scrolled_height(code_h)
-                .max_height(code_h)
-                .stick_to_bottom(true).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.monospace(&code);
+                ui.label(egui::RichText::new(self.target_lang.name())
+                    .size(12.0).color(ui.visuals().weak_text_color()));
             });
             ui.separator();
             ui.horizontal(|ui| {
@@ -7633,6 +7637,7 @@ impl eframe::App for App {
                         egui::Color32::from_rgb(255, 59, 48)
                     } else { ui.visuals().weak_text_color() }));
             }
+          }
         });
 
 
@@ -7686,6 +7691,11 @@ impl eframe::App for App {
                         }
                         ui.label(egui::RichText::new("右键某一行复制该行")
                             .size(11.0).color(ui.visuals().weak_text_color()));
+                        if !self.copy_msg.is_empty() {
+                            ui.label(egui::RichText::new(&self.copy_msg)
+                                .size(12.0)
+                                .color(egui::Color32::from_rgb(52, 199, 89)));
+                        }
                     });
                     egui::ScrollArea::both().id_salt("output_full")
                         .auto_shrink([false, false])
