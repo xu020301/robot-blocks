@@ -7,13 +7,26 @@
 - 界面：egui（纯 Rust GUI），积木编辑器自研绘制
 - 核心：Rust（代码生成 / 试运行 / 串口 / 下载 / 模块系统）
 - 许可证：Apache-2.0
-- 当前版本：v0.89
+- 当前版本：v0.91
 
 ## 运行
 
 ```
 cargo run
 ```
+
+## 代码结构（src/）
+
+- `main.rs`：入口与模块声明
+- `app.rs`：界面与应用状态（App、面板/菜单、设置/项目保存）
+- `blocks.rs`：积木模型、分类/扩展、吸附与绘制
+- `codegen.rs`：积木生成 Python/MicroPython 代码
+- `runtime.rs`：试运行求值与执行
+- `parser.rs`：Python 代码反向生成积木
+- `serial.rs`：串口连接/监视
+- `update.rs`：自动更新
+- `ai.rs`：AI 助手（默认关闭）
+- `tests.rs`：回归测试
 
 ## 路线
 1. 积木拼接吸附、参数编辑
@@ -48,9 +61,9 @@ target/release/robot-blocks.exe
   并写入产品名/描述版本信息；非 Windows 构建为空操作。更换图标只需替换
   `assets/icon.ico`。
 - 版本号目前有三处、尚未统一，发布前请同步：
-  - 界面显示：`src/main.rs` 里写死的 `v0.30`；
-  - `Cargo.toml` 的 `version = "0.89.0"`（决定 exe 的包版本信息）；
-  - Git 标签（如 `v0.30`，决定 GitHub Release 的名称）。
+  - 界面显示：`src/app.rs` 的 `VERSION` 常量（当前 `0.91`）；
+  - `Cargo.toml` 的 `version = "0.91.0"`（决定 exe 的包版本信息）；
+  - Git 标签（如 `v0.91`，决定 GitHub Release 的名称）。
   建议发版时三处改成同一个版本号再打标签。
 
 ### CI 与自动发布（GitHub Actions）
@@ -71,7 +84,7 @@ target/release/robot-blocks.exe
 
 ```
 git add -A
-git commit -m "release v0.30"
+git commit -m "release v0.91"
 git push
 git tag v0.30
 git push origin v0.30
@@ -98,7 +111,8 @@ git push origin v0.30
 - MicroPython 方言深化、模块多参数槽
 
 
-## 进度更新（2026-12-24，v0.89）
+## 进度更新（2026-12-25，v0.91）
+- 硬件积木句式排版（将引脚【D13】设为【输出】），新增引脚块，引脚/模式/电平/波特率下拉选，引脚按 ATmega328P 编号（数字 D0-D13/A0-A5、模拟 A0-A5、PWM D3/D5/D6/D9/D10/D11、中断 D2/D3），默认值填好
 - 代码反向生成全面扩容：复杂算法（素数筛/冒泡/快排/二分/Dijkstra/深拷贝/class）可解析试运行
 - AI 功能保留在模块面板，默认关闭
 - 复位以积木几何中心居中

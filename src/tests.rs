@@ -1,0 +1,2107 @@
+//! 回归测试（原 main.rs 内 mod tests 整体迁出）。
+    use crate::*;
+
+    fn cblock(kind: &str, label: &str, body: Block) -> Block {
+        let mut b = Block::new(kind, label, [255, 159, 10], "");
+        b.body = Some(Box::new(body));
+        b
+    }
+
+
+    #[test]
+    fn trash_triangle_fast_drag() {
+        let trash = egui::Rect::from_min_size(
+            egui::pos2(900.0, 600.0), egui::vec2(54.0, 54.0));
+        // 慢速：无三角扩展，默认判定由显示 54 扩大为 72（每边 +9）
+        let slow = egui::vec2(300.0, 200.0);
+        assert!(trash_triangle(egui::pos2(800.0, 550.0), trash, slow).is_none());
+        // 判定看积木本体不看鼠标：积木没碰到桶不删，碰到删
+        let blk = |x: f32, y: f32| egui::Rect::from_min_size(
+            egui::pos2(x, y), egui::vec2(120.0, 44.0));
+        assert!(!block_in_trash_zone(blk(700.0, 600.0), trash, slow));
+        assert!(block_in_trash_zone(blk(850.0, 605.0), trash, slow));
+        assert!(block_in_trash_zone(blk(900.0, 600.0), trash, slow));
+        assert!(!block_in_trash_zone(blk(900.0, 700.0), trash, slow));
+        // 快速朝向垃圾桶：欠冲与过冲都在三角区内（以积木中心为准）
+        let fast = egui::vec2(1600.0, 0.0);
+        assert!(block_in_trash_zone(blk(765.0, 605.0), trash, fast));
+        assert!(block_in_trash_zone(blk(930.0, 605.0), trash, fast));
+        // 快速但方向不对准（横向偏差大）：无扩展
+        assert!(trash_triangle(egui::pos2(800.0, 300.0), trash, fast).is_none());
+        // 快速远离垃圾桶：无扩展
+        assert!(trash_triangle(egui::pos2(800.0, 627.0), trash,
+                               egui::vec2(-1600.0, 0.0)).is_none());
+        // 属性框嵌入显示名
+        let var = Block::var_block("var_get", "变量 A".into(),
+                                   [255, 55, 95], "", "A");
+        assert_eq!(var.embedded_name(), "变量 A");
+        let num = Block::new("math_number", "数字", [48, 209, 88], "50");
+        assert_eq!(num.embedded_name(), "50");
+    }
+
+    #[test]
+    fn empty_slots_uniform() {
+        for (kind, label) in [("if", "如果"), ("while", "重复执行直到"),
+                              ("time_wait", "等待"), ("text_print", "输出"),
+                              ("repeat", "重复")] {
+            assert_eq!(Block::new(kind, label, [0, 0, 0], "").slot_w(), SLOT_W);
+        }
+        let cmp = Block::new("compare", "比较", [48, 209, 88], "<");
+        assert_eq!(cmp.cmp_left_w(), SLOT_W);
+        assert_eq!(cmp.cmp_right_w(), SLOT_W);
+        // 数字空值与默认 50 同宽
+        assert_eq!(Block::new("math_number", "数字", [48, 209, 88], "").width(),
+                   Block::new("math_number", "数字", [48, 209, 88], "50").width());
+    }
+
+    #[test]
+    fn three_level_nesting_layout() {
+        let out = Block::new("text_print", "输出", [255, 159, 10], "");
+        let l3 = cblock("if", "如果", out);
+        let l2 = cblock("repeat", "重复", l3.clone());
+        let l1 = cblock("if", "如果", l2.clone());
+        // 每层父框宽 >= 缩进 + 子链宽 + 右内边距 10，不溢出
+        assert!(l3.width() >= INDENT + out.width() + 10.0);
+        assert!(l2.width() >= INDENT + l3.width() + 10.0);
+        assert!(l1.width() >= INDENT + l2.width() + 10.0);
+        assert!(l1.width() > l2.width() && l2.width() > l3.width());
+        // 高度逐层累加：头部 + 内层 + 底栏
+        assert_eq!(l1.height(), BLOCK_H + l2.height() + BOTTOM_BAR);
+        assert_eq!(l2.height(), BLOCK_H + l3.height() + BOTTOM_BAR);
+    }
+
+    #[test]
+    fn depth_shading_steps() {
+        assert!(depth_factor(0) > depth_factor(1));
+        assert!(depth_factor(1) > depth_factor(2));
+        assert!(depth_factor(2) > depth_factor(3));
+        assert_eq!(depth_factor(20), 0.62);
+    }
+    fn run_block(b: &Block) -> (HashMap<String, Value>, Vec<String>) {
+        let mut vars = HashMap::new();
+        let mut out = Vec::new();
+        let modules = HashMap::new();
+        b.run(&mut vars, &mut out, &modules, 0, 0, 0);
+        (vars, out)
+    }
+
+    #[test]
+    fn if_else_elif_code_and_run() {
+        let mut elif = Block::new("elif", "否则如果", [255,159,10], "A < 5");
+        elif.body = Some(Box::new(Block::new("text_print", "输出", [255,159,10], "2")));
+        let mut b = Block::new("if_else", "如果否则", [255,159,10], "A < 0");
+        b.body = Some(Box::new(Block::new("text_print", "输出", [255,159,10], "1")));
+        b.body2 = Some(Box::new(elif));
+        let code = b.code(0);
+        assert!(code.contains("if A < 0:"));
+        assert!(code.contains("elif A < 5:"));
+        // A 未赋值：条件报错不当假
+        let (_, out) = run_block(&b);
+        assert!(out.iter().any(|l| l.contains("错误")));
+        // 纯数字条件报错
+        let bad = Block::new("if", "如果", [255,159,10], "5");
+        let (_, out) = run_block(&bad);
+        assert!(out.iter().any(|l| l.contains("纯数字")));
+    }
+
+    #[test]
+    fn logic_short_circuit_and_arith() {
+        // 与：左假短路，右空不报错
+        let mut and = Block::new("logic_and", "与", [255,159,10], "");
+        and.left_text = "假".into();
+        let mut vars = HashMap::new();
+        let mut out = Vec::new();
+        let modules = HashMap::new();
+        assert_eq!(and.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Bool(false)));
+        // 除零报错
+        let mut div = Block::new("math_div", "除", [48,209,88], "");
+        div.left_text = "1".into();
+        div.right_text = "0".into();
+        assert!(div.eval_expr(&mut vars, &mut out, &modules, 0).is_err());
+    }
+
+    #[test]
+    fn break_continue_and_for_each() {
+        // 遍历范围 1到5，跳过 3（continue），到 4 跳出
+        let mut print = Block::new("text_print", "输出", [255,159,10], "i");
+        let mut cont = Block::new("continue", "继续", [94,92,230], "");
+        cont.next = Some(Box::new(print.clone()));
+        let mut if3 = Block::new("if", "如果", [255,159,10], "i == 3");
+        if3.body = Some(Box::new(cont));
+        let mut brk = Block::new("break", "跳出循环", [94,92,230], "");
+        brk.next = Some(Box::new(print));
+        let mut if4 = Block::new("if", "如果", [255,159,10], "i == 4");
+        if4.body = Some(Box::new(brk));
+        if3.next = Some(Box::new(if4));
+        let mut range = Block::new("range", "范围", [94,92,230], "");
+        range.left_text = "1".into();
+        range.right_text = "5".into();
+        let mut fe = Block::new("for_each", "遍历", [94,92,230], "");
+        fe.left_text = "i".into();
+        fe.input = Some(Box::new(range));
+        fe.body = Some(Box::new(if3));
+        let (_, out) = run_block(&fe);
+        assert_eq!(out, vec!["1".to_string(), "2".to_string()]);
+        // 循环外 break 报错
+        let (_, out) = run_block(&Block::new("break", "跳出循环", [94,92,230], ""));
+        assert!(out.iter().any(|l| l.contains("只能用在循环")));
+    }
+
+    #[test]
+    fn module_params_and_return() {
+        // 定义 double(x): 返回 x+x（用变量块拼四则）
+        let mut add = Block::new("math_add", "加", [48,209,88], "");
+        add.left_text = "x".into();
+        add.right_text = "x".into();
+        let mut ret = Block::new("return", "返回", [255,159,10], "");
+        ret.input = Some(Box::new(add));
+        let mut def = Block::var_block("module_def", "定义 double".into(),
+                                       [0,168,150], "x", "double");
+        def.body = Some(Box::new(ret));
+        let mut modules = HashMap::new();
+        collect_modules(&def, &mut modules);
+        let mut call = Block::var_block("module_call_expr", "调用 double".into(),
+                                        [0,168,150], "", "double");
+        call.left_text = "21".into();
+        let mut vars = HashMap::new();
+        let mut out = Vec::new();
+        assert_eq!(call.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Num(42.0)));
+        assert!(def.code(0).contains("def double(x):"));
+    }
+
+    #[test]
+    fn merged_dropdown_blocks() {
+        let mut vars = HashMap::new();
+        let mut out = Vec::new();
+        let modules = HashMap::new();
+        // 运算块下拉切运算符：7 % 3 = 1，代码同步
+        let mut arith = Block::new("math_arith", "运算", [48,209,88], "%");
+        arith.left_text = "7".into();
+        arith.right_text = "3".into();
+        assert_eq!(arith.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Num(1.0)));
+        assert_eq!(arith.expr_code(), "(7 % 3)");
+        arith.value = "/".into();
+        arith.right_text = "0".into();
+        assert!(arith.eval_expr(&mut vars, &mut out, &modules, 0).is_err());
+        // 数学函数下拉：取整
+        let mut func = Block::new("math_func", "数学函数", [48,209,88], "取整");
+        func.left_text = "3.9".into();
+        assert_eq!(func.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Num(3.0)));
+        assert_eq!(func.expr_code(), "math.floor(3.9)");
+        // 逻辑与或/真假下拉
+        let mut op = Block::new("logic_op", "与或", [255,159,10], "或");
+        op.left_text = "假".into();
+        op.right_text = "真".into();
+        assert_eq!(op.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Bool(true)));
+        let bool_b = Block::new("logic_bool", "真假", [255,159,10], "假");
+        assert_eq!(bool_b.expr_code(), "False");
+        // 分类里同类只剩合并块
+        let cats = categories();
+        let math = cats.iter().find(|c| c.name == "数学").unwrap();
+        let kinds: Vec<&str> = math.sections.iter()
+            .flat_map(|sec| sec.blocks.iter().map(|b| b.kind.as_str()))
+            .collect();
+        assert!(kinds.contains(&"math_arith") && !kinds.contains(&"math_add"));
+        assert!(kinds.contains(&"math_func") && !kinds.contains(&"math_abs"));
+    }
+
+    #[test]
+    fn version_compare_and_cblock_proportions() {
+        assert!(version_newer("v0.36", "0.33"));
+        assert!(version_newer("v1.0", "0.32"));
+        assert!(!version_newer("v0.32", "0.32"));
+        assert!(!version_newer("v0.31", "0.32"));
+        // C形空块自适应紧凑：空腔/底栏收缩，宽度只跟头部走
+        let if_b = Block::new("if", "如果", [255,159,10], "");
+        assert_eq!(if_b.height(), BLOCK_H + EMPTY_BODY_H + BOTTOM_BAR);
+        assert!(if_b.width() <= 160.0, "空如果宽 {}", if_b.width());
+        assert_eq!(if_b.slot_w(), 52.0); // 条件六边形槽
+        let if_else = Block::new("if_else", "如果否则", [255,159,10], "");
+        assert_eq!(if_else.height(),
+                   BLOCK_H + EMPTY_BODY_H + ELSE_BAR + EMPTY_BODY_H + BOTTOM_BAR);
+        assert!(if_else.width() <= 160.0);
+        // 放入积木才撑开：腔高/宽随内容增长
+        let mut filled = if_b.clone();
+        filled.body = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "")));
+        assert!(filled.height() > if_b.height());
+        assert!(filled.width() >= if_b.width());
+        // 遍历双槽不过宽；无参语句贴合标签
+        let fe = Block::new("for_each", "遍历", [94,92,230], "");
+        assert!(fe.width() <= 200.0, "遍历宽 {}", fe.width());
+        let cont = Block::new("continue", "继续", [94,92,230], "");
+        assert!(cont.width() <= 90.0, "继续宽 {}", cont.width());
+        let repeat = Block::new("repeat", "重复", [94,92,230], "");
+        assert!(repeat.width() <= 180.0, "重复宽 {}", repeat.width());
+    }
+
+    #[test]
+    fn scratch_labels_bool_and_hat() {
+        // 学生化标签：如果【】那么 / 重复执行【】次 / 重复执行直到【】
+        let if_b = Block::new("if", "如果", [255,159,10], "");
+        assert_eq!(if_b.prefix_label(), "如果");
+        assert_eq!(if_b.suffix(), "那么");
+        let repeat = Block::new("repeat", "重复执行", [94,92,230], "");
+        assert_eq!(repeat.prefix_label(), "重复执行");
+        assert_eq!(repeat.suffix(), "次");
+        let wh = Block::new("while", "重复执行直到", [94,92,230], "");
+        assert_eq!(wh.prefix_label(), "重复执行直到");
+        assert_eq!(wh.suffix(), "");
+        // 重复执行直到【条件】（kind=while 兼容旧存档）：C形、条件六边形槽、while not 代码、真停止
+        let mut ru = Block::new("while", "重复执行直到", [94,92,230], "A >= 3");
+        assert_eq!(ru.prefix_label(), "重复执行直到");
+        assert!(matches!(ru.shape(), Shape::CBlock) && ru.is_condition_slot());
+        ru.body = Some(Box::new(
+            Block::new("var_change", "A 增加", [255,55,95], "1")));
+        assert!(ru.code(0).starts_with("while not (A >= 3):"));
+        let mut set_a = Block::new("var_set", "设 A 为", [255,55,95], "0");
+        set_a.next = Some(Box::new(ru));
+        let (vars, out) = run_block(&set_a);
+        assert!(out.is_empty(), "直到条件真应停止: {out:?}");
+        assert_eq!(vars.get("A"), Some(&Value::Num(3.0)));
+        let empty_ru = Block::new("while", "重复执行直到", [94,92,230], "");
+        let (_, out) = run_block(&empty_ru);
+        assert!(out.iter().any(|l| l.contains("重复执行直到条件")), "{out:?}");
+        assert_eq!(Block::new("time_wait", "等待", [255,159,10], "").suffix(), "毫秒");
+        // 布尔六边形 vs 数值胶囊形状互斥
+        assert!(Block::new("compare", "比较", [48,209,88], "<").is_bool_expr());
+        assert!(Block::new("logic_op", "与或", [255,159,10], "与").is_bool_expr());
+        assert!(Block::new("logic_not", "非", [255,159,10], "").is_bool_expr());
+        assert!(Block::new("logic_bool", "真假", [255,159,10], "真").is_bool_expr());
+        assert!(!Block::new("math_number", "数字", [48,209,88], "50").is_bool_expr());
+        assert!(if_b.is_condition_slot() && wh.is_condition_slot());
+        // 帽子入口：无参数、代码只生成下方链
+        let mut hat = Block::new("program_start", "程序开始", [255,191,0], "");
+        assert!(hat.is_hat() && !hat.has_param());
+        hat.next = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "1")));
+        assert_eq!(hat.code(0), "print(1)\n");
+        let (_, out) = run_block(&hat);
+        assert_eq!(out, vec!["1".to_string()]);
+    }
+
+    #[test]
+    fn operators_text_and_math_funcs() {
+        let mut vars = HashMap::new();
+        let mut out = Vec::new();
+        let modules = HashMap::new();
+        let mut eval = |b: &Block, vars: &mut HashMap<String, Value>| {
+            b.eval_expr(vars, &mut out, &modules, 0)
+        };
+        // 连接文本
+        let mut join = Block::new("text_join", "连接", [48,209,88], "");
+        join.left_text = "\"你好\"".into();
+        join.right_text = "\"世界\"".into();
+        assert_eq!(eval(&join, &mut vars), Ok(Value::Str("你好世界".into())));
+        assert!(join.expr_code().contains("str("));
+        // 文本第 N 个字符（中文按字符数）+ 越界报错
+        let mut ch = Block::new("text_char", "文本字符", [48,209,88], "");
+        ch.left_text = "\"机器人\"".into();
+        ch.right_text = "2".into();
+        assert_eq!(eval(&ch, &mut vars), Ok(Value::Str("器".into())));
+        ch.right_text = "9".into();
+        assert!(eval(&ch, &mut vars).is_err());
+        // 文本长度 / 包含（布尔六边形）
+        let mut len = Block::new("text_len", "文本长度", [48,209,88], "");
+        len.left_text = "\"机器人\"".into();
+        assert_eq!(eval(&len, &mut vars), Ok(Value::Num(3.0)));
+        let mut has = Block::new("text_contains", "包含", [48,209,88], "");
+        has.left_text = "\"机器人编程\"".into();
+        has.right_text = "\"编程\"".into();
+        assert!(has.is_bool_expr());
+        assert_eq!(eval(&has, &mut vars), Ok(Value::Bool(true)));
+        // 空值报错
+        let empty = Block::new("text_join", "连接", [48,209,88], "");
+        assert!(eval(&empty, &mut vars).is_err());
+        // 四舍五入 + 数学函数下拉扩展（角度制三角/平方根定义域）
+        let mut round = Block::new("math_round", "四舍五入", [48,209,88], "");
+        round.left_text = "3.6".into();
+        assert_eq!(eval(&round, &mut vars), Ok(Value::Num(4.0)));
+        let mut func = Block::new("math_func", "数学函数", [48,209,88], "平方根");
+        func.left_text = "16".into();
+        assert_eq!(eval(&func, &mut vars), Ok(Value::Num(4.0)));
+        assert_eq!(func.expr_code(), "math.sqrt(16)");
+        func.value = "正弦".into();
+        func.left_text = "90".into();
+        match eval(&func, &mut vars) {
+            Ok(Value::Num(n)) => assert!((n - 1.0).abs() < 1e-9),
+            other => panic!("正弦90应为1，实际 {other:?}"),
+        }
+        func.value = "平方根".into();
+        func.left_text = "-1".into();
+        assert!(eval(&func, &mut vars).is_err());
+        // 变量/模块独立分类，逻辑里不再有变量/模块节
+        let cats = categories();
+        let names: Vec<&str> = cats.iter().map(|c| c.name).collect();
+        assert_eq!(names, vec!["硬件", "感知", "逻辑", "循环", "数学",
+                                "数据", "变量", "模块"]);
+        // 嵌入比较块父槽宽随缩放后块宽自适应（左右框完整绘制）
+        let cmp = Block::new("compare", "比较", [48,209,88], ">=");
+        let mut if_b = Block::new("if", "如果", [255,159,10], "");
+        if_b.input = Some(Box::new(cmp.clone()));
+        assert!((if_b.slot_w() - cmp.width() * EMBED_SCALE).abs() < 0.01);
+        assert!(if_b.width() > Block::new("if", "如果", [255,159,10], "").width());
+    }
+
+    #[test]
+    fn block_search_matching() {
+        let if_b = Block::new("if", "如果", [255,159,10], "");
+        assert!(block_matches_search("如果", "逻辑", "条件判断", &if_b));
+        assert!(block_matches_search("条件", "逻辑", "条件判断", &if_b));
+        assert!(block_matches_search("逻辑 如果", "逻辑", "条件判断", &if_b));
+        assert!(!block_matches_search("循环", "逻辑", "条件判断", &if_b));
+        let cmp = Block::new("compare", "比较", [48,209,88], "<");
+        assert!(block_matches_search("大于", "数学", "数值与比较", &cmp));
+        let var_b = variable_blocks("speed")[0].clone();
+        assert!(block_matches_search("speed", "变量", "变量", &var_b));
+        assert!(block_matches_search("变量", "变量", "变量", &var_b));
+    }
+
+    #[test]
+    fn flyout_long_block_truncation() {
+        assert!(flyout_truncated(300.0, 212.0));
+        assert!(!flyout_truncated(212.0, 212.0));
+        assert!(!flyout_truncated(120.0, 212.0));
+        // 截断块悬停必须弹出顶层预览（曾因条件写反永不触发）
+        assert!(flyout_hover_preview(true, true, false));
+        assert!(!flyout_hover_preview(true, false, false));
+        assert!(!flyout_hover_preview(true, true, true));
+        assert!(!flyout_hover_preview(false, true, false));
+        // 渐隐平滑单调、两端到位，无分条色带跳变
+        assert_eq!(flyout_fade_alpha(0.0), 0);
+        assert_eq!(flyout_fade_alpha(1.0), 255);
+        let alphas: Vec<u8> = (0..=16)
+            .map(|i| flyout_fade_alpha(i as f32 / 16.0)).collect();
+        assert!(alphas.windows(2).all(|w| w[1] >= w[0]));
+        assert!(alphas.windows(2).all(|w| w[1] - w[0] <= 32));
+    }
+
+    #[test]
+    fn extension_system() {
+        // 开发板六卡（未开通）+ 已开通功能示例九个，id 唯一
+        let exts = builtin_extensions();
+        assert_eq!(exts.len(), 15);
+        let ids: Vec<&str> = exts.iter().map(|e| e.id.as_str()).collect();
+        for id in ["board_openmv", "board_k230", "board_esp32",
+                   "board_arduino", "board_pico", "board_smart_car",
+                   "smart_car", "sensors", "servo", "led", "buzzer",
+                   "motor", "display", "joystick", "wifi"] {
+            assert!(ids.contains(&id), "缺扩展 {id}");
+        }
+        // 开发板未开通：无积木、不可启用；示例已开通
+        for ext in &exts {
+            if ext.id.starts_with("board_") {
+                assert!(!ext.available && ext.block_count() == 0,
+                        "开发板 {} 应未开通且无积木", ext.id);
+            } else {
+                assert!(ext.available, "示例 {} 应已开通", ext.id);
+            }
+        }
+        let openmv = exts.iter().find(|e| e.id == "board_openmv").unwrap();
+        assert!(extension_matches(openmv, "OpenMV", "未开通", &[], &[], &[]));
+        assert!(extension_matches(openmv, "视觉", "全部", &[], &[], &[]));
+        assert!(!extension_matches(openmv, "", "已启用", &[], &[],
+                                   &["board_openmv".into()]));
+        for ext in &exts {
+            assert!(!ext.category.is_empty() && !ext.icon.is_empty(),
+                    "扩展 {} 缺分类/图标", ext.id);
+        }
+        // 扩展库搜索/筛选/收藏/最近
+        let led = exts.iter().find(|e| e.id == "led").unwrap();
+        assert!(extension_matches(led, "灯", "全部", &[], &[], &[]));
+        assert!(extension_matches(led, "闪烁", "声光显示", &[], &[], &[]));
+        assert!(!extension_matches(led, "音乐", "全部", &[], &[], &[]));
+        assert!(extension_matches(led, "", "收藏",
+                                  &["led".into()], &[], &[]));
+        assert!(!extension_matches(led, "", "收藏", &[], &[], &[]));
+        let mut recent = vec!["servo".to_string()];
+        push_recent(&mut recent, "led");
+        push_recent(&mut recent, "servo");
+        assert_eq!(recent, vec!["servo".to_string(), "led".to_string()]);
+        // 文本参数代码自动加引号；新扩展模拟值/布尔形状
+        let show = Block::new("ext_display_text", "屏幕显示文本",
+                              [0,150,136], "你好");
+        assert_eq!(show.code(0), "display.show_text(\"你好\")\n");
+        let wifi = Block::new("ext_wifi_connected", "WiFi已连接",
+                              [33,150,243], "");
+        assert!(wifi.is_bool_expr());
+        let joy_x = Block::new("ext_joy_x", "摇杆X轴", [255,87,34], "");
+        let mut vars0 = HashMap::new();
+        let mut out0 = Vec::new();
+        assert_eq!(joy_x.eval_expr(&mut vars0, &mut out0,
+                                   &HashMap::new(), 0),
+                   Ok(Value::Num(0.0)));
+        let mut kinds = Vec::new();
+        for ext in exts.iter().filter(|e| e.available) {
+            assert!(ext.block_count() > 0);
+            let cat = ext.to_category();
+            assert_eq!(cat.name, ext.name);
+            assert_eq!(cat.colour, ext.colour);
+            for sec in &ext.sections {
+                for b in &sec.blocks {
+                    assert!(!kinds.contains(&b.kind), "kind 重复 {}", b.kind);
+                    kinds.push(b.kind.clone());
+                    // 注册表可查且回填所属扩展
+                    let def = ext_block_def(&b.kind).unwrap();
+                    assert_eq!(def.extension_id, ext.id);
+                }
+            }
+        }
+        // 语句块：形状/参数/代码模板
+        let fwd = Block::new("ext_car_forward", "小车前进 速度", [231,76,60], "50");
+        assert_eq!(fwd.shape(), Shape::Statement);
+        assert!(fwd.has_param());
+        assert_eq!(fwd.code(0), "car.forward(50)\n");
+        let stop = Block::new("ext_car_stop", "小车停止", [231,76,60], "");
+        assert!(!stop.has_param());
+        assert_eq!(stop.code(0), "car.stop()\n");
+        // 传感器表达式：模拟值 + 代码生成；按键为布尔六边形
+        let ultra = Block::new("ext_sensor_ultrasonic", "超声波距离", [0,172,193], "");
+        assert_eq!(ultra.shape(), Shape::Expr);
+        assert_eq!(ultra.expr_code(), "ultrasonic.distance_cm()");
+        let mut vars = HashMap::new();
+        let mut out = Vec::new();
+        let modules = HashMap::new();
+        assert_eq!(ultra.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Num(30.0)));
+        let btn = Block::new("ext_sensor_button", "按键按下", [0,172,193], "");
+        assert!(btn.is_bool_expr());
+        assert_eq!(btn.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Bool(false)));
+        // 画布残留收集（停用报错依据）
+        let mut chain = fwd.clone();
+        chain.next = Some(Box::new(stop.clone()));
+        assert_eq!(ext_kinds_in_canvas(&[chain]),
+                   vec!["ext_car_forward".to_string(),
+                        "ext_car_stop".to_string()]);
+        // 扩展定义可 JSON 往返（外部扩展接口）
+        let json = serde_json::to_string(&exts[0]).unwrap();
+        let back: Extension = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.id, "board_openmv");
+        assert!(!back.available);
+        assert_eq!(back.block_count(), exts[0].block_count());
+        // 旧 JSON 无 available 字段默认已开通（兼容）
+        let old: Extension = serde_json::from_str(
+            r#"{"id":"x","name":"旧","colour":[1,2,3],"sections":[]}"#).unwrap();
+        assert!(old.available);
+    }
+
+
+    #[test]
+    fn output_error_lines_marked_red() {
+        // 内部报错自动识别标红
+        assert!(OutputLine::new("错误：空值：输出框没有填".into()).error);
+        assert!(OutputLine::new("执行失败：找不到命令".into()).error);
+        assert!(OutputLine::new("Error: boom".into()).error);
+        // 正常输出/提示不标，渲染保持默认色
+        assert!(!OutputLine::new("42".into()).error);
+        assert!(!OutputLine::new("提示：没有程序开始帽子块".into()).error);
+        assert!(!OutputLine::new("> dir".into()).error);
+        assert!(!OutputLine::new("已保存：a.rblocks".into()).error);
+        // 终端 stderr 不看文本长相，强制标红
+        assert!(OutputLine::error("'foo' 不是内部或外部命令".into()).error);
+        assert!(OutputLine::error("Traceback (most recent call last):".into())
+            .error);
+    }
+
+    #[test]
+    fn serial_disconnect_detection() {
+        // 已连接端口还在枚举里 = 未断开；拔掉后枚举消失 = 断开
+        let ports = vec!["COM3".to_string(), "COM5".to_string()];
+        assert!(serial_port_present(&ports, "COM3"));
+        assert!(!serial_port_present(&ports, "COM4"));
+        assert!(!serial_port_present(&[], "COM3"));
+        assert!(!serial_port_present(&ports, ""));
+        // 读超时/无数据不算断开，设备移除类错误才算
+        assert!(serial_read_is_timeout(std::io::ErrorKind::TimedOut));
+        assert!(serial_read_is_timeout(std::io::ErrorKind::WouldBlock));
+        assert!(!serial_read_is_timeout(std::io::ErrorKind::BrokenPipe));
+        assert!(!serial_read_is_timeout(std::io::ErrorKind::NotFound));
+        // 波特率子菜单安全三角：斜向移往子菜单途中不收起，远离则不在
+        let submenu = egui::Rect::from_min_size(
+            egui::pos2(300.0, 100.0), egui::vec2(118.0, 160.0));
+        let apex = egui::pos2(220.0, 110.0); // 指针在波特率行上的位置
+        assert!(baud_safe_triangle_contains(
+            egui::pos2(270.0, 180.0), apex, submenu, false),
+            "斜向途中应在安全三角内");
+        assert!(!baud_safe_triangle_contains(
+            egui::pos2(270.0, 320.0), apex, submenu, false),
+            "远离下方不应在安全三角内");
+        assert!(!baud_safe_triangle_contains(
+            egui::pos2(180.0, 110.0), apex, submenu, false),
+            "反方向不应在安全三角内");
+        // 子菜单翻到左侧展开时底边取右边缘
+        let left_sub = egui::Rect::from_min_size(
+            egui::pos2(80.0, 100.0), egui::vec2(118.0, 160.0));
+        assert!(baud_safe_triangle_contains(
+            egui::pos2(210.0, 180.0), egui::pos2(240.0, 110.0),
+            left_sub, true));
+    }
+
+    #[test]
+    fn serial_monitor_copy_and_wrapping() {
+        // 一行拆两包不提前断行；半行显示在整段文本末尾可复制
+        let (mut log, mut partial, mut pending, mut skip) =
+            (Vec::new(), String::new(), Vec::new(), false);
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, b"temp=2");
+        assert!(log.is_empty());
+        assert_eq!(serial_log_text(&log, &partial), "temp=2");
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, b"5.5\r\n\r\nnext\n");
+        // \r\n 只换一次行，中间空行保留
+        assert_eq!(log, vec!["temp=25.5", "", "next"]);
+        assert_eq!(serial_log_text(&log, &partial),
+                   "temp=25.5\n\nnext");
+        // \r 与 \n 分属两包也不多空行；单独 \r 也换行
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, b"a\r");
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, b"\nb\rc\n");
+        assert_eq!(&log[3..], ["a", "b", "c"]);
+        // 多字节中文跨包截断不乱码
+        let zh = "温度".as_bytes();
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, &zh[..2]);
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, &zh[2..]);
+        assert_eq!(partial, "温度");
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, b"\n");
+        assert_eq!(log.last().unwrap(), "温度");
+    }
+
+    #[test]
+    fn serial_monitor_panel_resize_like_module_panel() {
+        // 与模块面板同一套：八向缩放、边框跟鼠标、最小尺寸钳制
+        // （串口监视最小 340x280，默认外框 420x380）
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(100.0, 100.0), egui::vec2(420.0, 380.0));
+        let min = egui::vec2(340.0, 280.0);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(516.0, 300.0), rect), 2);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(300.0, 476.0), rect), 8);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(516.0, 476.0), rect), 10);
+        // 右/下放大：边框 = 起始边 + 位移，左上不动
+        let r = panel_resized_rect(rect, 10, egui::vec2(120.0, 90.0), min);
+        assert_eq!(r, egui::Rect::from_min_size(
+            rect.min, egui::vec2(540.0, 470.0)));
+        // 左/上缩小同步移左上，右下不动
+        let r = panel_resized_rect(rect, 5, egui::vec2(40.0, 30.0), min);
+        assert_eq!((r.min, r.max),
+                   (egui::pos2(140.0, 130.0), rect.max));
+        // 缩过头钳到最小尺寸，不反转不消失
+        let r = panel_resized_rect(rect, 10,
+            egui::vec2(-5000.0, -5000.0), min);
+        assert_eq!(r.size(), min);
+        let r = panel_resized_rect(rect, 5,
+            egui::vec2(5000.0, 5000.0), min);
+        assert_eq!(r.size(), min);
+        assert_eq!(r.max, rect.max);
+        // 外框/fixed_size 口径校准同模块面板：实际外框 = 目标外框，
+        // 内容填满后日志区与常显滑动条贴右缘随外框缩放
+        let chrome = ext_panel_measure_chrome(
+            egui::vec2(436.0, 408.0), egui::vec2(420.0, 380.0));
+        assert_eq!(ext_panel_fixed_size(rect.size(), chrome) + chrome,
+                   rect.size());
+        // 标题栏/状态行可拖，日志文本区不抢拖动（拖选复制优先），
+        // 右缘缩放带不抢拖动
+        let blank = vec![egui::Rect::from_min_size(
+            egui::pos2(110.0, 140.0), egui::vec2(200.0, 18.0))];
+        assert!(ext_panel_drag_zone(egui::pos2(200.0, 115.0), rect, &blank));
+        assert!(ext_panel_drag_zone(egui::pos2(200.0, 149.0), rect, &blank));
+        assert!(!ext_panel_drag_zone(egui::pos2(300.0, 300.0), rect, &blank));
+        assert!(!ext_panel_drag_zone(egui::pos2(516.0, 115.0), rect, &blank));
+    }
+
+    #[test]
+    fn hardware_generic_blocks() {
+        // 硬件分类：通用基础齐全（引脚/串口/I2C/SPI/延时/中断/定时器），
+        // 默认值填好（拖出来即可用），引脚下拉按 ATmega328P 编号
+        let cats = categories();
+        let hw = &cats[0];
+        assert_eq!(hw.name, "硬件");
+        let kinds: Vec<&str> = hw.sections.iter()
+            .flat_map(|sec| sec.blocks.iter().map(|b| b.kind.as_str()))
+            .collect();
+        for kind in ["hw_pin", "hw_pin_mode", "hw_digital_write", "hw_pin_toggle",
+                     "hw_digital_read", "hw_analog_read", "hw_pwm_write",
+                     "hw_pwm_frequency", "hw_serial_init", "hw_serial_write",
+                     "hw_serial_available", "hw_serial_read", "hw_i2c_init",
+                     "hw_i2c_write", "hw_i2c_read", "hw_i2c_scan",
+                     "hw_spi_init", "hw_spi_write", "hw_spi_transfer",
+                     "hw_delay_ms", "hw_delay_us", "hw_millis", "hw_micros",
+                     "hw_timer_start", "hw_timer_stop", "hw_timer_read",
+                     "hw_interrupt_enable", "hw_interrupt_disable",
+                     "hw_interrupt_triggered", "hw_interrupt_clear"] {
+            assert!(kinds.contains(&kind), "硬件分类缺 {kind}");
+        }
+        for sec in &hw.sections {
+            for b in &sec.blocks {
+                if b.kind == "hw_pin" {
+                    assert_eq!(b.value, "D13");
+                    assert_eq!(b.dropdown_options(EditField::Value),
+                               Some(MEGA328P_DIGITAL_PINS));
+                    continue;
+                }
+                assert!(b.hw_spec().is_some(), "{}", b.kind);
+                // 有参数的硬件块默认值不留空（运行时间除外）
+                if b.has_param() {
+                    assert!(!b.value.trim().is_empty()
+                            || !b.left_text.trim().is_empty(),
+                            "{} 默认值不应为空", b.kind);
+                }
+            }
+        }
+        // 引脚下拉按功能过滤：模拟只 A 口、PWM 只 PWM 脚、中断只 D2/D3
+        let find = |kind: &str| hw.sections.iter()
+            .flat_map(|sec| sec.blocks.iter())
+            .find(|b| b.kind == kind).unwrap().clone();
+        assert_eq!(find("hw_analog_read")
+                       .dropdown_options(EditField::Left),
+                   Some(MEGA328P_ANALOG_PINS));
+        assert_eq!(find("hw_pwm_write")
+                       .dropdown_options(EditField::Left),
+                   Some(MEGA328P_PWM_PINS));
+        assert_eq!(find("hw_interrupt_enable")
+                       .dropdown_options(EditField::Left),
+                   Some(MEGA328P_INTERRUPT_PINS));
+        assert_eq!(find("hw_pin_mode")
+                       .dropdown_options(EditField::Value),
+                   Some(HW_PIN_MODES));
+        assert_eq!(find("hw_serial_init")
+                       .dropdown_options(EditField::Value),
+                   Some(HW_BAUD_RATES));
+        // 句式排版：一句话读顺
+        assert_eq!(find("hw_pin_mode").prefix_label(), "将引脚");
+        assert_eq!(find("hw_pin_mode").two_slot_mid(), "设为");
+        assert_eq!(find("hw_digital_write").two_slot_mid(), "输出");
+        // 形状：读数为表达式（数字读/中断为布尔六边形），其余为语句
+        let mut read = Block::hw("hw_digital_read", "引脚",
+                                 [10,132,255], "D13", "");
+        assert_eq!(read.shape(), Shape::Expr);
+        assert!(read.is_bool_expr() && read.is_unary_expr());
+        assert_eq!(read.expr_code(), "hw.digital_read(13)");
+        // 代码生成：hw.* 通用接口占位，模式/电平归一化
+        let mode = Block::hw("hw_pin_mode", "将引脚",
+                             [10,132,255], "D13", "输出");
+        assert_eq!(mode.code(0), "hw.pin_mode(13, \"output\")\n");
+        let write = Block::hw("hw_digital_write", "引脚",
+                              [10,132,255], "D13", "高电平");
+        assert_eq!(write.code(0), "hw.digital_write(13, 1)\n");
+        let serial = Block::hw("hw_serial_write", "串口",
+                               [10,132,255], "0", "hello");
+        assert_eq!(serial.code(0), "hw.serial_write(0, \"hello\")\n");
+        let i2c = Block::hw("hw_i2c_write", "I2C",
+                            [10,132,255], "0", "0x3C, 0, 255");
+        assert_eq!(i2c.code(0), "hw.i2c_write(0, 0x3C, 0, 255)\n");
+        // 试运行模拟状态：写高电平后数字读为真；串口队列/I2C 寄存器回读
+        let mut chain = mode.clone();
+        let mut print = Block::new("text_print", "输出", [255,159,10], "");
+        print.input = Some(Box::new(read.clone()));
+        let mut w = write.clone();
+        w.next = Some(Box::new(print));
+        chain.next = Some(Box::new(w));
+        let (_, out) = run_block(&chain);
+        assert_eq!(out, vec!["True".to_string()], "{out:?}");
+        let mut vars = HashMap::new();
+        let mut out = Vec::new();
+        let modules = HashMap::new();
+        let sw = Block::hw("hw_serial_write", "串口",
+                           [10,132,255], "0", "abc");
+        sw.run(&mut vars, &mut out, &modules, 0, 0, 0);
+        let avail = Block::hw("hw_serial_available", "串口",
+                              [10,132,255], "0", "");
+        assert_eq!(avail.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Num(3.0)));
+        i2c.run(&mut vars, &mut out, &modules, 0, 0, 0);
+        let i2c_read = Block::hw("hw_i2c_read", "I2C 读寄存器",
+                                 [10,132,255], "0, 0x3C, 0", "");
+        assert_eq!(i2c_read.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Num(255.0)));
+        // 空值/参数个数/范围真报错，不装样子
+        let empty = Block::new("hw_pin_mode", "将引脚",
+                               [10,132,255], "");
+        let (_, out) = run_block(&empty);
+        assert!(out.iter().any(|l| l.contains("参数应为 2 个")), "{out:?}");
+        let bad_pwm = Block::hw("hw_pwm_write", "引脚",
+                                [10,132,255], "D9", "150");
+        let (_, out) = run_block(&bad_pwm);
+        assert!(out.iter().any(|l| l.contains("占空比")), "{out:?}");
+        // 引脚块：代码 D13->13/A0 保留，试运行 A0=14；可嵌入参数槽
+        let pin = Block::new("hw_pin", "引脚", [10,132,255], "D13");
+        assert_eq!(pin.expr_code(), "13");
+        assert_eq!(pin.expr_text(), "引脚 D13");
+        let pin_a = Block::new("hw_pin", "引脚", [10,132,255], "A0");
+        assert_eq!(pin_a.expr_code(), "A0");
+        assert_eq!(pin_a.eval_expr(&mut HashMap::new(), &mut Vec::new(),
+                                   &HashMap::new(), 0),
+                   Ok(Value::Num(14.0)));
+        // 旧存档逗号参数仍兼容
+        let old = Block::new("hw_pin_mode", "将引脚",
+                             [10,132,255], "13, 输出");
+        assert_eq!(old.code(0), "hw.pin_mode(13, \"output\")\n");
+        assert!(block_has_hw(&chain));
+        assert!(block_matches_search("引脚 高电平", "硬件", "引脚", &write));
+    }
+
+    #[test]
+    fn ext_panel_drag_follows_mouse() {
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(100.0, 100.0), egui::vec2(820.0, 700.0));
+        let blank = vec![egui::Rect::from_min_size(
+            egui::pos2(110.0, 140.0), egui::vec2(800.0, 18.0))];
+        // 标题栏可拖，关闭按钮区不拖
+        assert!(ext_panel_drag_zone(egui::pos2(300.0, 115.0), rect, &blank));
+        assert!(!ext_panel_drag_zone(egui::pos2(900.0, 115.0), rect, &blank));
+        // 空白拖动条可拖，列表控件区不拖，面板外不拖
+        assert!(ext_panel_drag_zone(egui::pos2(400.0, 149.0), rect, &blank));
+        assert!(!ext_panel_drag_zone(egui::pos2(400.0, 400.0), rect, &blank));
+        assert!(!ext_panel_drag_zone(egui::pos2(50.0, 115.0), rect, &blank));
+        // 绝对抓取偏移：指针移到哪面板左上跟到哪，无增量丢失
+        let grab = egui::pos2(300.0, 115.0) - rect.min;
+        let screen = egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
+        assert_eq!(clamp_ext_panel_pos(
+            egui::pos2(700.0, 500.0) - grab, rect.size(), screen),
+            egui::pos2(500.0, 485.0));
+        // 拖出屏幕钳制，标题栏可抓回
+        let clamped = clamp_ext_panel_pos(
+            egui::pos2(-5000.0, -5000.0), rect.size(), screen);
+        assert!(clamped.x >= screen.left() - rect.width() + 90.0);
+        assert_eq!(clamped.y, screen.top());
+        // 八向缩放判定：四边四角，内部与远处无
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(104.0, 400.0), rect), 1);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(916.0, 400.0), rect), 2);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(400.0, 104.0), rect), 4);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(400.0, 796.0), rect), 8);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(104.0, 104.0), rect), 5);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(916.0, 796.0), rect), 10);
+        assert_eq!(ext_panel_resize_dirs(egui::pos2(400.0, 400.0), rect), 0);
+        // 左/上缩放同步移左上，右/下只改尺寸，最小尺寸钳制
+        let r = ext_panel_resized_rect(rect, 1, egui::vec2(-60.0, 0.0));
+        assert_eq!((r.left(), r.width()), (40.0, 880.0));
+        let r = ext_panel_resized_rect(rect, 4, egui::vec2(0.0, 50.0));
+        assert_eq!((r.top(), r.height()), (150.0, 650.0));
+        let r = ext_panel_resized_rect(rect, 10,
+            egui::vec2(-5000.0, -5000.0));
+        assert_eq!(r.size(), egui::vec2(560.0, 420.0));
+        // 往下拉边框跟鼠标：面板已接近屏高也不被屏幕封顶卡住，
+        // 下边 = 起始下边 + 位移（抓取偏移恒定）
+        let r = ext_panel_resized_rect(rect, 8, egui::vec2(0.0, 400.0));
+        assert_eq!(r.bottom(), rect.bottom() + 400.0);
+        assert_eq!(r.top(), rect.top());
+        // 外框/fixed_size 口径校准：fixed = 外框 - 实测 chrome，
+        // 实际外框 = fixed + chrome = 目标外框
+        let chrome = ext_panel_measure_chrome(
+            egui::vec2(836.0, 728.0), egui::vec2(820.0, 700.0));
+        assert_eq!(chrome, egui::vec2(16.0, 28.0));
+        assert_eq!(ext_panel_fixed_size(rect.size(), chrome) + chrome,
+                   rect.size());
+        // 缩放带不抢拖动：左缘/顶缘按下是缩放不是拖动
+        assert!(!ext_panel_drag_zone(egui::pos2(104.0, 115.0), rect, &blank));
+        assert!(!ext_panel_drag_zone(egui::pos2(300.0, 104.0), rect, &blank));
+    }
+
+    #[test]
+    fn module_panel_ai_and_code_reverse() {
+        // AI 生成校验：围栏 JSON 可解析，available 强制 true
+        let existing = builtin_extensions();
+        let ai_json = "```json\n{\"id\":\"ai_test_board\",\"name\":\"测试板\",\
+            \"colour\":[1,2,3],\"sections\":[{\"title\":\"控制\",\"blocks\":[\
+            {\"kind\":\"ext_ai_test_run\",\"label\":\"运行 速度\",\
+             \"has_param\":true,\"code\":\"board.run({param})\"},\
+            {\"kind\":\"ext_ai_test_dist\",\"label\":\"距离\",\
+             \"has_param\":false,\"expr\":true,\
+             \"code\":\"board.distance()\",\"sim\":42.0}]}]}\n```";
+        let parsed = parse_ai_extension(ai_json, &existing).unwrap();
+        assert!(parsed.available);
+        assert_eq!(parsed.block_count(), 2);
+        assert_eq!(parsed.category, "AI生成");
+        // kind 无 ext_ 前缀 / 与已有重复 / 表达式缺 sim 都拒绝
+        let bad_kind = ai_json.replace("ext_ai_test_run", "run_fast");
+        assert!(parse_ai_extension(&bad_kind, &existing)
+            .unwrap_err().contains("ext_"));
+        let dup = ai_json.replace("ext_ai_test_run", "ext_car_forward");
+        assert!(parse_ai_extension(&dup, &existing)
+            .unwrap_err().contains("重复"));
+        let no_sim = ai_json.replace(",\"sim\":42.0", "");
+        assert!(parse_ai_extension(&no_sim, &existing)
+            .unwrap_err().contains("sim"));
+        assert!(parse_ai_extension("没有 json", &existing).is_err());
+        // 动态注册：注册后注册表与全部扩展立即可查，无需重启
+        register_extension(&parsed);
+        assert_eq!(ext_block_def("ext_ai_test_run").unwrap()
+            .extension_id, "ai_test_board");
+        assert!(all_extensions().iter()
+            .any(|e| e.id == "ai_test_board"));
+        // 代码反向：赋值/for range/if-else/print 真解析真运行
+        let (chain, vars, modules) = parse_python_to_blocks(
+            "total = 0\nfor i in range(3):\n    total += i\n\
+             if total >= 3:\n    print(total)\nelse:\n    print(\"small\")\n")
+            .unwrap();
+        assert!(vars.contains(&"total".to_string()));
+        assert!(vars.contains(&"i".to_string()));
+        assert!(modules.is_empty());
+        assert_eq!(chain.kind, "var_set");
+        let code = chain.code(0);
+        assert!(code.contains("total = 0"), "{code}");
+        assert!(code.contains("for i in range(0, (3 - 1) + 1):"), "{code}");
+        assert!(code.contains("if total >= 3:"), "{code}");
+        let mut run_vars = HashMap::new();
+        let mut out = Vec::new();
+        chain.run(&mut run_vars, &mut out, &HashMap::new(), 0, 0, 0);
+        assert_eq!(out, vec!["3".to_string()]);
+        // def/return/调用
+        let (chain2, _, modules2) = parse_python_to_blocks(
+            "def double(x):\n    return x * 2\nprint(double(21))\n")
+            .unwrap();
+        assert_eq!(modules2, vec!["double".to_string()]);
+        let mut map = HashMap::new();
+        collect_modules(&chain2, &mut map);
+        let mut out2 = Vec::new();
+        chain2.run(&mut HashMap::new(), &mut out2, &map, 0, 0, 0);
+        assert_eq!(out2, vec!["42".to_string()]);
+        // while -> 重复执行直到（条件取非）真运行
+        let (chain3, _, _) = parse_python_to_blocks(
+            "n = 0\nwhile n < 3:\n    n += 1\nprint(n)\n").unwrap();
+        let mut out3 = Vec::new();
+        chain3.run(&mut HashMap::new(), &mut out3, &HashMap::new(), 0, 0, 0);
+        assert_eq!(out3, vec!["3".to_string()]);
+        // 超出范围：报行号、全有或全无
+        let err = parse_python_to_blocks("import unknown_lib_xyz\nprint(1)\n")
+            .unwrap_err();
+        assert!(err.contains("第 1 行"), "{err}");
+        // 多参数 print / 字典 / 下标赋值 / 推导 / enumerate 真运行
+        let (chain_p, _, _) = parse_python_to_blocks(
+            "print(1, 2)\n").unwrap();
+        let mut out_p = Vec::new();
+        chain_p.run(&mut HashMap::new(), &mut out_p, &HashMap::new(), 0, 0, 0);
+        assert_eq!(out_p, vec!["1 2".to_string()]);
+        assert!(parse_python_to_blocks("").is_err());
+        let (chain_d, _, _) = parse_python_to_blocks(
+            "d = {\"a\": 1}\nd[\"b\"] = 2\nprint(d[\"a\"] + d.get(\"b\"))\n")
+            .unwrap();
+        let mut out_d = Vec::new();
+        chain_d.run(&mut HashMap::new(), &mut out_d, &HashMap::new(), 0, 0, 0);
+        assert_eq!(out_d, vec!["3".to_string()]);
+        // 复杂素数筛：切片赋值/幂/整除/推导/enumerate/多参数 print
+        let sieve_code = "def primes(limit):\n    sieve = [True] * (limit + 1)\n    sieve[0:2] = [False, False]\n    for i in range(2, int(limit ** 0.5) + 1):\n        if sieve[i]:\n            step = i\n            start = i * i\n            sieve[start:limit + 1:step] = [False] * ((limit - start) // step + 1)\n    return [i for i, ok in enumerate(sieve) if ok]\n\nresult = primes(50)\nprint(result)\nprint(\"count:\", len(result))\n";
+        let (chain_s, _, _) = parse_python_to_blocks(sieve_code).unwrap();
+        let mut map_s = HashMap::new();
+        collect_modules(&chain_s, &mut map_s);
+        let mut out_s = Vec::new();
+        chain_s.run(&mut HashMap::new(), &mut out_s, &map_s, 0, 0, 0);
+        assert_eq!(out_s, vec![
+            "[2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]"
+                .to_string(),
+            "count: 15".to_string()]);
+        // 冒泡排序：下标赋值/读取 arr[j+1]/len/嵌套循环/交换
+        let bubble_code = "def bubble_sort(arr):\n    n = len(arr)\n    for i in range(n):\n        for j in range(0, n - i - 1):\n            if arr[j] > arr[j + 1]:\n                arr[j], arr[j + 1] = arr[j + 1], arr[j]\n    return arr\n\nprint(bubble_sort([5, 2, 9, 1, 7]))\n";
+        let (chain_b, _, _) = parse_python_to_blocks(bubble_code).unwrap();
+        let mut map_b = HashMap::new();
+        collect_modules(&chain_b, &mut map_b);
+        let mut out_b = Vec::new();
+        chain_b.run(&mut HashMap::new(), &mut out_b, &map_b, 0, 0, 0);
+        assert_eq!(out_b, vec!["[1, 2, 5, 7, 9]".to_string()]);
+        // 快速排序：arr[0] 赋值/arr[1:] 切片推导/递归调用/列表拼接 return
+        let quick_code = "def quick_sort(arr):\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[0]\n    left = [x for x in arr[1:] if x < pivot]\n    right = [x for x in arr[1:] if x >= pivot]\n    return quick_sort(left) + [pivot] + quick_sort(right)\n\ndata = [38, 27, 43, 3, 9, 82, 10]\nprint(quick_sort(data))\n";
+        let (chain_q, _, _) = parse_python_to_blocks(quick_code).unwrap();
+        let mut map_q = HashMap::new();
+        collect_modules(&chain_q, &mut map_q);
+        let mut out_q = Vec::new();
+        chain_q.run(&mut HashMap::new(), &mut out_q, &map_q, 0, 0, 0);
+        assert_eq!(out_q, vec!["[3, 9, 10, 27, 38, 43, 82]".to_string()]);
+        // 下标读取全面位置：嵌套下标/负下标/return 下标/推导内下标
+        let (chain_i, _, _) = parse_python_to_blocks(
+            "grid = [[1, 2], [3, 4]]\nprint(grid[1][0] + grid[-1][-1])\nprint([grid[i][1] for i in range(2)])\n")
+            .unwrap();
+        let mut out_i = Vec::new();
+        chain_i.run(&mut HashMap::new(), &mut out_i, &HashMap::new(), 0, 0, 0);
+        assert_eq!(out_i, vec!["7".to_string(), "[2, 4]".to_string()]);
+        // 二分查找：括号表达式 + 整除 mid = (lo + hi) // 2、arr[mid] 比较
+        let bin_code = "def binary_search(arr, target):\n    lo = 0\n    hi = len(arr) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if arr[mid] == target:\n            return mid\n        elif arr[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n\nprint(binary_search([1, 3, 5, 7, 9, 11], 7))\nprint(binary_search([1, 3, 5, 7, 9, 11], 4))\nprint((2 + 3) ** 2)\n";
+        let (chain_bin, _, _) = parse_python_to_blocks(bin_code).unwrap();
+        let mut map_bin = HashMap::new();
+        collect_modules(&chain_bin, &mut map_bin);
+        let mut out_bin = Vec::new();
+        chain_bin.run(&mut HashMap::new(), &mut out_bin, &map_bin, 0, 0, 0);
+        assert_eq!(out_bin, vec!["3".to_string(), "-1".to_string(),
+                                  "25".to_string()]);
+        // Dijkstra：字典推导/嵌套字典/items 解包/not in/while
+        let dijkstra_code = "def dijkstra(graph, start):\n    dist = {node: 9999 for node in graph}\n    dist[start] = 0\n    visited = []\n    while len(visited) < len(graph):\n        u = None\n        best = 9999\n        for node in graph:\n            if node not in visited and dist[node] < best:\n                best = dist[node]\n                u = node\n        visited.append(u)\n        for v, w in graph[u].items():\n            if dist[u] + w < dist[v]:\n                dist[v] = dist[u] + w\n    return dist\n\ngraph = {\n    \"A\": {\"B\": 1, \"C\": 4},\n    \"B\": {\"C\": 2, \"D\": 5},\n    \"C\": {\"D\": 1},\n    \"D\": {}\n}\nprint(dijkstra(graph, \"A\"))\n";
+        let (chain_dj, _, _) = parse_python_to_blocks(dijkstra_code).unwrap();
+        let mut map_dj = HashMap::new();
+        collect_modules(&chain_dj, &mut map_dj);
+        let mut out_dj = Vec::new();
+        chain_dj.run(&mut HashMap::new(), &mut out_dj, &map_dj, 0, 0, 0);
+        assert_eq!(out_dj, vec![
+            "{'A': 0, 'B': 1, 'C': 3, 'D': 4}".to_string()]);
+        // 文档字符串：模块/函数单行与多行三引号转注释积木，
+        // 内容里的 #/分号不拆行，试运行只输出 print 结果
+        let doc_code = "\"\"\"快速排序：平均 O(n log n)\"\"\"\ndef quick_sort(arr):\n    '''递归排序; # 说明'''\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[0]\n    left = [x for x in arr[1:] if x < pivot]\n    right = [x for x in arr[1:] if x >= pivot]\n    return quick_sort(left) + [pivot] + quick_sort(right)\n\nprint(quick_sort([3, 1, 2]))\n";
+        let (chain_doc, _, _) = parse_python_to_blocks(doc_code).unwrap();
+        assert_eq!(chain_doc.kind, "comment");
+        assert!(chain_doc.value.contains("快速排序"), "{}", chain_doc.value);
+        let mut map_doc = HashMap::new();
+        collect_modules(&chain_doc, &mut map_doc);
+        let mut out_doc = Vec::new();
+        chain_doc.run(&mut HashMap::new(), &mut out_doc, &map_doc, 0, 0, 0);
+        assert_eq!(out_doc, vec!["[1, 2, 3]".to_string()]);
+        assert!(chain_doc.code(0).contains("# 快速排序"));
+        // 多行文档字符串 + 多行三引号赋值 + 未闭合报行号
+        let multi_code = "\"\"\"模块说明\n第二行; 含 # 号\n\"\"\"\ntext = \"\"\"第一行\n第二行\"\"\"\nprint(text)\n";
+        let (chain_m, _, _) = parse_python_to_blocks(multi_code).unwrap();
+        let mut out_m = Vec::new();
+        chain_m.run(&mut HashMap::new(), &mut out_m, &HashMap::new(),
+                    0, 0, 0);
+        assert_eq!(out_m, vec!["第一行\n第二行".to_string()]);
+        let err_doc = parse_python_to_blocks("\"\"\"没闭合\nprint(1)\n")
+            .unwrap_err();
+        assert!(err_doc.contains("第 1 行"), "{err_doc}");
+        // 常见库 import 无操作/模拟：多库/别名/from 导入/裸函数/模块调用
+        let imp_code = "import math, os\nimport numpy as np\nfrom math import sqrt, pi\nfrom collections import Counter, deque, defaultdict\nimport matplotlib.pyplot as plt\nprint(sqrt(16))\nprint(math.floor(3.9))\nprint(Counter([1, 1, 2]))\nprint(deque([1, 2]))\nd = defaultdict(int)\nd[\"a\"] = 1\nprint(d)\narr = np.array([1, 2, 3])\nprint(arr)\nplt.plot([1, 2])\nplt.show()\nprint(pi > 3)\n";
+        let (chain_imp, _, _) = parse_python_to_blocks(imp_code).unwrap();
+        let mut out_imp = Vec::new();
+        chain_imp.run(&mut HashMap::new(), &mut out_imp, &HashMap::new(),
+                      0, 0, 0);
+        assert_eq!(out_imp, vec![
+            "4".to_string(), "3".to_string(),
+            "{1: 2, 2: 1}".to_string(), "[1, 2]".to_string(),
+            "{'a': 1}".to_string(), "[1, 2, 3]".to_string(),
+            "True".to_string()]);
+        assert!(chain_imp.code(0).contains("import numpy as np"));
+        assert!(parse_python_to_blocks(
+            "import unknown_lib_xyz\nprint(1)\n").is_err());
+        // 集合/元组/格式化/异常/文件/常用内置
+        let gaps_code = "s = {1, 2, 2, 3}\ns.add(4)\nprint(sorted(s))\nprint(s & {2, 4, 9})\nt = (1, 2)\nprint(t + (3,))\nprint(f\"{3.14159:.2f} {42:05d}\")\nprint(\"%s=%d\" % (\"x\", 7))\nprint(\"{0:.1f}-{name}\".format(2.25, name=\"ok\"))\ntry:\n    x = 1 / 0\nexcept ZeroDivisionError:\n    print(\"caught\")\nelse:\n    print(\"no\")\nfinally:\n    print(\"done\")\nwith open(\"a.txt\", \"w\") as f:\n    f.write(\"hello\\nworld\\n\")\nwith open(\"a.txt\") as f:\n    print(f.read())\nprint(chr(65) + str(ord(\"B\")))\nprint(sorted([\"b\", \"a\"], reverse=True))\nprint(sum([1, 2], 10))\nprint({**{\"a\": 1}, \"b\": 2})\nprint([*[1, 2], 3])\n";
+        let (chain_g, _, _) = parse_python_to_blocks(gaps_code).unwrap();
+        let mut out_g = Vec::new();
+        chain_g.run(&mut HashMap::new(), &mut out_g, &HashMap::new(),
+                    0, 0, 0);
+        assert_eq!(out_g, vec![
+            "[1, 2, 3, 4]".to_string(),
+            "{2, 4}".to_string(),
+            "(1, 2, 3)".to_string(),
+            "3.14 00042".to_string(),
+            "x=7".to_string(),
+            "2.2-ok".to_string(),
+            "caught".to_string(),
+            "done".to_string(),
+            "hello\nworld\n".to_string(),
+            "A66".to_string(),
+            "[b, a]".to_string(),
+            "13".to_string(),
+            "{'a': 1, 'b': 2}".to_string(),
+            "[1, 2, 3]".to_string()]);
+
+        // class：__init__/属性/方法/类属性/继承/super/__str__/isinstance
+        let class_code = "class Animal:\n    kind = \"animal\"\n    def __init__(self, name):\n        self.name = name\n        self.tags = []\n    def speak(self):\n        return self.name + \" speaks\"\nclass Dog(Animal):\n    def __init__(self, name, age):\n        super().__init__(name)\n        self.age = age\n    def speak(self):\n        return self.name + \" barks\"\n    def add_tag(self, tag):\n        self.tags.append(tag)\n        self.tags.append((tag, self.age))\n    def __str__(self):\n        return \"Dog:\" + self.name\nd = Dog(\"旺财\", 3)\nprint(d.name)\nprint(d.age)\nprint(d.kind)\nprint(d.speak())\nd.add_tag(\"cute\")\nprint(d.tags)\nprint(d)\nprint(isinstance(d, Animal))\nd.age += 1\nprint(d.age)\nprint(getattr(d, \"name\"))\nsetattr(d, \"age\", 10)\nprint(d.age)\nprint(hasattr(d, \"name\"))\n";
+        let (chain_c, _, modules_c) =
+            parse_python_to_blocks(class_code).unwrap();
+        assert!(modules_c.contains(&"Dog".to_string()));
+        assert!(chain_c.code(0).contains("class Dog(Animal):"),
+                "{}", chain_c.code(0));
+        assert!(chain_c.code(0).contains("def __init__(self, name, age):"));
+        let mut map_c = HashMap::new();
+        collect_modules(&chain_c, &mut map_c);
+        let mut out_c = Vec::new();
+        chain_c.run(&mut HashMap::new(), &mut out_c, &map_c, 0, 0, 0);
+        assert_eq!(out_c, vec![
+            "旺财".to_string(), "3".to_string(), "animal".to_string(),
+            "旺财 barks".to_string(),
+            "[cute, (cute, 3)]".to_string(), "Dog:旺财".to_string(),
+            "True".to_string(), "4".to_string(), "旺财".to_string(),
+            "10".to_string(), "True".to_string()]);
+        // append 各种形式：self.x/嵌套下标/元组参数/嵌套列表/表达式形式
+        let append_code = "class Box:\n    def __init__(self):\n        self.items = []\n    def put(self, x):\n        self.items.append(x)\n        self.items.append((x, x + 1))\nb = Box()\nb.put(1)\nprint(b.items)\ngrid = [[], []]\ngrid[0].append(9)\ngrid[1].append([7, 8])\nprint(grid)\npts = []\npts.append((1, 2))\npts.append((3, 4))\nprint(pts)\nprint(pts[0])\nnested = []\nnested.append([1, [2, 3]])\nprint(nested)\n";
+        let (chain_a, _, _) = parse_python_to_blocks(append_code).unwrap();
+        let mut map_a = HashMap::new();
+        collect_modules(&chain_a, &mut map_a);
+        let mut out_a = Vec::new();
+        chain_a.run(&mut HashMap::new(), &mut out_a, &map_a, 0, 0, 0);
+        assert_eq!(out_a, vec![
+            "[1, (1, 2)]".to_string(), "[[9], [[7, 8]]]".to_string(),
+            "[(1, 2), (3, 4)]".to_string(), "(1, 2)".to_string(),
+            "[[1, [2, 3]]]".to_string()]);
+        // 内置函数全补齐：id/deepcopy/divmod/pow/iter/next/dir/vars 等
+        let builtin_code = "import copy\na = [1, [2]]\nb = copy.deepcopy(a)\nb[1].append(3)\nprint(a)\nprint(b)\nc = deepcopy(a)\nprint(c)\nprint(id(a) == id(a))\nprint(id(a) == id(b))\nprint(divmod(17, 5))\nprint(pow(2, 10))\nprint(pow(2, 10, 100))\nit = iter([10, 20])\nprint(next(it))\nprint(next(it))\nprint(next(it, 99))\nprint(callable(len))\nprint(ascii(\"hi\"))\nprint(bytearray(\"AB\"))\nprint(complex(1, 2))\nprint(sorted(frozenset([2, 1, 2])))\nprint(eval(\"1 + 2 * 3\"))\nexec(\"z = 41\")\nprint(z + 1)\nprint(hash(\"x\") == hash(\"x\"))\nprint(slice(1, 5))\n";
+        let (chain_bi, _, _) =
+            parse_python_to_blocks(builtin_code).unwrap();
+        let mut out_bi = Vec::new();
+        chain_bi.run(&mut HashMap::new(), &mut out_bi, &HashMap::new(),
+                     0, 0, 0);
+        assert_eq!(out_bi, vec![
+            "[1, [2]]".to_string(), "[1, [2, 3]]".to_string(),
+            "[1, [2]]".to_string(), "True".to_string(),
+            "False".to_string(), "(3, 2)".to_string(),
+            "1024".to_string(), "24".to_string(), "10".to_string(),
+            "20".to_string(), "99".to_string(), "True".to_string(),
+            "'hi'".to_string(), "[65, 66]".to_string(),
+            "(1+2j)".to_string(), "[1, 2]".to_string(),
+            "7".to_string(), "42".to_string(), "True".to_string(),
+            "(1, 5)".to_string()]);
+
+        // 用户定义 deep_copy(obj, memo=None) 优先于内置别名：
+        // 循环引用 d['self']=d、生成器 extend/update、is/is not
+        let deep_code = "def deep_copy(obj, memo=None):\n    if memo is None:\n        memo = {}\n    if id(obj) in memo:\n        return memo[id(obj)]\n    if isinstance(obj, dict):\n        copy = {}\n        memo[id(obj)] = copy\n        copy.update((k, deep_copy(v, memo)) for k, v in obj.items())\n        return copy\n    if isinstance(obj, list):\n        copy = []\n        memo[id(obj)] = copy\n        copy.extend(deep_copy(item, memo) for item in obj)\n        return copy\n    return obj\nd = {\"a\": [1, 2]}\nd[\"self\"] = d\nc = deep_copy(d)\nprint(c[\"self\"] is c)\nprint(c is not d)\nprint(c[\"a\"])\nc[\"a\"].append(3)\nprint(d[\"a\"])\nprint(c)\ne = d\nprint(e is d)\na = []\na.append(a)\nprint(a[0] is a)\nprint(a)\nprint(deepcopy([1], {}))\n";
+        let (chain_dc, _, _) =
+            parse_python_to_blocks(deep_code).unwrap();
+        let mut map_dc = HashMap::new();
+        collect_modules(&chain_dc, &mut map_dc);
+        let mut out_dc = Vec::new();
+        chain_dc.run(&mut HashMap::new(), &mut out_dc, &map_dc,
+                     0, 0, 0);
+        assert_eq!(out_dc, vec![
+            "True".to_string(), "True".to_string(),
+            "[1, 2]".to_string(), "[1, 2]".to_string(),
+            "{'a': [1, 2, 3], 'self': {...}}".to_string(),
+            "True".to_string(), "True".to_string(),
+            "[[...]]".to_string(), "[1]".to_string()]);
+
+        // AI 生成代码：围栏提取 + 受限提示词 + 块数 + 解析失败带行号
+        assert_eq!(extract_python_code(
+            "好的\n```python\nprint(1)\n```\n完成"), "print(1)");
+        assert_eq!(extract_python_code("print(2)"), "print(2)");
+        let msgs = ai_blocks_messages("重复输出", "变量：A");
+        assert!(msgs[0].1.contains("只输出代码"));
+        assert!(msgs[0].1.contains("禁止"));
+        assert!(msgs[1].1.contains("重复输出"));
+        let (chain4, _, _) = parse_python_to_blocks(
+            &extract_python_code("```\nfor i in range(3):\n    print(i)\n```"))
+            .unwrap();
+        assert!(count_blocks_recursive(&chain4) >= 3);
+        let err3 = parse_python_to_blocks(
+            &extract_python_code(
+                "```python\nimport unknown_lib_xyz\n```")).unwrap_err();
+        assert!(err3.contains("第 1 行"), "{err3}");
+        // 缩进容错：tab/空格混用、兄弟宽度不一、整段前导缩进
+        let (chain_tab, _, _) = parse_python_to_blocks(
+            "def f():\n\tx = 1\n        y = 2\n    return x + y\nprint(f())\n")
+            .unwrap();
+        assert!(count_blocks_recursive(&chain_tab) >= 5);
+        let (chain_mix, _, _) = parse_python_to_blocks(
+            "for i in range(3):\n  print(i)\n     print(i * 2)\nprint(9)\n")
+            .unwrap();
+        assert!(count_blocks_recursive(&chain_mix) >= 4);
+        let (chain_lead, _, _) = parse_python_to_blocks(
+            "    if True:\n        print(1)\n    else:\n        print(2)\n")
+            .unwrap();
+        assert!(count_blocks_recursive(&chain_lead) >= 3);
+        let (chain_else, _, _) = parse_python_to_blocks(
+            "if False:\n    print(1)\n      else:\n    print(2)\n")
+            .unwrap();
+        assert!(count_blocks_recursive(&chain_else) >= 3);
+        // def 冒号容错：漏写冒号自动补，块体缩进照常认层级
+        let (chain_def, _, modules_def) = parse_python_to_blocks(
+            "def pid(err, kp=1.0)\n    return err * kp\nprint(pid(2))\n")
+            .unwrap();
+        assert!(modules_def.contains(&"pid".to_string()));
+        assert!(count_blocks_recursive(&chain_def) >= 3);
+        // 中文冒号、返回标注、类内方法漏冒号同样容错
+        let (chain_def2, _, _) = parse_python_to_blocks(
+            "class C:\n    def get(self) -> int：\n        return 1\nc = C()\nprint(c.get())\n")
+            .unwrap();
+        assert!(count_blocks_recursive(&chain_def2) >= 3);
+        // 上下文压缩：SOUL 去标题截断，推理模型上限更严
+        let long_soul = format!("# 标题\n\n{}", "规".repeat(2000));
+        assert!(!compact_soul(&long_soul, false).contains("# 标题"));
+        assert!(compact_soul(&long_soul, true).chars().count()
+            < compact_soul(&long_soul, false).chars().count());
+        assert!(compact_soul(DEFAULT_SOUL, true).chars().count() <= 720);
+        // max_tokens 自适应：简单问题小额度、查错大额度、推理加余量
+        assert_eq!(ai_payload("my-model", &[], 400)["max_tokens"], 400);
+        assert!(ai_adaptive_max_tokens("kilo-auto/free",
+            AiContextLevel::None)
+            < ai_adaptive_max_tokens("kilo-auto/free",
+                AiContextLevel::Full));
+        assert!(ai_adaptive_max_tokens("deepseek-r1",
+            AiContextLevel::Full)
+            > ai_adaptive_max_tokens("kilo-auto/free",
+                AiContextLevel::Full));
+        assert!(ai_generation_max_tokens("kilo-auto/free", "小车", 700, 1600)
+            <= 1600);
+        // 上下文分级：寒暄不带、概念轻量、当前程序全量、空画布降级
+        assert_eq!(classify_ai_context("你好", true),
+            AiContextLevel::None);
+        assert_eq!(classify_ai_context("什么是循环", true),
+            AiContextLevel::Light);
+        assert_eq!(classify_ai_context("帮我查错，为什么报错", true),
+            AiContextLevel::Full);
+        assert_eq!(classify_ai_context("解释当前积木", false),
+            AiContextLevel::Light);
+        // 常见问题本地匹配：概念/操作直答，具体条目优先于通用
+        assert_eq!(match_faq("什么是循环？").map(|f| f.title),
+            Some("重复执行"));
+        assert_eq!(match_faq("重复执行直到和重复执行有什么区别")
+            .map(|f| f.title), Some("重复执行直到"));
+        assert_eq!(match_faq("如果否则怎么用").map(|f| f.title),
+            Some("如果否则"));
+        assert_eq!(match_faq("变量怎么用").map(|f| f.title),
+            Some("变量"));
+        assert_eq!(match_faq("变量增加是什么意思").map(|f| f.title),
+            Some("变量增加"));
+        assert_eq!(match_faq("积木拼不上怎么办").map(|f| f.title),
+            Some("积木吸附"));
+        assert_eq!(match_faq("试运行没输出").map(|f| f.title),
+            Some("试运行没输出"));
+        assert_eq!(match_faq("跳出循环和继续有什么区别")
+            .map(|f| f.title), Some("跳出与继续"));
+        assert!(FAQ.len() >= 40);
+        // 涉及当前程序/查错/生成的不拦截，交给 AI 带上下文
+        assert!(match_faq("请解释我当前选中的积木").is_none());
+        assert!(match_faq("帮我查错，为什么报错").is_none());
+        assert!(match_faq("帮我做一个循环程序").is_none());
+        assert!(match_faq("今天天气怎么样").is_none());
+        // 悬浮助手按终端输出匹配 FAQ：空值报错对应空值条目
+        assert_eq!(match_faq_terminal("终端报错什么意思",
+            &[OutputLine::new("错误：空值：输出框没有填".into())])
+            .map(|f| f.title), Some("空值报错"));
+        assert!(match_faq_terminal("什么是循环",
+            &[OutputLine::new("错误：空值".into())]).is_none());
+        // token 估算与历史摘要
+        assert!(estimate_tokens("你好世界") >= 4);
+        assert!(estimate_tokens("hello world hello") < 6);
+        let summary = summarize_ai_history(&[
+            (true, "循环怎么用".into()),
+            (false, "重复执行积木可以循环。后面还有很多话".into()),
+        ]);
+        assert!(summary.contains("问：循环怎么用"));
+        assert!(summary.contains("答：重复执行积木可以循环"));
+        assert!(!summary.contains("后面还有很多话"));
+        // 缓存键：同问题同上下文稳定，上下文变则键变
+        assert_eq!(ai_cache_key("m", "问题", "ctx"),
+            ai_cache_key("m", " 问题 ", "ctx"));
+        assert_ne!(ai_cache_key("m", "问题", "ctx"),
+            ai_cache_key("m", "问题", "ctx2"));
+        // 真实 usage 解析（两种字段名）
+        assert_eq!(parse_ai_usage(
+            r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#),
+            Some((10, 5, 15)));
+        assert_eq!(parse_ai_usage(
+            r#"{"usage":{"input_tokens":3,"output_tokens":2}}"#),
+            Some((3, 2, 5)));
+        assert_eq!(parse_ai_usage(r#"{"choices":[]}"#), None);
+    }
+
+    #[test]
+    fn snap_nearest_and_tight() {
+        // 两个相邻参数槽：取最近，不取第一个
+        let host = Block::new("text_print", "输出", [255,159,10], "");
+        let mut targets = Vec::new();
+        collect_targets(&host, egui::pos2(0.0, 0.0), 0, &mut Vec::new(), &mut targets);
+        collect_targets(&host, egui::pos2(0.0, 200.0), 1, &mut Vec::new(), &mut targets);
+        let num = Block::new("math_number", "数字", [48,209,88], "50");
+        let slot = host.slot_rect(egui::pos2(0.0, 200.0));
+        let pos = slot.center() - egui::vec2(2.0, EXPR_H/2.0); // 前端小点对准槽中心
+        let t = find_snap(&targets, &num, pos).expect("应吸附到近槽");
+        assert_eq!(t.head, 1);
+        // 远离 40px 不吸（判定收紧）
+        assert!(find_snap(&targets, &num, pos + egui::vec2(0.0, 60.0)).is_none());
+        // 布尔块不进数值槽、进条件槽
+        let cmp = Block::new("compare", "比较", [48,209,88], "<");
+        assert!(find_snap(&targets, &cmp, pos).is_none());
+        let ifb = Block::new("if", "如果", [255,159,10], "");
+        let mut ts = Vec::new();
+        collect_targets(&ifb, egui::pos2(0.0, 0.0), 0, &mut Vec::new(), &mut ts);
+        let cslot = ifb.slot_rect(egui::pos2(0.0, 0.0));
+        let cpos = cslot.center() - egui::vec2(2.0, EXPR_H/2.0);
+        assert!(find_snap(&ts, &cmp, cpos).is_some());
+        // 语句进 C 腔
+        let stmt = Block::new("text_print", "输出", [255,159,10], "");
+        assert!(find_snap(&ts, &stmt,
+            egui::pos2(INDENT, BLOCK_H)).is_some());
+        // 变量块前端小点对准比较块左值 10：可嵌入并弹出旧数字块
+        let mut cmp10 = Block::new("compare", "比较", [48,209,88], "<=");
+        cmp10.left_text = "10".into();
+        cmp10.right_text = "10".into();
+        cmp10.x = 100.0; cmp10.y = 100.0;
+        let mut cts = Vec::new();
+        collect_targets(&cmp10, egui::pos2(100.0, 100.0), 0,
+                        &mut Vec::new(), &mut cts);
+        let var_a = Block::var_block("var_get", "变量 A".into(),
+                                     [255,55,95], "", "A");
+        let left = cmp10.cmp_left_rect(egui::pos2(100.0, 100.0));
+        let vpos = left.center() - egui::vec2(2.0, EXPR_H/2.0);
+        let vt = find_snap(&cts, &var_a, vpos).expect("变量前端对准左值应吸附");
+        assert_eq!(vt.kind, SnapKind::Input);
+        let mut canvas = vec![cmp10, var_a];
+        let host_idx = apply_snap(&mut canvas, 1, &vt).expect("应嵌入比较左槽");
+        assert_eq!(canvas[host_idx].input.as_ref().map(|b| b.kind.as_str()),
+                   Some("var_get"));
+        assert!(canvas[host_idx].left_text.is_empty());
+        assert!(canvas.iter().any(|b| b.kind == "math_number"
+            && b.value == "10"), "旧值 10 应弹成数字块");
+        // 整块中心对准但前端小点远离槽：不吸（判定不要整体）
+        let far_pos = left.center() - egui::vec2(60.0, EXPR_H/2.0);
+        assert!(find_snap(&cts, &canvas[host_idx].input.clone().unwrap(),
+                          far_pos).is_none());
+    }
+
+
+    #[test]
+    fn snap_direction_centered_and_size_ratio() {
+        // 向下接链：顶边中点对准落点顶边中点即吸（左缘可偏离）
+        let host = Block::new("text_print", "输出", [255,159,10], "");
+        let mut targets = Vec::new();
+        collect_targets(&host, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut targets);
+        let stmt = Block::new("text_print", "输出", [255,159,10], "");
+        let below = egui::pos2(0.0, BLOCK_H);
+        let t = find_snap(&targets, &stmt, below).expect("顶边居中应接链尾");
+        assert_eq!(t.kind, SnapKind::Next);
+        // 向上插入：底边中点贴目标顶边即插入
+        let above = egui::pos2(0.0, -BLOCK_H);
+        let t = find_snap(&targets, &stmt, above).expect("底边居中应插入上方");
+        assert_eq!(t.kind, SnapKind::Before);
+        // 大小等比：同一槽位，小块容差放大、大块容差减小
+        let small = Block::new("math_number", "数字", [48,209,88], "5");
+        let mut big = Block::new("math_arith", "运算", [48,209,88], "+");
+        big.left_text = "123456789".into();
+        big.right_text = "987654321".into();
+        let slot = host.slot_rect(egui::pos2(0.0, 0.0));
+        assert!(snap_size_ratio(slot.size(), &small)
+            > snap_size_ratio(slot.size(), &big));
+        assert!(snap_size_ratio(slot.size(), &big) < 1.0);
+    }
+
+    #[test]
+    fn snap_nearest_wins_over_far_wide_zone() {
+        // 就近原则：远处宽捕获目标不得抢赢真正就近的槽位。
+        // 旧版 HeaderInput 宽捕获区内距离记 0、只剩 penalty，
+        // 下方宿主的头部捕获区会抢走上方近槽，跳到远处吸附。
+        let host = Block::new("text_print", "输出", [255,159,10], "");
+        let num = Block::new("math_number", "数字", [48,209,88], "50");
+        let mut targets = Vec::new();
+        // 近宿主在上（head 0），远宿主在下 60px（head 1）：
+        // 锚点距近槽中心 8px，同时落入远宿主头部宽捕获区
+        collect_targets(&host, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut targets);
+        collect_targets(&host, egui::pos2(0.0, 60.0), 1,
+                        &mut Vec::new(), &mut targets);
+        let slot = host.slot_rect(egui::pos2(0.0, 0.0));
+        let pos = slot.center() + egui::vec2(8.0, 0.0)
+            - egui::vec2(2.0, EXPR_H / 2.0);
+        let t = find_snap(&targets, &num, pos).expect("应吸附到近槽");
+        assert_eq!(t.head, 0, "远处宽捕获区不得抢赢就近槽位");
+        // 斜向远目标不得抢赢正向近目标：近槽距锚点 (8,0) 真实 8，
+        // 远槽距锚点 (7,7) 切比雪夫 7 但真实约 9.9
+        let slot0 = host.slot_rect(egui::Pos2::ZERO).center().to_vec2();
+        let mut ts = Vec::new();
+        collect_targets(&host, egui::pos2(208.0, 200.0) - slot0, 0,
+                        &mut Vec::new(), &mut ts);
+        collect_targets(&host, egui::pos2(207.0, 207.0) - slot0, 1,
+                        &mut Vec::new(), &mut ts);
+        let pos = egui::pos2(200.0, 200.0) - egui::vec2(2.0, EXPR_H / 2.0);
+        let t = find_snap(&ts, &num, pos).expect("应吸附到正向近槽");
+        assert_eq!(t.head, 0, "斜向远槽不得抢赢正向近槽");
+    }
+
+    #[test]
+    fn snap_nested_if_nearest_slot_not_next_layer() {
+        // 截图结构：如果否则 > 如果 > 如果，否则分支再嵌如果。
+        // 比较块压在外层头部上时不得跳进内层如果的条件槽：
+        // 内层头部宽捕获区向上盖住外层头部，旧版外层精确判定
+        // 一失效就被内层抢赢，看起来不是就近吸附。
+        let mut outer = Block::new("if_else", "如果否则", [255,159,10], "");
+        let mut inner = Block::new("if", "如果", [255,159,10], "");
+        inner.body = Some(Box::new(
+            Block::new("if", "如果", [255,159,10], "")));
+        outer.body = Some(Box::new(inner));
+        outer.body2 = Some(Box::new(
+            Block::new("if", "如果", [255,159,10], "")));
+        let mut targets = Vec::new();
+        collect_targets(&outer, egui::Pos2::ZERO, 0,
+                        &mut Vec::new(), &mut targets);
+        let cmp = Block::new("compare", "比较", [48,209,88], "<");
+        let anchor_at = |center: egui::Pos2, off: egui::Vec2|
+            center + off - egui::vec2(2.0, EXPR_H / 2.0);
+        let outer_c = outer.slot_rect(egui::Pos2::ZERO).center();
+        let inner_c = outer.body.as_ref().unwrap()
+            .slot_rect(egui::pos2(INDENT, BLOCK_H)).center();
+        // 压在外层头部右侧（距外层槽 36px）：吸外层，不跳内层
+        let t = find_snap(&targets, &cmp,
+            anchor_at(outer_c, egui::vec2(36.0, 0.0)))
+            .expect("压外层头部应吸附");
+        assert!(t.path.is_empty(), "应吸外层槽而非内层: {:?}", t.path);
+        // 压到外层头部下缘（距外层槽 20px）：宁可不吸，不跳内层
+        if let Some(t) = find_snap(&targets, &cmp,
+            anchor_at(outer_c, egui::vec2(0.0, 20.0))) {
+            assert!(t.path.is_empty(), "不得跳进内层: {:?}", t.path);
+        }
+        // 压在内层头部右侧：吸内层，不跳最内层
+        let t = find_snap(&targets, &cmp,
+            anchor_at(inner_c, egui::vec2(36.0, 0.0)))
+            .expect("压内层头部应吸附");
+        assert_eq!(t.path, vec![1], "应吸内层槽而非最内层");
+        // 压到内层头部下缘：宁可不吸，不跳最内层
+        if let Some(t) = find_snap(&targets, &cmp,
+            anchor_at(inner_c, egui::vec2(0.0, 20.0))) {
+            assert_eq!(t.path, vec![1], "不得跳进最内层");
+        }
+    }
+
+    #[test]
+    fn selection_outline_fits_shape() {
+        // 胶囊：轮廓贴合本体宽高（非包围盒外扩），左右为半圆弧
+        let num = Block::new("math_number", "数字", [48,209,88], "10");
+        let pts = block_outline_points(&num);
+        let max_x = pts.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+        let min_x = pts.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+        assert!((max_x - (num.width() - 1.0)).abs() < 0.01);
+        assert!((min_x - 1.0).abs() < 0.01);
+        assert!(pts.iter().all(|p| p.y >= 1.0 && p.y <= EXPR_H - 1.0));
+        // 六边形：两端尖角在垂直中点
+        let cmp = Block::new("compare", "比较", [48,209,88], "<");
+        let pts = block_outline_points(&cmp);
+        assert_eq!(pts.len(), 6);
+        assert!((pts[2].y - EXPR_H / 2.0).abs() < 0.01);
+        // C形：轮廓含内凹腔（有 x=INDENT+2 的竖脊点）与底部凸口
+        let wh = Block::new("while", "重复执行直到", [94,92,230], "");
+        let pts = block_outline_points(&wh);
+        assert!(pts.iter().any(|p| (p.x - (INDENT + 2.0)).abs() < 0.01));
+        let max_y = pts.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+        assert!((max_y - (wh.height() + 5.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn snap_hint_approach_feedback() {
+        // 接近反馈：容差外 1.6 倍内提前提示，strength 随接近增大，
+        // 但松手吸附判定（1.0 倍）不变
+        let host = Block::new("text_print", "输出", [255,159,10], "");
+        let mut targets = Vec::new();
+        collect_targets(&host, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut targets);
+        let num = Block::new("math_number", "数字", [48,209,88], "50");
+        let slot = host.slot_rect(egui::pos2(0.0, 0.0));
+        let on_slot = slot.center() - egui::vec2(2.0, EXPR_H / 2.0);
+        // 距槽中心 16px：已超出吸附容差（不吸），但在提示圈内
+        let near = on_slot + egui::vec2(0.0, 16.0);
+        assert!(find_snap(&targets, &num, near).is_none());
+        let hint = snap_candidate(&targets, &num, near, 1.0, 1.6)
+            .expect("接近槽位应给出提示候选");
+        assert!(hint.strength > 0.0 && hint.strength < 1.0);
+        // 对准槽位：strength 满格，落点影子居中于槽、按槽高缩放
+        let hint = snap_candidate(&targets, &num, on_slot, 1.0, 1.6)
+            .expect("对准槽位应有候选");
+        assert_eq!(hint.strength, 1.0);
+        let land = snap_landing_rect(&hint, &num, on_slot);
+        // 落点与嵌入后实际位置一致：槽左缘不动、块在撑开的新槽内居中
+        assert!((land.min.x - slot.min.x).abs() < 0.01
+            || land.width() < slot.width());
+        assert!((land.min.y - slot.min.y).abs() < 0.01);
+        assert!((land.height() - slot.height()).abs() < 0.01);
+        // 远离提示圈：无候选，默认静态
+        assert!(snap_candidate(&targets, &num,
+            on_slot + egui::vec2(0.0, 200.0), 1.0, 1.6).is_none());
+        // 流光周长点在框上
+        let r = egui::Rect::from_min_size(egui::pos2(0.0, 0.0),
+                                          egui::vec2(100.0, 40.0));
+        for f in [0.0, 0.25, 0.5, 0.9] {
+            let pt = rect_perimeter_point(r, f);
+            assert!(r.expand(0.01).contains(pt));
+        }
+    }
+
+    #[test]
+    fn snap_halo_landing_matches_actual() {
+        // 光圈/落点与 apply_snap 后实际位置重合（非判定捕获带）
+        let host = Block::new("text_print", "输出", [255,159,10], "");
+        let stmt = Block::new("text_print", "输出", [255,159,10], "");
+        let mut targets = Vec::new();
+        collect_targets(&host, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut targets);
+        // 接链尾：落点顶边 = 宿主底边（判定带在底边上方 8px，不可画光圈）
+        let next = targets.iter().find(|t| t.kind == SnapKind::Next).unwrap();
+        let land = snap_landing_rect_target(next, &stmt, egui::Pos2::ZERO);
+        assert!((land.min.y - BLOCK_H).abs() < 0.01);
+        assert!((land.min.x - 0.0).abs() < 0.01);
+        // 链头上方插入：落点在宿主上方、底边贴宿主顶边
+        let before = targets.iter()
+            .find(|t| t.kind == SnapKind::Before).unwrap();
+        let land = snap_landing_rect_target(before, &stmt, egui::Pos2::ZERO);
+        assert!((land.max.y - 0.0).abs() < 0.01);
+        // 腔内已有积木：落点在已有链下方，不是腔顶
+        let mut ifb = Block::new("if", "如果", [255,159,10], "");
+        ifb.body = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "")));
+        let mut ts = Vec::new();
+        collect_targets(&ifb, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut ts);
+        let body = ts.iter().find(|t| t.kind == SnapKind::Body).unwrap();
+        let land = snap_landing_rect_target(body, &stmt, egui::Pos2::ZERO);
+        assert!((land.min.y - (BLOCK_H * 2.0)).abs() < 0.01);
+        assert!((land.min.x - INDENT).abs() < 0.01);
+    }
+
+    #[test]
+    fn hit_and_slot_deepest_first() {
+        fn var_a() -> Block {
+            Block::var_block("var_get", "变量 A".into(), [255,55,95], "", "A")
+        }
+        // 目标积木绘制中心：path_origin 给出绘制原点，尺寸按嵌入层数缩放
+        fn center(root: &Block, path: &[u8], embed_depth: i32) -> egui::Pos2 {
+            let b = root.get_path(path).unwrap();
+            path_origin(root, path)
+                + egui::vec2(b.width(), b.height()) / 2.0
+                    * EMBED_SCALE.powi(embed_depth)
+        }
+        fn hit(root: &Block, point: egui::Pos2) -> Option<Vec<u8>> {
+            hit_path(root, egui::Pos2::ZERO, point, &mut Vec::new())
+        }
+
+        // 截图结构：重复执行直到 > 如果 > 比较(变量A >= 变量A)，腔内 A 增加
+        let build_shot = |right_var: bool| {
+            let mut cmp = Block::new("compare", "比较", [48,209,88], ">=");
+            cmp.input = Some(Box::new(var_a()));
+            if right_var { cmp.input2 = Some(Box::new(var_a())); }
+            else { cmp.right_text = "10".into(); }
+            let mut change = Block::var_block("var_change", "A 增加".into(),
+                                              [255,55,95], "1", "A");
+            change.next = None;
+            let mut ifb = Block::new("if", "如果", [255,159,10], "");
+            ifb.input = Some(Box::new(cmp));
+            ifb.body = Some(Box::new(change));
+            let mut outer_cmp = Block::new("compare", "比较", [48,209,88], "<=");
+            outer_cmp.left_text = "10".into();
+            outer_cmp.right_text = "10".into();
+            let mut wh = Block::new("while", "重复执行直到", [94,92,230], "");
+            wh.input = Some(Box::new(outer_cmp));
+            wh.body = Some(Box::new(ifb));
+            wh
+        };
+        let shot = build_shot(true);
+        // 拉变量只拆变量（左右各一），不拉整个判断
+        assert_eq!(hit(&shot, center(&shot, &[1,2,2], 2)), Some(vec![1,2,2]));
+        assert_eq!(hit(&shot, center(&shot, &[1,2,3], 2)), Some(vec![1,2,3]));
+        // 点比较运算符空白才拆比较
+        let cmp = shot.get_path(&[1,2]).unwrap();
+        let op_pt = path_origin(&shot, &[1,2]) + egui::vec2(
+            cmp.expr_pad() + cmp.cmp_left_w() + cmp.op_w() / 2.0,
+            EXPR_H / 2.0) * EMBED_SCALE;
+        assert_eq!(hit(&shot, op_pt), Some(vec![1,2]));
+        // 标签/腔内语句/外层各归其位
+        assert_eq!(hit(&shot, egui::pos2(INDENT + 7.0, BLOCK_H + 22.0)),
+                   Some(vec![1])); // 如果标签
+        assert_eq!(hit(&shot, egui::pos2(7.0, 22.0)), Some(vec![])); // 直到标签
+        assert_eq!(hit(&shot, path_origin(&shot, &[1,1]) + egui::vec2(7.0, 22.0)),
+                   Some(vec![1,1])); // A 增加
+        // path_origin 嵌入缩放：变量绘制原点与手工按槽位推导一致
+        let if_origin = egui::pos2(INDENT, BLOCK_H);
+        let ifb = shot.get_path(&[1]).unwrap();
+        let manual = ifb.input_origin(if_origin)
+            + cmp.cmp_left_rect(egui::Pos2::ZERO).min.to_vec2() * EMBED_SCALE;
+        let got = path_origin(&shot, &[1,2,2]);
+        assert!((got - manual).length() < 0.01, "{got:?} vs {manual:?}");
+        // 点击填值：变量处不填、不穿透；右值空框填比较右值；腔内填 A 增加
+        assert!(find_slot(&shot, egui::Pos2::ZERO,
+                          center(&shot, &[1,2,2], 2), &mut Vec::new()).is_none());
+        let shot2 = build_shot(false);
+        let cmp2 = shot2.get_path(&[1,2]).unwrap();
+        let right_pt = path_origin(&shot2, &[1,2])
+            + cmp2.cmp_right_rect(egui::Pos2::ZERO).center().to_vec2()
+                * EMBED_SCALE;
+        let (p, f) = find_slot(&shot2, egui::Pos2::ZERO, right_pt,
+                               &mut Vec::new()).unwrap();
+        assert_eq!(p, vec![1,2]); assert!(f == EditField::Right);
+        let change = shot.get_path(&[1,1]).unwrap();
+        let slot_pt = change.slot_rect(path_origin(&shot, &[1,1])).center();
+        let (p, f) = find_slot(&shot, egui::Pos2::ZERO, slot_pt,
+                               &mut Vec::new()).unwrap();
+        assert_eq!(p, vec![1,1]); assert!(f == EditField::Value);
+
+        // 运算嵌套：输出 > 外层运算 > 内层运算 > 变量/数字
+        let build_arith = |inner_left_var: bool| {
+            let mut inner = Block::new("math_arith", "运算", [48,209,88], "+");
+            if inner_left_var { inner.input = Some(Box::new(var_a())); }
+            else { inner.left_text = "3".into(); }
+            inner.input2 = Some(Box::new(
+                Block::new("math_number", "数字", [48,209,88], "5")));
+            let mut outer = Block::new("math_arith", "运算", [48,209,88], "*");
+            outer.input = Some(Box::new(inner));
+            outer.input2 = Some(Box::new(var_a()));
+            let mut print = Block::new("text_print", "输出", [255,159,10], "");
+            print.input = Some(Box::new(outer));
+            print
+        };
+        let arith = build_arith(true);
+        assert_eq!(hit(&arith, center(&arith, &[2,2,2], 3)), Some(vec![2,2,2]));
+        assert_eq!(hit(&arith, center(&arith, &[2,2,3], 3)), Some(vec![2,2,3]));
+        assert_eq!(hit(&arith, center(&arith, &[2,3], 2)), Some(vec![2,3]));
+        let inner = arith.get_path(&[2,2]).unwrap();
+        let inner_op = path_origin(&arith, &[2,2]) + egui::vec2(
+            inner.expr_pad() + inner.cmp_left_w() + inner.op_w() / 2.0,
+            EXPR_H / 2.0) * EMBED_SCALE.powi(2);
+        assert_eq!(hit(&arith, inner_op), Some(vec![2,2]));
+        assert_eq!(hit(&arith, egui::pos2(7.0, 22.0)), Some(vec![]));
+        // 点击填值最深层：内层左空框填内层、数字块本体填数字
+        let arith2 = build_arith(false);
+        let inner2 = arith2.get_path(&[2,2]).unwrap();
+        let left_pt = path_origin(&arith2, &[2,2])
+            + inner2.cmp_left_rect(egui::Pos2::ZERO).center().to_vec2()
+                * EMBED_SCALE.powi(2);
+        let (p, f) = find_slot(&arith2, egui::Pos2::ZERO, left_pt,
+                               &mut Vec::new()).unwrap();
+        assert_eq!(p, vec![2,2]); assert!(f == EditField::Left);
+        let (p, f) = find_slot(&arith, egui::Pos2::ZERO,
+                               center(&arith, &[2,2,3], 3),
+                               &mut Vec::new()).unwrap();
+        assert_eq!(p, vec![2,2,3]); assert!(f == EditField::Value);
+
+        // 条件嵌套：如果 > 与 > 比较>变量 / 非 > 比较>变量
+        let mut c1 = Block::new("compare", "比较", [48,209,88], ">=");
+        c1.input = Some(Box::new(var_a()));
+        c1.right_text = "10".into();
+        let mut c2 = Block::new("compare", "比较", [48,209,88], "<");
+        c2.input = Some(Box::new(var_a()));
+        c2.right_text = "5".into();
+        let mut not = Block::new("logic_not", "非", [255,159,10], "");
+        not.input = Some(Box::new(c2));
+        let mut and = Block::new("logic_op", "与", [255,159,10], "与");
+        and.input = Some(Box::new(c1));
+        and.input2 = Some(Box::new(not));
+        let mut ifc = Block::new("if", "如果", [255,159,10], "");
+        ifc.input = Some(Box::new(and));
+        ifc.body = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "1")));
+        assert_eq!(hit(&ifc, center(&ifc, &[2,2,2], 3)), Some(vec![2,2,2]));
+        assert_eq!(hit(&ifc, center(&ifc, &[2,3,2,2], 4)),
+                   Some(vec![2,3,2,2]));
+        // 非的标签处拆非本身，与的运算符处拆与本身
+        assert_eq!(hit(&ifc, path_origin(&ifc, &[2,3])
+                       + egui::vec2(9.0, EXPR_H / 2.0) * EMBED_SCALE.powi(2)),
+                   Some(vec![2,3]));
+        let andb = ifc.get_path(&[2]).unwrap();
+        let and_op = path_origin(&ifc, &[2]) + egui::vec2(
+            andb.expr_pad() + andb.cmp_left_w() + andb.op_w() / 2.0,
+            EXPR_H / 2.0) * EMBED_SCALE;
+        assert_eq!(hit(&ifc, and_op), Some(vec![2]));
+        assert!(find_slot(&ifc, egui::Pos2::ZERO,
+                          center(&ifc, &[2,2,2], 3), &mut Vec::new()).is_none());
+
+        // 下方链 + 否则腔：next/body2 内层优先于本体
+        let mut p2 = Block::new("text_print", "输出", [255,159,10], "");
+        p2.input = Some(Box::new(var_a()));
+        let mut p1 = Block::new("text_print", "输出", [255,159,10], "1");
+        p1.next = Some(Box::new(p2));
+        assert_eq!(hit(&p1, center(&p1, &[0,2], 1)), Some(vec![0,2]));
+        assert_eq!(hit(&p1, egui::pos2(7.0, BLOCK_H + 22.0)), Some(vec![0]));
+        let mut ie = Block::new("if_else", "如果否则", [255,159,10], "");
+        let mut cc = Block::new("compare", "比较", [48,209,88], ">");
+        cc.input = Some(Box::new(var_a()));
+        cc.right_text = "0".into();
+        ie.input = Some(Box::new(cc));
+        ie.body = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "1")));
+        ie.body2 = Some(Box::new(Block::var_block(
+            "var_change", "A 增加".into(), [255,55,95], "1", "A")));
+        assert_eq!(hit(&ie, center(&ie, &[2,2], 2)), Some(vec![2,2]));
+        assert_eq!(hit(&ie, path_origin(&ie, &[4]) + egui::vec2(7.0, 22.0)),
+                   Some(vec![4]));
+        assert_eq!(hit(&ie, path_origin(&ie, &[1]) + egui::vec2(7.0, 22.0)),
+                   Some(vec![1]));
+    }
+
+    #[test]
+    fn audit_low_level_fixes() {
+        // 重命名整词替换：A 不误伤 A1，运算符两侧都换
+        assert_eq!(replace_token("A + A1", "A", "speed"), "speed + A1");
+        assert_eq!(replace_token("变量 A", "A", "B"), "变量 B");
+        assert_eq!(replace_token("", "A", "B"), "");
+        // 模块定义与程序开始同属帽子类型：不参与普通吸附（不进腔/
+        // 链尾/帽子下方）；帽子同样不可进腔或链中间
+        let host = Block::new("if", "如果", [255,159,10], "真");
+        let mut targets = Vec::new();
+        collect_targets(&host, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut targets);
+        let def = Block::var_block("module_def", "定义 f".into(),
+                                   [0,168,150], "", "f");
+        assert!(def.is_hat_shape() && !def.is_hat());
+        assert!(find_snap(&targets, &def,
+                          egui::pos2(INDENT - 2.0, BLOCK_H)).is_none(),
+                "模块定义不应吸附进 C 腔");
+        let hat = Block::new("program_start", "程序开始", [255,159,10], "");
+        assert!(find_snap(&targets, &hat,
+                          egui::pos2(INDENT - 2.0, BLOCK_H)).is_none());
+    }
+
+    #[test]
+    fn snap_four_directions_symmetric() {
+        // 槽位：表达式从上/下/左/右接近理想点 8px 都吸，24px 都不吸
+        let host = Block::new("text_print", "输出", [255,159,10], "");
+        let mut ts = Vec::new();
+        collect_targets(&host, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts);
+        let slot = host.slot_rect(egui::pos2(200.0, 200.0));
+        let num = Block::new("math_number", "数字", [48,209,88], "50");
+        // 理想 drag_pos：前端小点对准槽中心
+        let ideal = slot.center() - egui::vec2(2.0, EXPR_H / 2.0);
+        for off in [egui::vec2(0.0, -8.0), egui::vec2(0.0, 8.0),
+                    egui::vec2(-8.0, 0.0), egui::vec2(8.0, 0.0)] {
+            assert!(find_snap(&ts, &num, ideal + off).is_some(),
+                    "槽位方向 {off:?} 应吸附");
+            assert!(find_snap(&ts, &num, ideal + off * 3.0).is_none(),
+                    "槽位方向 {off:?} 24px 不应吸附");
+        }
+        // 链尾 + C腔：语句四方向同理（自上往下与自下往上一致）
+        let ifb = Block::new("if", "如果", [255,159,10], "真");
+        let mut ts2 = Vec::new();
+        collect_targets(&ifb, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts2);
+        let stmt = Block::new("text_print", "输出", [255,159,10], "1");
+        // C腔理想原点 (200+INDENT, 200+BLOCK_H)
+        let body_ideal = egui::pos2(200.0 + INDENT, 200.0 + BLOCK_H);
+        // 链尾理想原点 (200, 200+ifb.height())
+        let next_ideal = egui::pos2(200.0, 200.0 + ifb.height());
+        for (name, ideal) in [("C腔", body_ideal), ("链尾", next_ideal)] {
+            for off in [egui::vec2(0.0, -12.0), egui::vec2(0.0, 12.0),
+                        egui::vec2(-12.0, 0.0), egui::vec2(12.0, 0.0)] {
+                assert!(find_snap(&ts2, &stmt, ideal + off).is_some(),
+                        "{name}方向 {off:?} 应吸附");
+            }
+            // 远离四方向都不吸（避开另一目标的容差圈，取对角远点）
+            assert!(find_snap(&ts2, &stmt,
+                              ideal + egui::vec2(90.0, 90.0)).is_none());
+        }
+        // 自上往下冲过链尾理想点 15px 仍吸链尾
+        let t = find_snap(&ts2, &stmt, next_ideal + egui::vec2(0.0, 15.0))
+            .expect("自上往下过冲 15px 应吸附");
+        assert!(t.kind == SnapKind::Next);
+        // 自下往上同距也吸链尾，方向对称
+        let t = find_snap(&ts2, &stmt, next_ideal + egui::vec2(0.0, -15.0))
+            .expect("自下往上 15px 应吸附");
+        assert!(t.kind == SnapKind::Next);
+        // 自上往下拖到积木顶部：插入上方目标（此前无此目标必失败）
+        // 理想原点：拖拽链底边贴 ifb 顶边
+        let before_ideal = egui::pos2(200.0, 200.0 - stmt.chain_height());
+        for off in [egui::vec2(0.0, -12.0), egui::vec2(0.0, 12.0),
+                    egui::vec2(-12.0, 0.0), egui::vec2(12.0, 0.0),
+                    egui::vec2(15.0, -15.0)] {
+            let t = find_snap(&ts2, &stmt, before_ideal + off)
+                .expect("顶部方向应吸附");
+            assert!(t.kind == SnapKind::Before, "应插入上方而非其它目标");
+        }
+        // 插入链头上方：新链头为拖拽块，旧链头接尾
+        let mut host2 = Block::new("text_print", "输出", [255,159,10], "2");
+        host2.x = 200.0; host2.y = 200.0;
+        let mut drag2 = stmt.clone(); drag2.x = 200.0;
+        drag2.y = 200.0 - drag2.chain_height();
+        let mut ts3 = Vec::new();
+        collect_targets(&host2, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts3);
+        let t = find_snap(&ts3, &drag2, egui::pos2(drag2.x, drag2.y))
+            .expect("链头顶部应吸附");
+        assert!(t.kind == SnapKind::Before);
+        let mut canvas = vec![host2, drag2];
+        let idx = apply_snap(&mut canvas, 1, &t).expect("应插入链头上方");
+        assert_eq!(canvas.len(), 1);
+        assert_eq!(canvas[idx].value, "1");
+        assert_eq!(canvas[idx].next.as_ref().map(|b| b.value.as_str()),
+                   Some("2"));
+        // 插入链中间上方：A->C 之间插入 B 得 A->B->C
+        let mut a = Block::new("text_print", "输出", [255,159,10], "A");
+        a.x = 0.0; a.y = 0.0;
+        a.next = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "C")));
+        let b = Block::new("text_print", "输出", [255,159,10], "B");
+        let mut ts4 = Vec::new();
+        collect_targets(&a, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut ts4);
+        // C 顶部理想原点 (0, BLOCK_H - B链高)
+        let t = find_snap(&ts4, &b,
+            egui::pos2(0.0, BLOCK_H - b.chain_height()))
+            .expect("链中间顶部应吸附");
+        assert!(t.kind == SnapKind::Before);
+        let mut canvas = vec![a, b];
+        let idx = apply_snap(&mut canvas, 1, &t).expect("应插入中间");
+        let mid = canvas[idx].next.as_ref().expect("应有第二块");
+        assert_eq!(mid.value, "B");
+        assert_eq!(mid.next.as_ref().map(|x| x.value.as_str()), Some("C"));
+    }
+
+    #[test]
+    fn snap_actually_links_chain() {
+        // 截图场景：程序开始拖到设A上方、输出拖到重复执行直到下方，
+        // 必须真建 next 链，遍历顺序完整，不是视觉堆叠
+        fn kinds(b: &Block, out: &mut Vec<String>) {
+            out.push(b.kind.clone());
+            if let Some(n) = &b.next { kinds(n, out); }
+        }
+        let mut set_a = Block::new("var_set", "设 A 为", [255,55,95], "0");
+        set_a.x = 200.0; set_a.y = 244.0;
+        let mut hat = Block::new("program_start", "程序开始", [255,159,10], "");
+        hat.x = 200.0; hat.y = 200.0;
+        let mut ts = Vec::new();
+        collect_targets(&set_a, egui::pos2(200.0, 244.0), 0,
+                        &mut Vec::new(), &mut ts);
+        let t = find_snap(&ts, &hat, egui::pos2(hat.x, hat.y))
+            .expect("帽子拖到链头上方应吸附建链");
+        assert!(t.kind == SnapKind::Before);
+        let mut canvas = vec![set_a, hat];
+        let idx = apply_snap(&mut canvas, 1, &t).expect("应建链");
+        assert_eq!(canvas.len(), 1);
+        let mut ks = Vec::new(); kinds(&canvas[idx], &mut ks);
+        assert_eq!(ks, vec!["program_start", "var_set"]);
+        // 视觉贴合带小间隙/重叠也建链：输出在 C块下方 12px、左偏 10px
+        let mut rep = Block::new("while", "重复执行直到", [94,92,230], "真");
+        rep.x = 200.0; rep.y = 200.0;
+        let out_b = Block::new("text_print", "输出", [255,159,10], "1");
+        let mut ts2 = Vec::new();
+        collect_targets(&rep, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts2);
+        let pos = egui::pos2(210.0, 200.0 + rep.height() + 12.0);
+        let t = find_snap(&ts2, &out_b, pos).expect("贴合间隙应吸附");
+        assert!(t.kind == SnapKind::Next);
+        let mut canvas = vec![rep, out_b];
+        let idx = apply_snap(&mut canvas, 1, &t).expect("应接链尾");
+        let mut ks = Vec::new(); kinds(&canvas[idx], &mut ks);
+        assert_eq!(ks, vec!["while", "text_print"]);
+        // 帽子不进 C腔/链中间
+        let ifb = Block::new("if", "如果", [255,159,10], "真");
+        let mut ts3 = Vec::new();
+        collect_targets(&ifb, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut ts3);
+        let hat2 = Block::new("program_start", "程序开始", [255,159,10], "");
+        assert!(find_snap(&ts3, &hat2,
+                          egui::pos2(INDENT, BLOCK_H)).is_none(),
+                "帽子不应进 C腔");
+    }
+
+    #[test]
+    fn snap_top_down_all_categories_and_hat() {
+        // 所有语句/C形块自上而下压到「程序开始」上：真接帽子下方
+        // （含模块调用、变量、数据、循环、扩展硬件语句；定义是帽子
+        // 类型独立成链，不在此列，见下方单独断言）
+        let stmt_kinds: Vec<Block> = vec![
+            Block::new("text_print", "输出", [255,159,10], "1"),
+            Block::new("time_wait", "等待", [255,159,10], "100"),
+            Block::new("if", "如果", [255,159,10], "真"),
+            Block::new("repeat", "重复执行", [94,92,230], "3"),
+            Block::new("while", "重复执行直到", [94,92,230], "真"),
+            Block::new("for_each", "遍历", [94,92,230], ""),
+            Block::new("break", "跳出循环", [94,92,230], ""),
+            Block::new("continue", "继续", [94,92,230], ""),
+            Block::new("list_append", "向", [175,82,222], ""),
+            Block::var_block("var_set", "设 A 为".into(), [255,55,95], "0", "A"),
+            Block::var_block("var_change", "A 增加".into(), [255,55,95], "1", "A"),
+            Block::var_block("module_call", "调用 f".into(), [0,168,150], "", "f"),
+            Block::new("ext_car_forward", "小车前进 速度", [231,76,60], "50"),
+            Block::new("ext_car_stop", "小车停止", [231,76,60], ""),
+            Block::new("ext_led_on", "点亮LED 亮度", [255,193,7], "80"),
+            Block::new("ext_servo_angle", "舵机转到 角度", [63,81,181], "90"),
+        ];
+        for drag0 in &stmt_kinds {
+            let mut hat = Block::new("program_start", "程序开始", [255,191,0], "");
+            hat.x = 200.0; hat.y = 200.0;
+            let mut ts = Vec::new();
+            collect_targets(&hat, egui::pos2(200.0, 200.0), 0,
+                            &mut Vec::new(), &mut ts);
+            // 自上而下压到帽子头部（底边未到帽子底边下方）
+            let t = find_snap(&ts, drag0, egui::pos2(200.0, 180.0))
+                .unwrap_or_else(|| panic!("{} 应吸附到帽子下方", drag0.kind));
+            assert!(t.kind == SnapKind::HatNext, "{} 应走帽子下方捕获", drag0.kind);
+            let mut drag = drag0.clone(); drag.x = 200.0; drag.y = 180.0;
+            let mut canvas = vec![hat, drag];
+            let idx = apply_snap(&mut canvas, 1, &t)
+                .unwrap_or_else(|| panic!("{} 应真连接帽子", drag0.kind));
+            assert_eq!(canvas.len(), 1);
+            assert_eq!(canvas[idx].kind, "program_start");
+            assert_eq!(canvas[idx].next.as_ref().map(|b| b.kind.as_str()),
+                       Some(drag0.kind.as_str()),
+                       "{} 应接在帽子下方", drag0.kind);
+        }
+        // 多层嵌套大链拖向帽子：链宽远超帽子时顶边中点在帽子捕获区
+        // 外，左缘对齐也必须能吸（此前只能反过来拖帽子到大链上方）
+        let mut nested = Block::new("if_else", "如果否则", [255,159,10], "");
+        for _ in 0..5 {
+            let mut outer = Block::new("if_else", "如果否则", [255,159,10], "");
+            outer.body = Some(Box::new(nested));
+            nested = outer;
+        }
+        let mut hat = Block::new("program_start", "程序开始", [255,191,0], "");
+        hat.x = 200.0; hat.y = 200.0;
+        assert!(nested.chain_width() > hat.width() + 80.0,
+                "嵌套链应明显宽于帽子：{} vs {}",
+                nested.chain_width(), hat.width());
+        let mut ts = Vec::new();
+        collect_targets(&hat, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts);
+        for pos in [egui::pos2(200.0, 180.0), egui::pos2(200.0, 244.0)] {
+            let t = find_snap(&ts, &nested, pos)
+                .expect("左缘对齐的多层嵌套链应吸附到帽子下方");
+            assert!(t.kind == SnapKind::HatNext);
+        }
+        assert!(find_snap(&ts, &nested, egui::pos2(240.0, 244.0)).is_none(),
+                "左缘偏离帽子 40px 不应吸附");
+        // 定义不参与普通吸附：压到帽子（已有链）上不插入，
+        // 语句也不能插入定义上方/接定义下方；但积木可吸进定义腔打包
+        let mut hat = Block::new("program_start", "程序开始", [255,191,0], "");
+        hat.x = 200.0; hat.y = 200.0;
+        hat.next = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "1")));
+        let mut ts = Vec::new();
+        collect_targets(&hat, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts);
+        let def = Block::var_block("module_def", "定义 f".into(),
+                                   [0,168,150], "", "f");
+        assert!(find_snap(&ts, &def, egui::pos2(200.0, 180.0)).is_none(),
+                "定义不应插入帽子下方");
+        let mut def2 = Block::var_block("module_def", "定义 g".into(),
+                                        [0,168,150], "", "g");
+        def2.x = 200.0; def2.y = 244.0;
+        let mut ts = Vec::new();
+        collect_targets(&def2, egui::pos2(200.0, 244.0), 0,
+                        &mut Vec::new(), &mut ts);
+        assert!(!ts.iter().any(|t| t.kind == SnapKind::Before
+                                 || t.kind == SnapKind::Next),
+                "定义上方/下方不应生成普通吸附目标");
+        let stmt = Block::new("text_print", "输出", [255,159,10], "1");
+        assert!(find_snap(&ts, &stmt, egui::pos2(200.0, 200.0)).is_none(),
+                "语句不应插入定义上方");
+        assert!(find_snap(&ts, &stmt,
+                          egui::pos2(200.0, 244.0 + def2.height())).is_none(),
+                "语句不应接定义下方");
+        // 腔内打包照常：语句吸进定义 body 并真连接
+        let t = find_snap(&ts, &stmt,
+                          egui::pos2(200.0 + INDENT, 244.0 + BLOCK_H))
+            .expect("语句应吸进定义腔");
+        assert!(t.kind == SnapKind::Body);
+        let mut canvas = vec![def2, stmt];
+        let idx = apply_snap(&mut canvas, 1, &t).expect("应真连接定义腔");
+        assert_eq!(canvas[idx].body.as_ref().map(|b| b.kind.as_str()),
+                   Some("text_print"));
+        // 表达式自上而下压到头部上方即入槽（数学/数据/变量/模块/传感器）
+        let expr_cases: Vec<(Block, Block)> = vec![
+            (Block::new("text_print", "输出", [255,159,10], ""),
+             Block::new("math_number", "数字", [48,209,88], "50")),
+            (Block::new("if", "如果", [255,159,10], ""),
+             Block::new("compare", "比较", [48,209,88], "<")),
+            (Block::new("repeat", "重复执行", [94,92,230], ""),
+             Block::var_block("var_get", "变量 A".into(), [255,55,95], "", "A")),
+            (Block::var_block("var_set", "设 A 为".into(), [255,55,95], "", "A"),
+             Block::new("ext_sensor_ultrasonic", "超声波距离", [0,172,193], "")),
+            (Block::var_block("module_call", "调用 f".into(), [0,168,150], "", "f"),
+             Block::var_block("module_call_expr", "调用 f".into(), [0,168,150], "", "f")),
+            (Block::new("ext_car_forward", "小车前进 速度", [231,76,60], ""),
+             Block::new("list_len", "长度", [175,82,222], "")),
+            (Block::new("while", "重复执行直到", [94,92,230], ""),
+             Block::new("ext_sensor_button", "按键按下", [0,172,193], "")),
+        ];
+        for (host0, drag0) in &expr_cases {
+            let mut host = host0.clone(); host.x = 200.0; host.y = 200.0;
+            let mut ts = Vec::new();
+            collect_targets(&host, egui::pos2(200.0, 200.0), 0,
+                            &mut Vec::new(), &mut ts);
+            // 左对齐、底边贴头部顶边自上而下（前端远离槽中心）
+            let t = find_snap(&ts, drag0, egui::pos2(200.0, 200.0 - EXPR_H))
+                .unwrap_or_else(|| panic!("{} 应入 {} 槽", drag0.kind, host0.kind));
+            assert!(t.kind == SnapKind::HeaderInput);
+            let mut canvas = vec![host, drag0.clone()];
+            let idx = apply_snap(&mut canvas, 1, &t).expect("表达式应真入槽");
+            assert_eq!(canvas[idx].input.as_ref().map(|b| b.kind.as_str()),
+                       Some(drag0.kind.as_str()));
+        }
+        // 双槽头部捕获按横向位置选左/右槽
+        let cmp = Block::new("compare", "比较", [48,209,88], "<");
+        let mut ts = Vec::new();
+        collect_targets(&cmp, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts);
+        let var_a = Block::var_block("var_get", "变量 A".into(),
+                                     [255,55,95], "", "A");
+        let t = find_snap(&ts, &var_a, egui::pos2(200.0, 200.0 - EXPR_H))
+            .expect("应入比较左槽");
+        assert_eq!(t.path.last(), Some(&2));
+        let right = cmp.cmp_right_rect(egui::pos2(200.0, 200.0));
+        let t = find_snap(&ts, &var_a,
+                          egui::pos2(right.center().x - 2.0, 200.0 - EXPR_H))
+            .expect("应入比较右槽");
+        assert_eq!(t.path.last(), Some(&3));
+        // 语句自上而下压到独立表达式：表达式收进参数槽
+        let mut num = Block::new("math_number", "数字", [48,209,88], "50");
+        num.x = 200.0; num.y = 244.0;
+        let mut ts = Vec::new();
+        collect_targets(&num, egui::pos2(200.0, 244.0), 0,
+                        &mut Vec::new(), &mut ts);
+        let stmt = Block::new("text_print", "输出", [255,159,10], "");
+        let t = find_snap(&ts, &stmt, egui::pos2(200.0, 200.0))
+            .expect("语句应收独立数字块");
+        assert!(t.kind == SnapKind::AdoptInput);
+        let mut canvas = vec![num, stmt];
+        let idx = apply_snap(&mut canvas, 1, &t).expect("应真收进参数槽");
+        assert_eq!(canvas.len(), 1);
+        assert_eq!(canvas[idx].input.as_ref().map(|b| b.kind.as_str()),
+                   Some("math_number"));
+    }
+
+    #[test]
+    fn ai_assistant_user_configured() {
+        // AI 显示在模块面板、默认关闭、服务商齐全、无模型预置启用
+        let mut settings = AiSettings::default();
+        assert!(!settings.assistant_on);
+        let names: Vec<&str> = settings.providers.iter()
+            .map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Kilo Code", "DeepSeek", "通义千问",
+                                "OpenAI", "Ollama", "自定义"]);
+        assert!(settings.providers.iter().all(|p| p.models.is_empty()
+            && p.enabled_models.is_empty() && p.default_model.is_empty()));
+        assert!(settings.validate().is_err());
+        // 默认 SOUL 内嵌：助教人格、给提示不给答案
+        assert!(settings.soul.contains("RobotBlocks AI 助教"));
+        assert!(settings.soul.contains("给提示，不给完整答案"));
+        assert_eq!(settings.soul, DEFAULT_SOUL);
+        // Base URL 拼 /models 与 /chat/completions，容忍填完整地址
+        assert_eq!(ai_endpoint("http://localhost:11434/v1/", "models"),
+                   "http://localhost:11434/v1/models");
+        assert_eq!(ai_endpoint(
+            "https://api.kilo.ai/api/gateway/chat/completions", "models"),
+            "https://api.kilo.ai/api/gateway/models");
+        // 拉取/手填后勾选启用 + 选默认才可开启
+        let provider = settings.provider_mut().unwrap();
+        provider.models = vec!["kilo-auto/free".into()];
+        assert!(settings.validate().is_err());
+        let provider = settings.provider_mut().unwrap();
+        provider.enabled_models = vec!["kilo-auto/free".into()];
+        provider.default_model = "kilo-auto/free".into();
+        assert!(settings.validate().is_ok());
+        // /models 解析：data[].id / models[] / 错误如实返回
+        assert_eq!(parse_ai_models(
+            r#"{"data":[{"id":"b"},{"id":"a"},{"id":"a"}]}"#).unwrap(),
+            vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(parse_ai_models(
+            r#"{"models":[{"name":"llama3.1"}]}"#).unwrap(),
+            vec!["llama3.1".to_string()]);
+        assert!(parse_ai_models(r#"{"error":{"message":"bad key"}}"#)
+            .unwrap_err().contains("bad key"));
+        // 请求体用默认模型；聊天响应字符串/分段/错误都如实解析
+        let payload = ai_payload("my-model",
+            &[("user".into(), "你好".into())], 400);
+        assert_eq!(payload["model"], "my-model");
+        assert_eq!(parse_ai_response(
+            r#"{"choices":[{"message":{"content":" 答案 "}}]}"#).unwrap(),
+            "答案");
+        assert_eq!(parse_ai_response(
+            r#"{"choices":[{"message":{"content":[{"text":"你"},{"text":"好"}]}}]}"#)
+            .unwrap(), "你好");
+        assert!(parse_ai_response(
+            r#"{"error":{"message":"bad key"}}"#).unwrap_err()
+            .contains("bad key"));
+        // 推理模型：content 空、只有 reasoning_content，正常结束时用它作答
+        assert_eq!(parse_ai_response(
+            r#"{"choices":[{"finish_reason":"stop","message":{"content":"","reasoning_content":" 思考后答案 "}}]}"#)
+            .unwrap(), "思考后答案");
+        assert_eq!(parse_ai_response(
+            r#"{"choices":[{"message":{"content":null,"reasoning":"答案2"}}]}"#)
+            .unwrap(), "答案2");
+        // content 分段数组变体 + think 标签剥离
+        assert_eq!(parse_ai_response(
+            r#"{"choices":[{"message":{"content":[{"type":"output_text","text":"<think>想</think>好"}]}}]}"#)
+            .unwrap(), "好");
+        // 空 content + finish_reason=length：报错带原因和响应摘要
+        let err = parse_ai_response(
+            r#"{"choices":[{"finish_reason":"length","message":{"content":"","reasoning_content":"想了很久"}}]}"#)
+            .unwrap_err();
+        assert!(err.contains("finish_reason=length") && err.contains("响应摘要"));
+        // 完全空响应：报错带摘要方便排查
+        let err = parse_ai_response(r#"{"choices":[]}"#).unwrap_err();
+        assert!(err.contains("响应摘要") && err.contains("choices"));
+        // 模型筛选：免费判定 + 搜索/只看免费/只看已启用叠加
+        assert!(model_is_free("kilo-auto/free"));
+        assert!(model_is_free("nvidia/nemotron-3.5-lightning:free"));
+        assert!(model_is_free("reflection/beam-free"));
+        assert!(!model_is_free("gpt-4o"));
+        assert!(!model_is_free("acme/freedom-1"));
+        let enabled = vec!["kilo-auto/free".to_string()];
+        assert!(model_matches_filter("kilo-auto/free", "kilo",
+                                     true, true, false, &enabled));
+        assert!(!model_matches_filter("openrouter/free", "",
+                                      true, true, false, &enabled));
+        assert!(!model_matches_filter("nvidia/nemotron:free", "gpt",
+                                      false, false, false, &enabled));
+        assert!(model_matches_filter("nvidia/nemotron:free",
+                                     "nvidia free", true, false, false,
+                                     &enabled));
+        // 推理判定 + 只看非推理筛选
+        assert!(model_is_reasoning(
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"));
+        assert!(model_is_reasoning("deepseek/deepseek-r1:free"));
+        assert!(model_is_reasoning("openai/o1-mini"));
+        assert!(model_is_reasoning("qwen/qwq-32b"));
+        assert!(model_is_reasoning("acme/thinking-v2"));
+        assert!(!model_is_reasoning("kilo-auto/free"));
+        assert!(!model_is_reasoning("nvidia/nemotron-3.5-lightning:free"));
+        assert!(!model_is_reasoning("acme/turbo1-pro1"));
+        assert!(!model_matches_filter("deepseek/deepseek-r1:free", "",
+                                      true, false, true, &enabled));
+        assert!(model_matches_filter("kilo-auto/free", "",
+                                     true, false, true, &enabled));
+        // 小闪电单测：延迟格式 + 缓存键随 Base URL 变化失效
+        assert_eq!(format_latency(320), "320 ms");
+        assert_eq!(format_latency(1500), "1.5 s");
+        let mut provider = AiProviderConfig::new(
+            "kilo", "Kilo Code", "https://api.kilo.ai/api/gateway");
+        let key1 = ai_model_test_key(&provider, "kilo-auto/free");
+        provider.base_url = "https://example.com/v1".into();
+        assert_ne!(key1, ai_model_test_key(&provider, "kilo-auto/free"));
+    }
+
+    #[test]
+    fn reset_centers_blocks_geometric_center() {
+        let canvas = egui::Rect::from_min_size(
+            egui::pos2(200.0, 100.0), egui::vec2(800.0, 600.0));
+        // 无积木：pan 归零
+        assert_eq!(reset_view_pan(canvas, &[]), egui::Vec2::ZERO);
+        assert_eq!(blocks_geometric_center(&[]), None);
+        // 两条链散布：几何中心 = 包围盒并集中心，复位后落在画布中心
+        let mut a = Block::new("text_print", "输出", [255,159,10], "1");
+        a.x = -300.0; a.y = 500.0;
+        let mut b = Block::new("text_print", "输出", [255,159,10], "2");
+        b.x = 900.0; b.y = -200.0;
+        let blocks = vec![a, b];
+        let center = blocks_geometric_center(&blocks).unwrap();
+        let expect = egui::pos2(
+            (-300.0 + 900.0 + blocks[1].chain_width()) / 2.0,
+            (-200.0 + 500.0 + blocks[0].chain_height()) / 2.0);
+        assert_eq!(center, expect);
+        let pan = reset_view_pan(canvas, &blocks);
+        // zoom=1 时几何中心的屏幕坐标应正好是画布中心
+        assert_eq!(canvas.min + pan + center.to_vec2(), canvas.center());
+    }
+
+    #[test]
+    fn ui_language_english_categories() {
+        let en_cats = categories_lang(true);
+        let names: Vec<&str> = en_cats.iter()
+            .map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Hardware", "Sensing", "Logic", "Loops",
+                           "Math", "Data", "Variables", "Modules"]);
+        // kind/value 内部值不变：逻辑与 value 仍存中文
+        let logic_op = &en_cats[2].sections[2].blocks[0];
+        assert_eq!(logic_op.kind, "logic_op");
+        assert_eq!(logic_op.value, "与");
+        assert_eq!(variable_blocks_lang("A", true)[0].label, "set A to");
+        assert_eq!(module_blocks_lang("run", true)[0].label, "define run");
+        assert_eq!(categories_lang(false)[2].name, "逻辑");
+    }
+
+    #[test]
+    fn update_tmp_in_temp_dir() {
+        let tmp = update_tmp_path();
+        assert_eq!(tmp.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(tmp.file_name().unwrap().to_string_lossy()
+            .starts_with("robot-blocks-update-"));
+        assert!(tmp.to_string_lossy().ends_with(".exe.new"));
+    }
+
+    #[test]
+    fn cat_bar_adaptive_width() {
+        // 两字分类（硬件/逻辑…）按钮收窄到 70，栏宽 86（原 116）
+        assert_eq!(cat_button_width("硬件"), 70.0);
+        assert_eq!(cat_panel_width(&["硬件".into(), "逻辑".into()]), 86.0);
+        // 长扩展名自动放宽，不截断
+        assert!(cat_button_width("智能小车") > cat_button_width("硬件"));
+        assert!(cat_panel_width(&["硬件".into(), "智能小车".into()]) > 86.0);
+    }

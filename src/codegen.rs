@@ -1,0 +1,534 @@
+//! 代码生成：积木 -> Python/MicroPython 代码文本。
+
+use crate::*;
+
+/// 拆比较表达式为 (左, 运算符, 右)，无运算符时默认 <
+/// 数学函数代码生成（三角函数角度制，与 Scratch 一致）
+pub(crate) fn math_func_code(name: &str, inner: &str) -> String {
+    match name {
+        "向下取整" | "取整" => format!("math.floor({inner})"),
+        "向上取整" => format!("math.ceil({inner})"),
+        "四舍五入" => format!("round({inner})"),
+        "平方根" => format!("math.sqrt({inner})"),
+        "正弦" => format!("math.sin(math.radians({inner}))"),
+        "余弦" => format!("math.cos(math.radians({inner}))"),
+        "正切" => format!("math.tan(math.radians({inner}))"),
+        "自然对数" => format!("math.log({inner})"),
+        "常用对数" => format!("math.log10({inner})"),
+        _ => format!("abs({inner})"),
+    }
+}
+
+/// 代码生成目标语言
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum TargetLang { Python, MicroPython }
+
+impl Block {
+    pub(crate) fn hw_code(&self) -> Option<String> {
+        let (name, spec) = self.hw_spec()?;
+        if spec.is_empty() { return Some(format!("hw.{name}()")); }
+        // 参数各占一槽：双槽=左槽+右槽（右槽可嵌入表达式），
+        // 单槽语句=右槽，表达式=左槽（可嵌入引脚块等），
+        // SPI 传输是双槽表达式=左槽+右槽。
+        // 旧存档逗号参数（左槽空、右槽含逗号）仍兼容拆分。
+        let mut raw: Vec<String> = Vec::new();
+        if self.is_two_slot() {
+            if self.left_text.trim().is_empty()
+                && self.input.is_none() && self.value.contains(',') {
+                raw = split_args(&self.value);
+            } else {
+                raw.push(self.left_text.clone());
+                raw.push(match &self.input {
+                    Some(e) => e.expr_code(),
+                    None => self.value.clone(),
+                });
+            }
+        } else if self.is_binary_expr() {
+            raw.push(match &self.input {
+                Some(e) => e.expr_code(),
+                None => self.left_text.clone(),
+            });
+            raw.push(match &self.input2 {
+                Some(e) => e.expr_code(),
+                None => if self.right_text.trim().is_empty() {
+                    self.value.clone()
+                } else { self.right_text.clone() },
+            });
+        } else if self.shape() == Shape::Expr {
+            match &self.input {
+                Some(e) if spec.len() == 1 => raw.push(e.expr_code()),
+                Some(e) => return Some(format!("hw.{name}(*({}))",
+                                              e.expr_code())),
+                None => raw = split_args(&self.left_text),
+            }
+        } else {
+            match &self.input {
+                Some(e) if spec.len() == 1 => raw.push(e.expr_code()),
+                Some(e) => return Some(format!("hw.{name}(*({}))",
+                                              e.expr_code())),
+                None => raw = split_args(&self.value),
+            }
+        }
+        // 嵌入表达式已是代码文本，不再按字面量归一（引脚块生成 13/A0）
+        let embedded_last = self.input.is_some()
+            && (self.is_two_slot() || spec.len() == 1);
+        let mut args: Vec<String> = Vec::new();
+        for (i, code) in spec.chars().enumerate() {
+            args.push(match raw.get(i) {
+                Some(v) if embedded_last && i == raw.len() - 1
+                    && !self.is_binary_expr() => v.clone(),
+                Some(v) => Self::hw_code_arg(v, code),
+                None => "None".into(),
+            });
+        }
+        for extra in raw.iter().skip(spec.len()) {
+            args.push(Self::hw_code_arg(extra, 'n'));
+        }
+        Some(format!("hw.{name}({})", args.join(", ")))
+    }
+    pub(crate) fn expr_code(&self) -> String {
+        if let Some(code) = self.hw_code() { return code; }
+        if let Some(def) = ext_block_def(&self.kind) {
+            let v = self.value.trim();
+            return def.code.replace("{param}",
+                if v.is_empty() { "None" } else { v });
+        }
+        match self.kind.as_str() {
+            "hw_pin" => Self::hw_code_arg(&self.value, 'p'),
+            "math_number" => {
+                let v = self.value.trim();
+                if v.is_empty() { "None".into() } else { v.to_string() }
+            }
+            "var_get" => self.var().to_string(),
+            "logic_true" => "True".into(),
+            "logic_false" => "False".into(),
+            "logic_bool" => if self.value.trim() == "假" {
+                "False".into()
+            } else { "True".into() },
+            "py_call" => format!("{}({})", self.value.trim(),
+                                 self.left_text.trim()),
+            "attr_get" => {
+                let base = match &self.input {
+                    Some(e) => e.expr_code(),
+                    None => self.left_text.trim().to_string(),
+                };
+                format!("{base}.{}", self.value.trim())
+            }
+            _ if self.is_unary_expr() => {
+                let inner = match &self.input {
+                    Some(e) => e.expr_code(),
+                    None if self.left_text.trim().is_empty() => "None".into(),
+                    None => self.left_text.trim().to_string(),
+                };
+                if inner == "None"
+                    && !self.value.trim().starts_with("sim:") {
+                    "None".into()
+                } else {
+                    match self.kind.as_str() {
+                        "logic_not" => format!("(not {inner})"),
+                        "list_len" | "text_len" => format!("len({inner})"),
+                        "math_round" => format!("round({inner})"),
+                        "math_abs" => format!("abs({inner})"),
+                        "math_floor" => format!("math.floor({inner})"),
+                        "math_func" => math_func_code(self.value.trim(), &inner),
+                        "module_call_expr" => if self.left_text.trim().is_empty() {
+                            format!("{}()", self.var())
+                        } else { format!("{}({inner})", self.var()) },
+                        "list_slice" => format!("{inner}[{}]", self.value),
+                        "enumerate" => if self.value.trim().is_empty() {
+                            format!("enumerate({inner})")
+                        } else {
+                            format!("enumerate({inner}, {})", self.value.trim())
+                        },
+                        "py_convert" | "py_builtin" => {
+                            let v = self.value.trim();
+                            if let Some(ty) = v.strip_prefix("isinstance:") {
+                                format!("isinstance({inner}, {ty})")
+                            } else if v == "format" {
+                                format!("format({inner}, {})",
+                                        self.right_text.trim())
+                            } else if v == "sorted:rev" {
+                                format!("sorted({inner}, reverse=True)")
+                            } else if v == "json_dumps" {
+                                format!("json.dumps({inner})")
+                            } else if v == "json_loads" {
+                                format!("json.loads({inner})")
+                            } else if v == "os_exists" {
+                                format!("os.path.exists({inner})")
+                            } else if v == "os_listdir" {
+                                "os.listdir()".into()
+                            } else if v == "os_getcwd" {
+                                "os.getcwd()".into()
+                            } else if v == "random_choice" {
+                                format!("random.choice({inner})")
+                            } else if let Some(call) =
+                                v.strip_prefix("sim:") {
+                                format!("{call}({})", self.left_text.trim())
+                            } else if v == "counter" {
+                                format!("Counter({inner})")
+                            } else if v == "sum"
+                                && !self.right_text.trim().is_empty() {
+                                format!("sum({inner}, {})",
+                                        self.right_text.trim())
+                            } else {
+                                format!("{v}({inner})")
+                            }
+                        }
+                        "py_method" => if self.value.trim() == "round2" {
+                            format!("round({inner}, {})", self.right_text.trim())
+                        } else if self.right_text.trim().is_empty() {
+                            format!("{inner}.{}()", self.value.trim())
+                        } else {
+                            format!("{inner}.{}({})", self.value.trim(),
+                                    self.right_text.trim())
+                        },
+                        _ => inner,
+                    }
+                }
+            }
+            "list_comp" => {
+                let elem = self.input.as_ref().map(|e| e.expr_code())
+                    .unwrap_or_else(|| self.value.clone());
+                let iter = self.input2.as_ref().map(|e| e.expr_code())
+                    .unwrap_or_else(|| self.right_text.clone());
+                let cond = self.body.as_ref()
+                    .map(|c| format!(" if {}", c.expr_code()))
+                    .unwrap_or_default();
+                format!("[{elem} for {} in {iter}{cond}]", self.left_text)
+            }
+            "py_ternary" => {
+                let a = self.input.as_ref().map(|e| e.expr_code())
+                    .unwrap_or_else(|| self.value.clone());
+                let b = self.input2.as_ref().map(|e| e.expr_code())
+                    .unwrap_or_else(|| self.right_text.clone());
+                let c = self.body.as_ref().map(|e| e.expr_code())
+                    .unwrap_or_else(|| self.left_text.clone());
+                format!("({a} if {c} else {b})")
+            }
+            "py_zip" => format!("zip({})", self.value.trim()),
+            "dict_create" => format!("{{{}}}", self.value.trim()),
+            "dict_comp" => {
+                let iter = self.input2.as_ref().map(|e| e.expr_code())
+                    .unwrap_or_else(|| self.right_text.clone());
+                let cond = self.body.as_ref()
+                    .map(|c| format!(" if {}", c.expr_code()))
+                    .unwrap_or_default();
+                format!("{{{} for {} in {iter}{cond}}}", self.value,
+                        self.left_text)
+            }
+            "py_none" => "None".into(),
+            "py_walrus" => format!("({} := {})", self.var(),
+                self.input.as_ref().map(|e| e.expr_code())
+                    .unwrap_or_else(|| self.value.clone())),
+            "py_map" => format!("{}({}, {})", self.label, self.value,
+                self.input.as_ref().map(|e| e.expr_code())
+                    .unwrap_or_else(|| self.right_text.clone())),
+            "py_range" => format!("range({})", self.value.trim()),
+            "py_open" => format!("open({})", self.value.trim()),
+            "tuple_create" => if self.value.trim().is_empty() {
+                "()".into()
+            } else if split_args(self.value.trim()).len() == 1 {
+                format!("({},)", self.value.trim().trim_end_matches(','))
+            } else { format!("({})", self.value.trim()) },
+            "list_create" => format!("[{}]", self.value.trim()),
+            "text" => format!("{:?}", self.value),
+            "input" => format!("input({:?})", self.value),
+            _ if self.is_binary_expr() => {
+                let l = match &self.input {
+                    Some(e) => e.expr_code(),
+                    None if self.left_text.trim().is_empty() => "None".into(),
+                    None => self.left_text.trim().to_string(),
+                };
+                let r = match &self.input2 {
+                    Some(e) => e.expr_code(),
+                    None if self.right_text.trim().is_empty() => "None".into(),
+                    None => self.right_text.trim().to_string(),
+                };
+                if l == "None" || r == "None" { "None".into() }
+                else {
+                    match self.kind.as_str() {
+                        "compare" => format!("{l} {} {r}", self.cmp_op()),
+                        "logic_and" => format!("({l} and {r})"),
+                        "logic_or" => format!("({l} or {r})"),
+                        "logic_op" => if self.value.trim() == "或" {
+                            format!("({l} or {r})")
+                        } else { format!("({l} and {r})") },
+                        "list_get" => if self.value.trim() == "py" {
+                            format!("{l}[{r}]")
+                        } else { format!("{l}[{r} - 1]") },
+                        "text_join" => format!("(str({l}) + str({r}))"),
+                        "text_char" => format!("str({l})[{r} - 1]"),
+                        "text_contains" => format!("(str({r}) in str({l}))"),
+                        "range" => format!("range({l}, {r} + 1)"),
+                        "random" => format!("random.randint({l}, {r})"),
+                        _ => format!("({l} {} {r})", self.op_display()),
+                    }
+                }
+            }
+            "ultrasonic" => "ultrasonic.distance()".into(),
+            "line_sensor" => "line_sensor.read()".into(),
+            "light_sensor" => "light_sensor.read()".into(),
+            "button_sensor" => "button.is_pressed()".into(),
+            _ => {
+                let v = self.value.trim();
+                if v.is_empty() { "None".into() } else { v.to_string() }
+            }
+        }
+    }
+    pub(crate) fn code(&self, indent: usize) -> String {
+        let pad = "  ".repeat(indent);
+        let mut out = String::new();
+        match self.kind.as_str() {
+            "program_start" => {} // 帽子入口：本身不生成代码，下方链照常生成
+            "repeat" => {
+                out += &format!("{pad}for _ in range({}):\n", self.param());
+                out += &self.body_code(indent);
+            }
+            "if" => {
+                out += &format!("{pad}if {}:\n", self.param());
+                out += &self.body_code(indent);
+            }
+            "if_else" => {
+                out += &format!("{pad}if {}:\n", self.param());
+                out += &self.body_code(indent);
+                out += &self.else_code(indent);
+            }
+            "elif" => {
+                // 独立放置的否则如果：生成注释说明位置错误，试运行真报错
+                out += &format!("{pad}# 错误：否则如果必须放在如果否则的否则分支里\n");
+                out += &format!("{pad}if {}:\n", self.param());
+                out += &self.body_code(indent);
+                out += &self.else_code(indent);
+            }
+            "for_each" => {
+                let var = if self.left_text.trim().is_empty() {
+                    "item".to_string()
+                } else { self.left_text.trim().to_string() };
+                out += &format!("{pad}for {var} in {}:\n", self.param());
+                out += &self.body_code(indent);
+            }
+            // 重复执行直到【条件】：kind=while 兼容旧存档，语义为 until
+            "while" | "repeat_until" => {
+                out += &format!("{pad}while not ({}):\n", self.param());
+                out += &self.body_code(indent);
+            }
+            "py_try" => {
+                out += &format!("{pad}try:\n");
+                out += &self.body_code(indent);
+                let exc = if self.value.trim().is_empty() {
+                    "Exception".to_string()
+                } else { self.value.trim().to_string() };
+                out += &format!("{pad}except {exc}:\n");
+                out += &match &self.body2 {
+                    Some(b) => b.code(indent + 1),
+                    None => format!("{}pass\n", "  ".repeat(indent + 1)),
+                };
+                if !self.right_text.trim().is_empty() {
+                    for line in self.right_text.lines() {
+                        out += &format!("{pad}{line}\n");
+                    }
+                }
+                if let Some(els) = &self.input2 {
+                    out += &format!("{pad}else:\n");
+                    out += &els.code(indent + 1);
+                }
+                if let Some(fin) = &self.input {
+                    out += &format!("{pad}finally:\n");
+                    out += &fin.code(indent + 1);
+                }
+            }
+            "py_with" => {
+                out += &format!("{pad}with {}:\n", self.value.trim());
+                out += &self.body_code(indent);
+            }
+            "module_def" | "method_def" => {
+                out += &format!("{pad}def {}({}):\n", self.var(), self.value.trim());
+                out += &self.body_code(indent);
+            }
+            "class_def" => {
+                let bases = self.value.trim();
+                if bases.is_empty() {
+                    out += &format!("{pad}class {}:\n", self.var());
+                } else {
+                    out += &format!("{pad}class {}({bases}):\n", self.var());
+                }
+                out += &self.body_code(indent);
+            }
+            _ => {
+                let p = self.param();
+                let line = match self.kind.as_str() {
+                    _ if self.hw_spec().is_some() =>
+                        self.hw_code().unwrap_or_default(),
+                    "motor_forward" => format!("car.forward({p})"),
+                    "motor_backward" => format!("car.backward({p})"),
+                    "motor_turn_left" => format!("car.turn_left({p})"),
+                    "motor_turn_right" => format!("car.turn_right({p})"),
+                    "motor_stop" => "car.stop()".into(),
+                    "servo_angle" => format!("servo[0].angle({p})"),
+                    "time_wait" => format!("time.sleep({p} / 1000)"),
+                    "text_print" => format!("print({p})"),
+                    "var_set" => format!("{} = {p}", self.var()),
+                    "var_change" => format!("{} += {p}", self.var()),
+                    "module_call" => format!("{}({})", self.var(),
+                        match &self.input {
+                            Some(e) => e.expr_code(),
+                            None => self.value.trim().to_string(),
+                        }),
+                    "method_call" => format!("{}.{}({})",
+                        self.left_text.trim(), self.var(),
+                        match &self.input {
+                            Some(e) => e.expr_code(),
+                            None => self.value.trim().to_string(),
+                        }),
+                    "py_call" => format!("{}({})", self.value.trim(),
+                                         self.left_text.trim()),
+                    "attr_set" => format!("{}.{} = {p}",
+                        self.left_text.trim(), self.var()),
+                    "return" => format!("return {p}"),
+                    "comment" => {
+                        let v = self.value.trim();
+                        // import 注释积木生成代码原样保留 import 行
+                        if v.starts_with("import ")
+                            || v.starts_with("from ") {
+                            v.to_string()
+                        } else {
+                            format!("# {v}")
+                        }
+                    }
+                    "list_set" => format!("{}[{}] = {p}",
+                        self.left_text.trim(), self.value.trim()),
+                    "py_unpack" => format!("{} = {p}", self.left_text.trim()),
+                    "list_method" => {
+                        // insert(下标, 值)/setdefault(键, 值)：首参在 right_text
+                        if matches!(self.value.trim(),
+                                    "insert" | "setdefault")
+                            && !self.right_text.trim().is_empty() {
+                            format!("{}.{}({}, {p})",
+                                self.left_text.trim(), self.value.trim(),
+                                self.right_text.trim())
+                        } else if self.value.trim() == "sort"
+                            && self.right_text.contains("reverse") {
+                            format!("{}.sort({})", self.left_text.trim(),
+                                    self.right_text.trim())
+                        } else if self.input.is_some() {
+                            format!("{}.{}({p})", self.left_text.trim(),
+                                    self.value.trim())
+                        } else {
+                            format!("{}.{}()", self.left_text.trim(),
+                                    self.value.trim())
+                        }
+                    }
+                    "list_append" => format!("{}.append({p})",
+                        if self.left_text.trim().is_empty() { "None" }
+                        else { self.left_text.trim() }),
+                    "py_assert" => if self.right_text.trim().is_empty() {
+                        format!("assert {p}")
+                    } else {
+                        format!("assert {p}, {}", self.right_text.trim())
+                    },
+                    "py_del" => format!("del {}", self.left_text.trim()),
+                    "py_raise" => format!("raise {}({p})",
+                        if self.left_text.trim().is_empty() {
+                            "Exception"
+                        } else { self.left_text.trim() }),
+                    "break" => "break".into(),
+                    "continue" => "continue".into(),
+                    _ if ext_block_def(&self.kind).is_some() => {
+                        let def = ext_block_def(&self.kind).unwrap();
+                        // 文本参数手填时自动加引号；嵌入表达式/已带引号不重复
+                        let arg = if def.param_text && self.input.is_none()
+                            && p != "None" && !p.starts_with('"')
+                            && !p.starts_with('\'') {
+                            format!("\"{}\"", p.replace('"', "\\\""))
+                        } else { p.clone() };
+                        def.code.replace("{param}", &arg)
+                    }
+                    _ => format!("# {}", self.label),
+                };
+                out += &format!("{pad}{line}\n");
+            }
+        }
+        if let Some(next) = &self.next {
+            out += &next.code(indent);
+        }
+        out
+    }
+    pub(crate) fn body_code(&self, indent: usize) -> String {
+        match &self.body {
+            Some(b) => b.code(indent + 1),
+            None => format!("{}pass\n", "  ".repeat(indent + 1)),
+        }
+    }
+    /// 否则分支代码：body2 头部是否则如果时生成 elif 链，否则 else
+    pub(crate) fn else_code(&self, indent: usize) -> String {
+        let pad = "  ".repeat(indent);
+        match &self.body2 {
+            Some(b) if b.kind == "elif" => {
+                let mut out = format!("{pad}elif {}:\n", b.param());
+                out += &b.body_code(indent);
+                out += &b.else_code(indent);
+                if let Some(next) = &b.next {
+                    out += &next.code(indent);
+                }
+                out
+            }
+            Some(b) => format!("{pad}else:\n") + &b.code(indent + 1),
+            None => format!("{pad}else:\n{}pass\n", "  ".repeat(indent + 1)),
+        }
+    }
+}
+
+impl TargetLang {
+    pub(crate) fn name(&self) -> &'static str {
+        match self { TargetLang::Python => "Python", TargetLang::MicroPython => "MicroPython" }
+    }
+}
+
+impl App {
+    pub(crate) fn generated_code(&self) -> String {
+        let mut code = match self.target_lang {
+            TargetLang::Python => String::from(
+                "# 目标：Python\nfrom robot import car, servo\nimport time\nimport math\nimport random\n\n"),
+            TargetLang::MicroPython => String::from(
+                "# 目标：MicroPython（语法子集；input/列表方法需板端支持）\nimport time\nimport math\nimport urandom\ndef _randint(a, b):\n    return a + urandom.getrandbits(16) % (b - a + 1)\n# from robot import car, servo  # 按板端驱动启用\n\n"),
+        };
+        if self.canvas.iter().any(block_has_hw) {
+            code += "# 硬件通用接口 hw.*：占位接口，需由导入的开发板驱动提供映射后才能上真机\n\n";
+        }
+        // 停用扩展的残留积木：代码照常生成但加警告注释
+        let disabled_ext: Vec<String> = ext_kinds_in_canvas(&self.canvas)
+            .iter().filter_map(|k| ext_block_def(k))
+            .filter(|d| !self.enabled_extensions.contains(&d.extension_id))
+            .map(|d| extension_name(&d.extension_id)).collect();
+        if !disabled_ext.is_empty() {
+            let mut names = disabled_ext.clone();
+            names.sort(); names.dedup();
+            code += &format!("# 警告：扩展「{}」已停用，画布上仍有其积木\n\n",
+                             names.join("、"));
+        }
+        // 模块定义先生成，保证调用在定义之后；定义后面挂的语句链
+        // 不随定义提升，按原顺序在主流程生成（与试运行一致）
+        for b in &self.canvas {
+            if matches!(b.kind.as_str(), "module_def" | "class_def") {
+                let mut def = b.clone();
+                def.next = None;
+                code += &def.code(0);
+                code += "\n";
+            }
+        }
+        let has_hat = self.canvas.iter().any(|b| b.is_hat());
+        for b in &self.canvas {
+            if b.shape() != Shape::Expr && (!has_hat || b.is_hat()) {
+                if matches!(b.kind.as_str(), "module_def" | "class_def") {
+                    if let Some(next) = &b.next { code += &next.code(0); }
+                } else {
+                    code += &b.code(0);
+                }
+            }
+        }
+        if self.target_lang == TargetLang::MicroPython {
+            code = code.replace("random.randint(", "_randint(");
+        }
+        code
+    }
+}
