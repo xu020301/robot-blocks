@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.31
+//! RobotBlocks 全 Rust 原生版 v0.33
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,14 +6,14 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.31";
-const BLOCK_H: f32 = 40.0;
-const EXPR_H: f32 = 30.0;
-const INDENT: f32 = 22.0;
-const BOTTOM_BAR: f32 = 24.0; // 底栏与头部(40)协调，不再薄长一条
-const EMPTY_BODY_H: f32 = 46.0; // 空腔能容下一块语句(40)并留呼吸感
-const SLOT_H: f32 = 26.0;
-const SLOT_W: f32 = 44.0; // 空输入框统一宽，有内容才变宽
+const VERSION: &str = "0.33";
+const BLOCK_H: f32 = 44.0;
+const EXPR_H: f32 = 34.0;
+const INDENT: f32 = 20.0; // C形内腔缩进，紧凑但层级可辨
+const BOTTOM_BAR: f32 = 24.0; // 底栏随内容宽度走，不再薄长一条
+const EMPTY_BODY_H: f32 = 40.0; // 空腔紧凑占位，放入积木才按内容撑开
+const SLOT_H: f32 = 28.0;
+const SLOT_W: f32 = 48.0; // 空输入框统一宽，有内容才变宽
 const EXPR_MIN_W: f32 = 56.0; // 表达式胶囊统一最小宽（数字空/默认50同宽）
 const ELSE_BAR: f32 = 34.0; // if-else 一体块中间「否则」横栏高度
 const OP_W: f32 = 34.0; // 双槽表达式中间运算符区宽
@@ -129,6 +129,18 @@ impl Block {
             _ => Shape::Statement,
         }
     }
+    /// 布尔表达式：六边形尖角形态，与数值胶囊形状互斥（Scratch 式类型提示）
+    fn is_bool_expr(&self) -> bool {
+        matches!(self.kind.as_str(), "compare" | "logic_and" | "logic_or"
+            | "logic_op" | "logic_not" | "logic_true" | "logic_false"
+            | "logic_bool" | "button_sensor")
+    }
+    /// 条件槽：六边形空槽，只接受布尔块嵌入
+    fn is_condition_slot(&self) -> bool {
+        matches!(self.kind.as_str(), "if" | "if_else" | "elif" | "while")
+    }
+    /// 帽子入口块：顶部圆弧、无上接口，只能作脚本入口
+    fn is_hat(&self) -> bool { self.kind == "program_start" }
     /// 双槽表达式：左框 | 运算符 | 右框（比较/逻辑与或/四则运算共用布局）
     fn is_binary_expr(&self) -> bool {
         matches!(self.kind.as_str(), "compare" | "logic_and" | "logic_or"
@@ -156,7 +168,7 @@ impl Block {
         }
     }
     fn has_param(&self) -> bool {
-        !matches!(self.kind.as_str(), "motor_stop"
+        !matches!(self.kind.as_str(), "motor_stop" | "program_start"
             | "break" | "continue" | "logic_true" | "logic_false" | "logic_bool")
     }
     /// 带「否则」第二腔的块（如果否则 / 否则如果）
@@ -202,8 +214,9 @@ impl Block {
     fn slot_w(&self) -> f32 {
         match &self.input {
             Some(e) => e.width().max(SLOT_W),
-            // 无输入统一 44x26（含如果/当循环条件槽），内容超出才随内容变宽
-            None => (Self::text_w(&self.value) + 30.0).clamp(SLOT_W, 170.0),
+            // 空输入统一宽；条件槽为六边形略宽，内容超出才随内容变宽
+            None => (Self::text_w(&self.value) + 28.0)
+                .clamp(if self.is_condition_slot() { 64.0 } else { SLOT_W }, 190.0),
         }
     }
     /// 前缀标签（输入框之前）：按 kind 归一化，保证顺序为 前缀【输入框】后缀，
@@ -211,7 +224,7 @@ impl Block {
     fn prefix_label(&self) -> String {
         match self.kind.as_str() {
             "time_wait" => "等待".into(),
-            "repeat" => "重复".into(),
+            "repeat" => "重复执行".into(),
             "while" => "当".into(),
             "if" | "if_else" => "如果".into(),
             "elif" => "否则如果".into(),
@@ -222,6 +235,7 @@ impl Block {
             "break" => "跳出循环".into(),
             "continue" => "继续".into(),
             "text_print" => "输出".into(),
+            "program_start" => "程序开始".into(),
             "var_set" => format!("设 {} 为", self.var()),
             "var_change" => format!("{} 增加", self.var()),
             "var_get" => format!("变量 {}", self.var()),
@@ -230,20 +244,20 @@ impl Block {
             _ => self.label.clone(),
         }
     }
-    fn slot_x(&self) -> f32 { 14.0 + Self::text_w(&self.prefix_label()) + 12.0 }
+    fn slot_x(&self) -> f32 { 14.0 + Self::text_w(&self.prefix_label()) + 8.0 }
     fn second_slot_x(&self) -> f32 {
-        self.slot_x() + self.first_slot_w() + 10.0
-            + Self::text_w(self.two_slot_mid()) + 10.0
+        self.slot_x() + self.first_slot_w() + 6.0
+            + Self::text_w(self.two_slot_mid()) + 6.0
     }
     fn header_w(&self) -> f32 {
         if self.is_two_slot() {
-            self.second_slot_x() + self.slot_w() + 12.0
+            self.second_slot_x() + self.slot_w() + 8.0
         } else if self.has_param() {
-            self.slot_x() + self.slot_w() + 10.0
+            self.slot_x() + self.slot_w() + 12.0
                 + if self.suffix().is_empty() { 0.0 }
-                  else { Self::text_w(self.suffix()) + 8.0 }
+                  else { Self::text_w(self.suffix()) + 7.0 }
         }
-        else { Self::text_w(&self.prefix_label()) + 28.0 }
+        else { Self::text_w(&self.prefix_label()) + 22.0 }
     }
     fn cmp_op(&self) -> &str {
         if self.value.trim().is_empty() { "<" } else { self.value.trim() }
@@ -251,8 +265,8 @@ impl Block {
     fn cmp_slot_w(text: &str, input: &Option<Box<Block>>) -> f32 {
         match input {
             Some(e) => e.width().max(SLOT_W),
-            // 比较左右框空时与普通参数槽同为 44x26
-            None => (Self::text_w(text) + 24.0).clamp(SLOT_W, 120.0),
+            // 比较左右框空时与普通参数槽同为 40x26
+            None => (Self::text_w(text) + 20.0).clamp(SLOT_W, 120.0),
         }
     }
     fn cmp_left_w(&self) -> f32 { Self::cmp_slot_w(&self.left_text, &self.input) }
@@ -260,31 +274,32 @@ impl Block {
     /// 双槽表达式左侧标签宽（范围/随机带标签，其余为 0）
     fn binary_label_w(&self) -> f32 {
         match self.kind.as_str() {
-            "range" | "random" => 48.0,
+            "range" | "random" => 40.0,
             _ => 0.0,
         }
     }
+    fn expr_pad(&self) -> f32 { if self.is_bool_expr() { 16.0 } else { 10.0 } }
     fn cmp_left_rect(&self, origin: egui::Pos2) -> egui::Rect {
         egui::Rect::from_min_size(
-            origin + egui::vec2(10.0 + self.binary_label_w(), 2.0),
-            egui::vec2(self.cmp_left_w(), EXPR_H - 4.0))
+            origin + egui::vec2(self.expr_pad() + self.binary_label_w(), 3.0),
+            egui::vec2(self.cmp_left_w(), EXPR_H - 6.0))
     }
     fn cmp_right_rect(&self, origin: egui::Pos2) -> egui::Rect {
         egui::Rect::from_min_size(
-            origin + egui::vec2(10.0 + self.binary_label_w()
-                + self.cmp_left_w() + OP_W, 2.0),
-            egui::vec2(self.cmp_right_w(), EXPR_H - 4.0))
+            origin + egui::vec2(self.expr_pad() + self.binary_label_w()
+                + self.cmp_left_w() + OP_W, 3.0),
+            egui::vec2(self.cmp_right_w(), EXPR_H - 6.0))
     }
     /// 单槽表达式的槽（复用 left_text/input 存操作数）
     fn not_slot_w(&self) -> f32 { Self::cmp_slot_w(&self.left_text, &self.input) }
-    fn unary_slot_x(&self) -> f32 { 14.0 + Self::text_w(&self.unary_label()) + 10.0 }
+    fn unary_slot_x(&self) -> f32 { (if self.is_bool_expr() { 18.0 } else { 14.0 }) + Self::text_w(&self.unary_label()) + 8.0 }
     fn not_slot_rect(&self, origin: egui::Pos2) -> egui::Rect {
-        egui::Rect::from_min_size(origin + egui::vec2(self.unary_slot_x(), 2.0),
-            egui::vec2(self.not_slot_w(), EXPR_H - 4.0))
+        egui::Rect::from_min_size(origin + egui::vec2(self.unary_slot_x(), 3.0),
+            egui::vec2(self.not_slot_w(), EXPR_H - 6.0))
     }
     /// 双槽语句前槽（遍历变量名 / 列表名，纯文本）
     fn first_slot_w(&self) -> f32 {
-        (Self::text_w(&self.left_text) + 24.0).clamp(SLOT_W, 120.0)
+        (Self::text_w(&self.left_text) + 20.0).clamp(SLOT_W, 120.0)
     }
     fn first_slot_rect(&self, origin: egui::Pos2) -> egui::Rect {
         egui::Rect::from_min_size(
@@ -298,34 +313,37 @@ impl Block {
         match self.kind.as_str() {
             "time_wait" => "毫秒",
             "repeat" => "次",
-            "while" => "时重复",
+            "while" => "时重复执行",
+            "if" | "if_else" | "elif" => "那么",
             _ => "",
         }
     }
     fn width(&self) -> f32 {
         if self.is_binary_expr() {
             let suffix_w = if self.kind == "list_get" { 26.0 } else { 0.0 };
-            return 10.0 + self.binary_label_w() + self.cmp_left_w() + OP_W
-                + self.cmp_right_w() + 10.0 + suffix_w;
+            return self.expr_pad() + self.binary_label_w() + self.cmp_left_w() + OP_W
+                + self.cmp_right_w() + self.expr_pad() + suffix_w;
         }
         if self.is_unary_expr() {
-            return self.unary_slot_x() + self.not_slot_w() + 10.0;
+            return self.unary_slot_x() + self.not_slot_w() + self.expr_pad();
         }
         match self.shape() {
-            Shape::Expr => (Self::text_w(&self.expr_text()) + 30.0).max(EXPR_MIN_W),
-            Shape::Statement => self.header_w().max(120.0),
+            Shape::Expr => (Self::text_w(&self.expr_text()) + if self.is_bool_expr() { 40.0 } else { 28.0 }).max(EXPR_MIN_W),
+            // 语句块宽贴合标签+槽，不设大最小宽留空白
+            Shape::Statement => self.header_w().max(72.0),
             Shape::CBlock => {
-                // 父框宽随最深层内容递归自适应：每层缩进一致，
-                // 右侧统一留 14 内边距，深层嵌套不溢出
+                // 自适应：空腔时宽度只跟头部走（紧凑），放入积木才按
+                // 最深层内容递归撑开，右侧留 10 内边距不溢出
+                let empty_w = self.header_w().max(INDENT + 72.0);
                 let body_w = self.body.as_ref()
-                    .map(|b| INDENT + b.chain_width() + 14.0)
-                    .unwrap_or(INDENT + 126.0);
+                    .map(|b| INDENT + b.chain_width() + 10.0)
+                    .unwrap_or(empty_w);
                 let body2_w = if self.has_else_branch() {
                     self.body2.as_ref()
-                        .map(|b| INDENT + b.chain_width() + 14.0)
-                        .unwrap_or(INDENT + 126.0)
+                        .map(|b| INDENT + b.chain_width() + 10.0)
+                        .unwrap_or(empty_w)
                 } else { 0.0 };
-                self.header_w().max(body_w).max(body2_w).max(160.0)
+                self.header_w().max(body_w).max(body2_w)
             }
         }
     }
@@ -455,6 +473,7 @@ impl Block {
         let pad = "  ".repeat(indent);
         let mut out = String::new();
         match self.kind.as_str() {
+            "program_start" => {} // 帽子入口：本身不生成代码，下方链照常生成
             "repeat" => {
                 out += &format!("{pad}for _ in range({}):\n", self.param());
                 out += &self.body_code(indent);
@@ -1293,6 +1312,9 @@ fn categories() -> Vec<Category> {
         Category { name: "硬件", colour: m, sections: vec![] },
         Category { name: "感知", colour: s, sections: vec![] },
         Category { name: "逻辑", colour: l, sections: vec![
+            Section { title: "程序入口", blocks: vec![
+                Block::new("program_start", "程序开始", [255, 191, 0], ""),
+            ]},
             Section { title: "条件判断", blocks: vec![
                 Block::new("if", "如果", l, ""),
                 Block::new("if_else", "如果否则", l, ""),
@@ -1317,7 +1339,7 @@ fn categories() -> Vec<Category> {
         ]},
         Category { name: "循环", colour: r, sections: vec![
             Section { title: "循环", blocks: vec![
-                Block::new("repeat", "重复", r, ""),
+                Block::new("repeat", "重复执行", r, ""),
                 Block::new("while", "当", r, ""),
                 Block::new("for_each", "遍历", r, ""),
                 Block::new("range", "范围", r, ""),
@@ -1380,7 +1402,7 @@ fn module_blocks(name: &str) -> Vec<Block> {
 #[derive(Clone, Copy, PartialEq)]
 enum SnapKind { Next, Body, Body2, Input, Input2 }
 #[derive(Clone)]
-struct SnapTarget { head: usize, path: Vec<u8>, kind: SnapKind, rect: egui::Rect }
+struct SnapTarget { head: usize, path: Vec<u8>, kind: SnapKind, rect: egui::Rect, bool_slot: bool }
 
 /// 收集一个链上所有可吸附位置（画布坐标，未缩放）
 fn collect_targets(block: &Block, origin: egui::Pos2, head: usize,
@@ -1388,30 +1410,33 @@ fn collect_targets(block: &Block, origin: egui::Pos2, head: usize,
     // 双槽表达式左右值槽（比较/逻辑/四则/取项/范围/随机）
     if block.is_binary_expr() {
         let mut lp = path.clone(); lp.push(2);
+        let bool_slot = matches!(block.kind.as_str(),
+            "logic_and" | "logic_or" | "logic_op");
         out.push(SnapTarget { head, path: lp, kind: SnapKind::Input,
-            rect: block.cmp_left_rect(origin) });
+            rect: block.cmp_left_rect(origin), bool_slot });
         let mut rp = path.clone(); rp.push(3);
         out.push(SnapTarget { head, path: rp, kind: SnapKind::Input2,
-            rect: block.cmp_right_rect(origin) });
+            rect: block.cmp_right_rect(origin), bool_slot });
     }
     // 单槽表达式槽（非/长度/绝对值/取整/调用表达式）
     if block.is_unary_expr() {
         let mut lp = path.clone(); lp.push(2);
         out.push(SnapTarget { head, path: lp, kind: SnapKind::Input,
-            rect: block.not_slot_rect(origin) });
+            rect: block.not_slot_rect(origin),
+            bool_slot: block.kind == "logic_not" });
     }
     // 参数槽（语句/C形头部右侧；模块定义参数名槽不吸附表达式）
     if block.shape() != Shape::Expr && block.has_param()
         && block.kind != "module_def" {
         let slot = block.slot_rect(origin);
-        out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Input, rect: slot });
+        out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Input, rect: slot, bool_slot: block.is_condition_slot() });
     }
     // C形内部
     if block.shape() == Shape::CBlock {
         let inner_h = block.body.as_ref().map(|b| b.chain_height()).unwrap_or(EMPTY_BODY_H);
         let inner = egui::Rect::from_min_size(
             origin + egui::vec2(INDENT, BLOCK_H), egui::vec2(block.width() - INDENT, inner_h));
-        out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Body, rect: inner });
+        out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Body, rect: inner, bool_slot: false });
         if let Some(body) = &block.body {
             path.push(1);
             collect_targets(body, origin + egui::vec2(INDENT, BLOCK_H), head, path, out);
@@ -1423,7 +1448,7 @@ fn collect_targets(block: &Block, origin: egui::Pos2, head: usize,
                 origin + block.body2_offset(),
                 egui::vec2(block.width() - INDENT, block.body2_h()));
             out.push(SnapTarget { head, path: path.clone(),
-                kind: SnapKind::Body2, rect: inner2 });
+                kind: SnapKind::Body2, rect: inner2, bool_slot: false });
             if let Some(body2) = &block.body2 {
                 path.push(4);
                 collect_targets(body2, origin + block.body2_offset(),
@@ -1455,7 +1480,7 @@ fn collect_targets(block: &Block, origin: egui::Pos2, head: usize,
                 let tail = egui::Rect::from_min_size(
                     origin + egui::vec2(0.0, block.height() - 16.0),
                     egui::vec2(block.width(), 48.0));
-                out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Next, rect: tail });
+                out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Next, rect: tail, bool_slot: false });
             }
         }
     }
@@ -1656,7 +1681,19 @@ fn block_svg(block: &Block, depth: usize) -> (String, f32, f32) {
     let stroke = hex(block.colour, (0.68 - depth as f32 * 0.06).max(0.40));
     let stroke_w = 1.2 + depth as f32 * 0.3;
     // 凹口/凸口收窄（18..44），圆角 8，内腔四角圆润过渡
-    let path = match block.shape() {
+    let path = if block.is_bool_expr() {
+        // 布尔六边形：两端尖角，与数值胶囊形状互斥
+        let h = EXPR_H;
+        let tip = h / 2.0;
+        format!("M {tip} 1 H {x} L {w1} {mid} L {x} {h1} H {tip} L 1 {mid} Z",
+            x = w - tip, w1 = w - 1.0, mid = h / 2.0, h1 = h - 1.0)
+    } else if block.is_hat() {
+        // 帽子入口：顶部大圆弧圆顶、无上凹口，下方凸口照常拼接
+        let h = BLOCK_H;
+        format!("M 1 {hb} Q 1 2 {dome} 2 H {wr} Q {w1} 2 {w1} 12 V {hb}                  Q {w1} {h1} {wr} {h1} H 44 L 39 {hp} H 23 L 18 {h1} H 11                  Q 1 {h1} 1 {hb} Z",
+            dome = (w * 0.38).max(46.0), wr = w - 11.0, w1 = w - 1.0,
+            hb = h - 11.0, h1 = h - 1.0, hp = h + 5.0)
+    } else { match block.shape() {
         Shape::Expr => {
             let h = EXPR_H;
             format!("M {r} 1 H {x} A {r} {r} 0 0 1 {x} {h1} H {r} A {r} {r} 0 0 1 {r} 1 Z",
@@ -1664,10 +1701,10 @@ fn block_svg(block: &Block, depth: usize) -> (String, f32, f32) {
         }
         Shape::Statement => {
             let h = BLOCK_H;
-            format!("M 9 1 H 18 L 23 7 H 39 L 44 1 H {wr} Q {w1} 1 {w1} 9 V {hb} \
-                     Q {w1} {h1} {wr} {h1} H 44 L 39 {hp} H 23 L 18 {h1} H 9 \
-                     Q 1 {h1} 1 {hb} V 9 Q 1 1 9 1 Z",
-                wr = w - 9.0, w1 = w - 1.0, hb = h - 9.0, h1 = h - 1.0, hp = h + 5.0)
+            format!("M 11 1 H 18 L 23 7 H 39 L 44 1 H {wr} Q {w1} 1 {w1} 11 V {hb} \
+                     Q {w1} {h1} {wr} {h1} H 44 L 39 {hp} H 23 L 18 {h1} H 11 \
+                     Q 1 {h1} 1 {hb} V 11 Q 1 1 11 1 Z",
+                wr = w - 11.0, w1 = w - 1.0, hb = h - 11.0, h1 = h - 1.0, hp = h + 5.0)
         }
         Shape::CBlock => {
             let inner = block.body_h();
@@ -1701,7 +1738,7 @@ fn block_svg(block: &Block, depth: usize) -> (String, f32, f32) {
                     tb = total - 9.0, t1 = total - 1.0, tp = total + 5.0)
             }
         }
-    };
+    } };
     let h = match block.shape() {
         Shape::Expr => EXPR_H,
         Shape::Statement => BLOCK_H + 6.0,
@@ -1747,6 +1784,64 @@ fn block_texture(ctx: &egui::Context, cache: &mut TexCache, block: &Block,
     Some((tex, size))
 }
 
+/// 白色粗体字：同字双绘微偏移模拟粗体（系统字体无独立粗体字重时也醒目）
+fn bold_text(painter: &egui::Painter, pos: egui::Pos2, anchor: egui::Align2,
+             text: &str, size: f32, zoom: f32) {
+    let font = egui::FontId::proportional(size * zoom);
+    painter.text(pos, anchor, text, font.clone(), egui::Color32::WHITE);
+    painter.text(pos + egui::vec2(0.55 * zoom, 0.0), anchor, text, font,
+        egui::Color32::WHITE);
+}
+/// 六边形点列（布尔块/条件槽）
+fn hexagon_points(rect: egui::Rect) -> Vec<egui::Pos2> {
+    let tip = (rect.height() / 2.0).min(rect.width() / 3.0);
+    vec![
+        egui::pos2(rect.left() + tip, rect.top()),
+        egui::pos2(rect.right() - tip, rect.top()),
+        egui::pos2(rect.right(), rect.center().y),
+        egui::pos2(rect.right() - tip, rect.bottom()),
+        egui::pos2(rect.left() + tip, rect.bottom()),
+        egui::pos2(rect.left(), rect.center().y),
+    ]
+}
+/// 参数槽绘制：空槽白色内嵌胶囊+深色字；嵌入布尔块画六边形；
+/// 条件空槽画白色六边形，形状本身提示只能放布尔块
+fn draw_slot(painter: &egui::Painter, slot: egui::Rect, zoom: f32, depth: usize,
+             input: &Option<Box<Block>>, text: &str, bool_slot: bool) {
+    match input {
+        Some(e) => {
+            let esc = shaded(e.colour, depth + 1);
+            let ec = egui::Color32::from_rgb(esc[0], esc[1], esc[2]);
+            if e.is_bool_expr() {
+                painter.add(egui::Shape::convex_polygon(hexagon_points(slot), ec,
+                    egui::Stroke::new(1.4, darken(e.colour, 0.62))));
+            } else {
+                painter.rect_filled(slot, slot.height() / 2.0, ec);
+                painter.rect_stroke(slot, slot.height() / 2.0,
+                    egui::Stroke::new(1.3, darken(e.colour, 0.62)));
+            }
+            bold_text(painter, slot.center(), egui::Align2::CENTER_CENTER,
+                &e.expr_text(), 13.5, zoom);
+        }
+        None => {
+            if bool_slot {
+                painter.add(egui::Shape::convex_polygon(hexagon_points(slot),
+                    egui::Color32::WHITE,
+                    egui::Stroke::new(1.2,
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 60))));
+            } else {
+                painter.rect_filled(slot, slot.height() / 2.0, egui::Color32::WHITE);
+                painter.rect_stroke(slot, slot.height() / 2.0,
+                    egui::Stroke::new(1.0,
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 55)));
+            }
+            painter.text(slot.center(), egui::Align2::CENTER_CENTER, text,
+                egui::FontId::proportional(14.0 * zoom),
+                egui::Color32::from_rgb(51, 51, 51));
+        }
+    }
+}
+
 fn draw_block(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::Painter,
               block: &Block, origin: egui::Pos2, zoom: f32) {
     draw_block_depth(ctx, cache, painter, block, origin, zoom, 0);
@@ -1764,166 +1859,92 @@ fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::P
     if let Some((tex, size)) = block_texture(ctx, cache, block, zoom, depth) {
         let rect = egui::Rect::from_min_size(origin, size * zoom);
         let uv = egui::Rect::from_min_max(egui::pos2(0.0,0.0), egui::pos2(1.0,1.0));
-        // 阴影随层级加深，内层浮起感更强
-        let shadow_a = (28 + depth * 12).min(84) as u8;
-        painter.image(tex.id(), rect.translate(egui::vec2(1.5, 2.5)*zoom), uv,
+        // 柔和阴影随层级加深，内层浮起感更强
+        let shadow_a = (22 + depth * 10).min(70) as u8;
+        painter.image(tex.id(), rect.translate(egui::vec2(2.0, 3.5)*zoom), uv,
             egui::Color32::from_rgba_unmultiplied(0,0,0,shadow_a));
         painter.image(tex.id(), rect, uv, egui::Color32::WHITE);
     }
     match block.shape() {
         Shape::Expr => {
             if block.is_binary_expr() {
-                // 三段：左值框 | 运算符 | 右值框（范围/随机带左侧标签）
                 if block.binary_label_w() > 0.0 {
-                    painter.text(origin + egui::vec2(12.0*zoom, EXPR_H*zoom/2.0),
-                        egui::Align2::LEFT_CENTER, &block.label,
-                        egui::FontId::proportional(14.0*zoom), egui::Color32::WHITE);
+                    bold_text(painter, origin + egui::vec2(12.0*zoom, EXPR_H*zoom/2.0),
+                        egui::Align2::LEFT_CENTER, &block.label, 14.5, zoom);
                 }
+                let bool_slot = matches!(block.kind.as_str(),
+                    "logic_and" | "logic_or" | "logic_op");
                 for (rect0, text, input) in [
                     (block.cmp_left_rect(egui::Pos2::ZERO), &block.left_text, &block.input),
                     (block.cmp_right_rect(egui::Pos2::ZERO), &block.right_text, &block.input2),
                 ] {
                     let slot = egui::Rect::from_min_size(
                         origin + rect0.min.to_vec2()*zoom, rect0.size()*zoom);
-                    match input {
-                        Some(e) => {
-                            let esc = shaded(e.colour, depth + 1);
-                            let ec = egui::Color32::from_rgb(esc[0], esc[1], esc[2]);
-                            painter.rect_filled(slot, SLOT_H*zoom/2.0, ec);
-                            painter.rect_stroke(slot, SLOT_H*zoom/2.0,
-                                egui::Stroke::new(1.2 + depth as f32 * 0.2, darken(e.colour, 0.66 - depth as f32 * 0.05)));
-                            painter.text(slot.center(), egui::Align2::CENTER_CENTER,
-                                e.expr_text(),
-                                egui::FontId::proportional(13.0*zoom),
-                                egui::Color32::WHITE);
-                        }
-                        None => {
-                            painter.rect_filled(slot, SLOT_H*zoom/2.0,
-                                egui::Color32::from_rgba_unmultiplied(0,0,0,72));
-                            painter.text(slot.center(), egui::Align2::CENTER_CENTER,
-                                text, egui::FontId::proportional(14.0*zoom),
-                                egui::Color32::WHITE);
-                        }
-                    }
+                    draw_slot(painter, slot, zoom, depth, input, text, bool_slot);
                 }
                 let op_center = origin + egui::vec2(
-                    (10.0 + block.binary_label_w() + block.cmp_left_w()
+                    (block.expr_pad() + block.binary_label_w() + block.cmp_left_w()
                         + OP_W/2.0)*zoom, EXPR_H*zoom/2.0);
-                painter.text(op_center, egui::Align2::CENTER_CENTER,
-                    block.op_display(),
-                    egui::FontId::proportional(15.0*zoom), egui::Color32::WHITE);
+                bold_text(painter, op_center, egui::Align2::CENTER_CENTER,
+                    block.op_display(), 15.5, zoom);
                 if block.kind == "list_get" {
-                    painter.text(origin + egui::vec2(
+                    bold_text(painter, origin + egui::vec2(
                         (block.width() - 18.0)*zoom, EXPR_H*zoom/2.0),
-                        egui::Align2::CENTER_CENTER, "项",
-                        egui::FontId::proportional(14.0*zoom),
-                        egui::Color32::WHITE);
+                        egui::Align2::CENTER_CENTER, "项", 14.5, zoom);
                 }
             } else if block.is_unary_expr() {
-                painter.text(origin + egui::vec2(14.0*zoom, EXPR_H*zoom/2.0),
-                    egui::Align2::LEFT_CENTER, block.unary_label(),
-                    egui::FontId::proportional(14.0*zoom), egui::Color32::WHITE);
+                let lx = if block.is_bool_expr() { 18.0 } else { 14.0 };
+                bold_text(painter, origin + egui::vec2(lx*zoom, EXPR_H*zoom/2.0),
+                    egui::Align2::LEFT_CENTER, &block.unary_label(), 14.5, zoom);
                 let slot0 = block.not_slot_rect(egui::Pos2::ZERO);
                 let slot = egui::Rect::from_min_size(
                     origin + slot0.min.to_vec2()*zoom, slot0.size()*zoom);
-                match &block.input {
-                    Some(e) => {
-                        let esc = shaded(e.colour, depth + 1);
-                        let ec = egui::Color32::from_rgb(esc[0], esc[1], esc[2]);
-                        painter.rect_filled(slot, SLOT_H*zoom/2.0, ec);
-                        painter.rect_stroke(slot, SLOT_H*zoom/2.0,
-                            egui::Stroke::new(1.2, darken(e.colour, 0.66)));
-                        painter.text(slot.center(), egui::Align2::CENTER_CENTER,
-                            e.expr_text(),
-                            egui::FontId::proportional(13.0*zoom),
-                            egui::Color32::WHITE);
-                    }
-                    None => {
-                        painter.rect_filled(slot, SLOT_H*zoom/2.0,
-                            egui::Color32::from_rgba_unmultiplied(0,0,0,72));
-                        painter.rect_stroke(slot, SLOT_H*zoom/2.0,
-                            egui::Stroke::new(1.0,
-                                egui::Color32::from_rgba_unmultiplied(255,255,255,110)));
-                        painter.text(slot.center(), egui::Align2::CENTER_CENTER,
-                            &block.left_text,
-                            egui::FontId::proportional(14.0*zoom),
-                            egui::Color32::WHITE);
-                    }
-                }
+                draw_slot(painter, slot, zoom, depth, &block.input,
+                    &block.left_text, block.kind == "logic_not");
             } else {
                 let rect = egui::Rect::from_min_size(origin,
                     egui::vec2(block.width()*zoom, EXPR_H*zoom));
-                let text = block.expr_text();
-                painter.text(rect.center(), egui::Align2::CENTER_CENTER, text,
-                    egui::FontId::proportional(14.0*zoom), egui::Color32::WHITE);
+                bold_text(painter, rect.center(), egui::Align2::CENTER_CENTER,
+                    &block.expr_text(), 14.5, zoom);
             }
         }
         Shape::Statement | Shape::CBlock => {
-            painter.text(origin + egui::vec2(14.0*zoom, BLOCK_H*zoom/2.0),
-                egui::Align2::LEFT_CENTER, block.prefix_label(),
-                egui::FontId::proportional(15.0*zoom), egui::Color32::WHITE);
+            let label_y = if block.is_hat() { BLOCK_H*zoom/2.0 + 4.0*zoom }
+                else { BLOCK_H*zoom/2.0 };
+            bold_text(painter, origin + egui::vec2(14.0*zoom, label_y),
+                egui::Align2::LEFT_CENTER, &block.prefix_label(), 15.5, zoom);
             if block.is_two_slot() {
-                // 双槽语句：前缀【前槽】中缀【后槽】，如 遍历【i】在【范围】
                 let first0 = block.first_slot_rect(egui::Pos2::ZERO);
                 let first = egui::Rect::from_min_size(
                     origin + first0.min.to_vec2()*zoom, first0.size()*zoom);
-                painter.rect_filled(first, SLOT_H*zoom/2.0,
-                    egui::Color32::from_rgba_unmultiplied(0,0,0,72));
-                painter.rect_stroke(first, SLOT_H*zoom/2.0,
-                    egui::Stroke::new(1.0,
-                        egui::Color32::from_rgba_unmultiplied(255,255,255,110)));
-                painter.text(first.center(), egui::Align2::CENTER_CENTER,
-                    &block.left_text,
-                    egui::FontId::proportional(14.0*zoom), egui::Color32::WHITE);
-                let mid_x = block.slot_x() + block.first_slot_w() + 10.0;
-                painter.text(origin + egui::vec2(mid_x*zoom, BLOCK_H*zoom/2.0),
-                    egui::Align2::LEFT_CENTER, block.two_slot_mid(),
-                    egui::FontId::proportional(15.0*zoom), egui::Color32::WHITE);
+                draw_slot(painter, first, zoom, depth, &None,
+                    &block.left_text, false);
+                let mid_x = block.slot_x() + block.first_slot_w() + 6.0;
+                bold_text(painter, origin + egui::vec2(mid_x*zoom, BLOCK_H*zoom/2.0),
+                    egui::Align2::LEFT_CENTER, block.two_slot_mid(), 15.5, zoom);
             }
             if block.has_param() {
                 let slot0 = block.slot_rect(egui::Pos2::ZERO);
                 let slot = egui::Rect::from_min_size(
                     origin + slot0.min.to_vec2()*zoom, slot0.size()*zoom);
-                match &block.input {
-                    Some(e) => {
-                        let esc = shaded(e.colour, depth + 1);
-                        let ec = egui::Color32::from_rgb(esc[0], esc[1], esc[2]);
-                        painter.rect_filled(slot, SLOT_H*zoom/2.0, ec);
-                        painter.rect_stroke(slot, SLOT_H*zoom/2.0,
-                            egui::Stroke::new(1.2 + depth as f32 * 0.2, darken(e.colour, 0.66 - depth as f32 * 0.05)));
-                        let text = e.expr_text();
-                        painter.text(slot.center(), egui::Align2::CENTER_CENTER, text,
-                            egui::FontId::proportional(13.0*zoom), egui::Color32::WHITE);
-                    }
-                    None => {
-                        painter.rect_filled(slot, SLOT_H*zoom/2.0,
-                            egui::Color32::from_rgba_unmultiplied(0,0,0,72));
-                        painter.rect_stroke(slot, SLOT_H*zoom/2.0,
-                            egui::Stroke::new(1.0,
-                                egui::Color32::from_rgba_unmultiplied(255,255,255,110)));
-                        painter.text(slot.center(), egui::Align2::CENTER_CENTER, &block.value,
-                            egui::FontId::proportional(14.0*zoom), egui::Color32::WHITE);
-                    }
-                }
+                draw_slot(painter, slot, zoom, depth, &block.input,
+                    &block.value, block.is_condition_slot());
             }
             if !block.suffix().is_empty() && block.has_param() {
-                let sx = block.slot_x() + block.slot_w() + 6.0;
-                painter.text(origin + egui::vec2(sx*zoom, BLOCK_H*zoom/2.0),
-                    egui::Align2::LEFT_CENTER, block.suffix(),
-                    egui::FontId::proportional(15.0*zoom), egui::Color32::WHITE);
+                let sx = block.slot_x() + block.slot_w() + 7.0;
+                bold_text(painter, origin + egui::vec2(sx*zoom, BLOCK_H*zoom/2.0),
+                    egui::Align2::LEFT_CENTER, block.suffix(), 15.5, zoom);
             }
             if block.shape() == Shape::CBlock {
-                // 内腔底色：逐层加深的半透明罩，层级一眼可辨
                 let inner_h = block.body.as_ref()
                     .map(|b| b.chain_height()).unwrap_or(EMPTY_BODY_H);
                 let cavity = egui::Rect::from_min_size(
                     origin + egui::vec2((INDENT + 2.0)*zoom, BLOCK_H*zoom),
                     egui::vec2((block.width() - INDENT - 8.0)*zoom, inner_h*zoom));
-                let cavity_a = (18 + depth * 16).min(78) as u8;
-                painter.rect_filled(cavity, 6.0*zoom,
+                let cavity_a = (14 + depth * 14).min(70) as u8;
+                painter.rect_filled(cavity, 8.0*zoom,
                     egui::Color32::from_rgba_unmultiplied(0, 0, 0, cavity_a));
-                // 左侧层级引导线：从头部下沿贯穿到底栏，颜色/粗细随层级
-                let gx = origin.x + (INDENT - 7.0)*zoom;
+                let gx = origin.x + (INDENT - 8.0)*zoom;
                 painter.line_segment(
                     [egui::pos2(gx, origin.y + BLOCK_H*zoom),
                      egui::pos2(gx, origin.y + (BLOCK_H + inner_h)*zoom)],
@@ -1934,20 +1955,17 @@ fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::P
                         origin + egui::vec2(INDENT*zoom, BLOCK_H*zoom), zoom, depth + 1);
                 }
                 if block.has_else_branch() {
-                    // 否则横栏标签 + 第二腔底色/引导线/内容
                     let else_y = BLOCK_H + inner_h;
-                    painter.text(
+                    bold_text(painter,
                         origin + egui::vec2(14.0*zoom,
                             (else_y + ELSE_BAR / 2.0)*zoom),
-                        egui::Align2::LEFT_CENTER, "否则",
-                        egui::FontId::proportional(15.0*zoom),
-                        egui::Color32::WHITE);
+                        egui::Align2::LEFT_CENTER, "否则", 15.5, zoom);
                     let cavity2 = egui::Rect::from_min_size(
                         origin + egui::vec2((INDENT + 2.0)*zoom,
                             (else_y + ELSE_BAR)*zoom),
                         egui::vec2((block.width() - INDENT - 8.0)*zoom,
                                    block.body2_h()*zoom));
-                    painter.rect_filled(cavity2, 6.0*zoom,
+                    painter.rect_filled(cavity2, 8.0*zoom,
                         egui::Color32::from_rgba_unmultiplied(0, 0, 0, cavity_a));
                     painter.line_segment(
                         [egui::pos2(gx, origin.y + (else_y + ELSE_BAR)*zoom),
@@ -1965,7 +1983,6 @@ fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painter: &egui::P
         }
     }
 }
-
 
 
 // ---------- 弹簧动效工具 ----------
@@ -2015,6 +2032,21 @@ fn spring_button(ui: &mut egui::Ui, springs: &mut HashMap<String, Spring>,
 }
 
 
+/// 菜单内联下拉选项：选项就在菜单框内展开，不用独立弹出层。
+/// 这样改属性时点击落在菜单内，菜单保持打开可连续改多个属性；
+/// 点菜单外/右键/Esc 才关闭（见右键菜单关闭判定）。
+fn menu_options(ui: &mut egui::Ui, options: &[&str], cur: &str) -> Option<String> {
+    let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        for op in options {
+            if ui.selectable_label(*op == cur, *op).clicked() {
+                chosen = Some(op.to_string());
+            }
+        }
+    });
+    chosen
+}
+
 /// 子功能面板分节标题 + 分割线
 fn section_header(ui: &mut egui::Ui, title: &str) {
     ui.add_space(8.0);
@@ -2032,7 +2064,7 @@ fn flyout_block(ui: &mut egui::Ui, ctx: &egui::Context, cache: &mut TexCache,
     let t = ((now - open_time) as f32 - bi as f32 * 0.04) / 0.22;
     let prog = ease_out_cubic(t);
     if prog < 1.0 { ctx.request_repaint(); }
-    let scale = (212.0 / b.width()).min(0.92);
+    let scale = (212.0 / b.width()).min(1.0);
     let size = egui::vec2(b.width()*scale, b.height()*scale + 8.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect.expand(16.0));
@@ -2163,6 +2195,7 @@ struct App {
     output: Vec<String>,
     dark: bool,
     undo_stack: Vec<Vec<Block>>,
+    redo_stack: Vec<Vec<Block>>,
     term_input: String,
     tex_cache: TexCache,
     selected: Option<usize>,
@@ -2190,6 +2223,10 @@ struct App {
     detach_grab: egui::Vec2,    // 抓取点相对拆卸链原点的偏移（画布坐标）
     // 右键菜单：(链下标, 子积木路径, 屏幕位置)
     context_menu: Option<(usize, Vec<u8>, egui::Pos2)>,
+    workspace_menu: Option<egui::Pos2>, // 工作区空白右键菜单位置
+    workspace_menu_just_opened: bool,
+    confirm_delete_all: bool, // 删除全部二次确认
+    context_menu_just_opened: bool, // 打开当帧跳过关闭判定，防右键/双击同帧误关
     canvas_rect: Option<egui::Rect>,
     drag_chain: Option<usize>, // 正在拖拽的链（松手判定删除/吸附，不依赖 drag_stopped）
     inline_edit: Option<InlineEdit>, // 点击参数槽的内联编辑
@@ -2237,11 +2274,11 @@ impl Default for App {
             _ => (vec![], vec!["A".into()], vec![], String::new()),
         };
         let auto_update0 = load_auto_update();
-        let mut output0 = vec!["RobotBlocks v0.31 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.33 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
-               undo_stack: vec![], term_input: String::new(), tex_cache: HashMap::new(),
+               undo_stack: vec![], redo_stack: vec![], term_input: String::new(), tex_cache: HashMap::new(),
                selected: None, zoom: 1.0, pan: egui::Vec2::ZERO,
                cat_springs: vec![Spring::new(1.0); 5],
                flyout_spring: Spring::new(0.0), flyout_cat: None,
@@ -2252,7 +2289,9 @@ impl Default for App {
                var_msg: String::new(), theme_manual: false, copy_msg: String::new(),
                modules: modules0, new_module_input: String::new(),
                module_msg: String::new(), flyout_drag: None, canvas_rect: None,
-               detach_drag: None, detach_grab: egui::Vec2::ZERO, context_menu: None,
+               detach_drag: None, detach_grab: egui::Vec2::ZERO, context_menu: None, context_menu_just_opened: false,
+               workspace_menu: None, workspace_menu_just_opened: false,
+               confirm_delete_all: false,
                drag_chain: None, inline_edit: None,
                project_path: None, dirty: false, last_hash: 0, last_autosave: 0.0,
                pending_new: false, target_lang: TargetLang::Python,
@@ -2283,9 +2322,43 @@ impl App {
     fn snapshot(&mut self) {
         self.undo_stack.push(self.canvas.clone());
         if self.undo_stack.len() > 100 { self.undo_stack.remove(0); }
+        self.redo_stack.clear(); // 新操作后重做栈失效
+    }
+    fn undo(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.canvas.clone());
+            self.canvas = prev;
+            self.selected = None;
+        }
+    }
+    fn redo(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.canvas.clone());
+            self.canvas = next;
+            self.selected = None;
+        }
+    }
+    /// 整理积木：散落的链自动排成列，列满换下一列
+    fn clean_up(&mut self) {
+        self.snapshot();
+        let (mut x, mut y, mut col_w) = (60.0f32, 60.0f32, 0.0f32);
+        for b in &mut self.canvas {
+            let (w, h) = (b.chain_width(), b.chain_height());
+            if y > 60.0 && y + h > 820.0 {
+                x += col_w + 48.0;
+                y = 60.0;
+                col_w = 0.0;
+            }
+            b.x = x;
+            b.y = y;
+            y += h + 30.0;
+            col_w = col_w.max(w);
+        }
+        self.selected = None;
+        self.output.push("已整理积木".into());
     }
     fn project(&self) -> Project {
-        Project { version: "0.31".into(), canvas: self.canvas.clone(),
+        Project { version: VERSION.into(), canvas: self.canvas.clone(),
                   variables: self.variables.clone(), modules: self.modules.clone() }
     }
     fn apply_project(&mut self, pr: Project) {
@@ -2294,6 +2367,7 @@ impl App {
         self.modules = pr.modules;
         self.selected = None;
         self.undo_stack.clear();
+        self.redo_stack.clear();
         self.last_hash = self.state_hash();
         self.dirty = false;
     }
@@ -2353,8 +2427,10 @@ impl App {
         for b in &self.canvas {
             if b.kind == "module_def" { code += &b.code(0); code += "\n"; }
         }
+        let has_hat = self.canvas.iter().any(|b| b.is_hat());
         for b in &self.canvas {
-            if b.shape() != Shape::Expr && b.kind != "module_def" {
+            if b.shape() != Shape::Expr && b.kind != "module_def"
+                && (!has_hat || b.is_hat()) {
                 code += &b.code(0);
             }
         }
@@ -2365,9 +2441,14 @@ impl App {
         let blocks = self.canvas.clone();
         let mut modules = HashMap::new();
         for b in &blocks { collect_modules(b, &mut modules); }
+        let has_hat = blocks.iter().any(|b| b.is_hat());
+        if !has_hat {
+            self.output.push(
+                "提示：没有「程序开始」帽子块，本次执行所有积木链".into());
+        }
         for b in &blocks {
-            // module_def 本身不执行 body，但其下方拼接的 next 要正常跑
-            if b.shape() != Shape::Expr {
+            // 有帽子只从帽子链执行；无帽子执行所有链（module_def 的 next 照常跑）
+            if b.shape() != Shape::Expr && (!has_hat || b.is_hat()) {
                 b.run(&mut vars, &mut self.output, &modules, 0, 0, 0);
             }
         }
@@ -2441,7 +2522,10 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
-            if let Some(prev) = self.undo_stack.pop() { self.canvas = prev; }
+            if ctx.input(|i| i.modifiers.shift) { self.redo(); } else { self.undo(); }
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Y)) {
+            self.redo();
         }
 
         // 顶栏：文件 / 设置 / 串口（试运行/撤回已移到右侧终端区）
@@ -2678,7 +2762,10 @@ impl eframe::App for App {
                     self.trial_run();
                 }
                 if spring_button(ui, &mut self.press_springs, "撤回", dt) {
-                    if let Some(prev) = self.undo_stack.pop() { self.canvas = prev; }
+                    self.undo();
+                }
+                if spring_button(ui, &mut self.press_springs, "重做", dt) {
+                    self.redo();
                 }
                 if spring_button(ui, &mut self.press_springs, "清空输出", dt) {
                     self.output.clear();
@@ -2994,6 +3081,27 @@ impl eframe::App for App {
             self.canvas_rect = Some(canvas_rect);
             let bg_pan = if bg_resp.dragged() { bg_resp.drag_delta() } else { egui::Vec2::ZERO };
             if bg_resp.clicked() { self.selected = None; }
+            if bg_resp.secondary_clicked() {
+                // 工作区空白右键菜单（点在积木上则走积木菜单，不开工作区菜单）
+                if let Some(press) = ctx.pointer_latest_pos() {
+                    let point = ((press - canvas_rect.min - self.pan)
+                        / self.zoom).to_pos2();
+                    let on_block = self.canvas.iter().any(|b|
+                        hit_path(b, egui::pos2(b.x, b.y), point,
+                                 &mut Vec::new()).is_some());
+                    if !on_block {
+                        if self.workspace_menu.is_some() {
+                            self.workspace_menu = None;
+                            self.confirm_delete_all = false;
+                        } else {
+                            self.workspace_menu = Some(press);
+                            self.workspace_menu_just_opened = true;
+                            self.confirm_delete_all = false;
+                            self.context_menu = None;
+                        }
+                    }
+                }
+            }
             let scroll = ctx.input(|i| i.raw_scroll_delta.y);
             if scroll != 0.0 && ui.rect_contains_pointer(canvas_rect) {
                 self.zoom = (self.zoom * (1.0 + scroll * 0.001)).clamp(0.4, 2.5);
@@ -3135,17 +3243,22 @@ impl eframe::App for App {
                         self.selected = Some(i);
                         self.inline_edit = None;
                         self.context_menu = Some((i, path, press));
+                        self.context_menu_just_opened = true;
                     }
                 }
                 if resp.secondary_clicked() && self.detach_drag.is_none() {
-                    // 右键弹出功能菜单（不再直接删除）
-                    if let Some(press) = ctx.pointer_latest_pos() {
+                    if self.context_menu.is_some() {
+                        // 菜单已打开时再右键 = 取消关闭，不切换目标
+                        self.context_menu = None;
+                    } else if let Some(press) = ctx.pointer_latest_pos() {
+                        // 右键弹出功能菜单（不再直接删除）
                         let point = ((press - canvas_rect.min - pan) / zoom).to_pos2();
                         let path = hit_path(&self.canvas[i],
                             egui::pos2(bx, by), point, &mut Vec::new())
                             .unwrap_or_default();
                         self.selected = Some(i);
                         self.context_menu = Some((i, path, press));
+                        self.context_menu_just_opened = true;
                     }
                 }
                 if self.detach_drag.is_none() && self.drag_chain == Some(i)
@@ -3171,9 +3284,17 @@ impl eframe::App for App {
                             } else {
                                 &[SnapKind::Body, SnapKind::Body2, SnapKind::Next]
                             };
+                            let drag_bool = self.canvas[i].is_bool_expr();
+                            let drag_hat = self.canvas[i].is_hat();
+                            let drag_flex = matches!(self.canvas[i].kind.as_str(),
+                                "var_get" | "module_call_expr");
                             for kind in want {
+                                if drag_hat { break; } // 帽子只能作入口，不吸附进任何块
                                 if let Some(t) = targets.iter()
                                     .find(|t| t.kind == *kind
+                                        && (drag_flex || drag_bool == t.bool_slot
+                                            || matches!(t.kind, SnapKind::Body
+                                                | SnapKind::Body2 | SnapKind::Next))
                                         && t.rect.expand(24.0).contains(drag_pos))
                                     .cloned() {
                                     action = Some(Action::Snap(i, t));
@@ -3240,9 +3361,17 @@ impl eframe::App for App {
                                 } else {
                                     &[SnapKind::Body, SnapKind::Body2, SnapKind::Next]
                                 };
+                                let drag_bool = self.canvas[idx].is_bool_expr();
+                                let drag_hat = self.canvas[idx].is_hat();
+                                let drag_flex = matches!(self.canvas[idx].kind.as_str(),
+                                    "var_get" | "module_call_expr");
                                 for kind in want {
+                                    if drag_hat { break; }
                                     if let Some(t) = targets.iter()
                                         .find(|t| t.kind == *kind
+                                            && (drag_flex || drag_bool == t.bool_slot
+                                                || matches!(t.kind, SnapKind::Body
+                                                    | SnapKind::Body2 | SnapKind::Next))
                                             && t.rect.expand(24.0).contains(drag_pos))
                                         .cloned() {
                                         action = Some(Action::Snap(idx, t));
@@ -3433,7 +3562,7 @@ impl eframe::App for App {
             }
         }
 
-        // 右键功能菜单（置顶层，点空白关闭）
+        // 右键功能菜单（置顶层；改属性不关，右键/点菜单外/Esc 关闭）
         if let Some((head, path, pos)) = self.context_menu.clone() {
             if head >= self.canvas.len()
                 || self.canvas[head].get_path(&path).is_none() {
@@ -3505,55 +3634,25 @@ impl eframe::App for App {
                                             } else {
                                                 b.op_display().to_string()
                                             };
-                                            let mut chosen: Option<&str> = None;
-                                            egui::ComboBox::from_id_salt("menu_op")
-                                                .selected_text(cur_op.clone()).width(72.0)
-                                                .show_ui(ui, |ui| {
-                                                    for op in op_options {
-                                                        if ui.selectable_label(
-                                                            *op == cur_op, *op).clicked() {
-                                                            chosen = Some(op);
-                                                        }
-                                                    }
-                                                });
-                                            if let Some(op) = chosen {
-                                                b.value = op.to_string();
+                                            if let Some(op) = menu_options(
+                                                ui, op_options, &cur_op) {
+                                                b.value = op;
                                             }
                                         }
                                         ui.label("右值:");
                                         ui.text_edit_singleline(&mut b.right_text);
                                     } else if b.kind == "logic_bool" {
                                         let cur = b.expr_text();
-                                        let mut chosen: Option<&str> = None;
-                                        egui::ComboBox::from_id_salt("menu_bool")
-                                            .selected_text(cur.clone()).width(72.0)
-                                            .show_ui(ui, |ui| {
-                                                for op in ["真", "假"] {
-                                                    if ui.selectable_label(
-                                                        op == cur, op).clicked() {
-                                                        chosen = Some(op);
-                                                    }
-                                                }
-                                            });
-                                        if let Some(op) = chosen {
-                                            b.value = op.to_string();
+                                        if let Some(op) = menu_options(
+                                            ui, &["真", "假"], &cur) {
+                                            b.value = op;
                                         }
                                     } else if b.is_unary_expr() {
                                         if b.kind == "math_func" {
                                             let cur = b.unary_label();
-                                            let mut chosen: Option<&str> = None;
-                                            egui::ComboBox::from_id_salt("menu_func")
-                                                .selected_text(cur.clone()).width(96.0)
-                                                .show_ui(ui, |ui| {
-                                                    for op in ["绝对值", "取整"] {
-                                                        if ui.selectable_label(
-                                                            op == cur, op).clicked() {
-                                                            chosen = Some(op);
-                                                        }
-                                                    }
-                                                });
-                                            if let Some(op) = chosen {
-                                                b.value = op.to_string();
+                                            if let Some(op) = menu_options(
+                                                ui, &["绝对值", "取整"], &cur) {
+                                                b.value = op;
                                             }
                                         }
                                         ui.label("操作数:");
@@ -3572,16 +3671,24 @@ impl eframe::App for App {
                             }
                         });
                     });
-                // 点菜单外空白关闭
-                if ctx.input(|i| i.pointer.primary_clicked()) {
-                    if let Some(pointer) = ctx.pointer_latest_pos() {
-                        if !area.response.rect.contains(pointer) {
-                            close = true;
+                // 关闭判定：改下拉/填参数都在菜单框内，不关闭，可连续改；
+                // 右键点击（任意位置）或左键点菜单外（非属性框）才取消。
+                if self.context_menu_just_opened {
+                    self.context_menu_just_opened = false;
+                } else {
+                    if ctx.input(|i| i.pointer.secondary_clicked()) {
+                        close = true;
+                    }
+                    if ctx.input(|i| i.pointer.primary_clicked()) {
+                        if let Some(pointer) = ctx.pointer_latest_pos() {
+                            if !area.response.rect.contains(pointer) {
+                                close = true;
+                            }
                         }
                     }
-                }
-                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    close = true;
+                    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    }
                 }
                 match menu_action {
                     Some(MenuAction::Copy) => {
@@ -3667,6 +3774,85 @@ impl eframe::App for App {
                 if close {
                     self.context_menu = None;
                 }
+            }
+        }
+
+        // 工作区右键菜单：撤销/重做/整理积木/删除全部（计数+二次确认）
+        if let Some(pos) = self.workspace_menu {
+            #[derive(Clone, Copy, PartialEq)]
+            enum WsAction { Undo, Redo, CleanUp, DeleteAll }
+            let mut ws_action: Option<WsAction> = None;
+            let mut close = false;
+            let count = self.canvas.len();
+            let area = egui::Area::new(egui::Id::new("workspace_menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(170.0);
+                        if ui.add_enabled(!self.undo_stack.is_empty(),
+                            egui::Button::new("撤销")).clicked() {
+                            ws_action = Some(WsAction::Undo);
+                            close = true;
+                        }
+                        if ui.add_enabled(!self.redo_stack.is_empty(),
+                            egui::Button::new("重做")).clicked() {
+                            ws_action = Some(WsAction::Redo);
+                            close = true;
+                        }
+                        ui.separator();
+                        if ui.add_enabled(count > 0,
+                            egui::Button::new("整理积木")).clicked() {
+                            ws_action = Some(WsAction::CleanUp);
+                            close = true;
+                        }
+                        if self.confirm_delete_all {
+                            ui.label(egui::RichText::new(format!(
+                                "确定删除全部 {count} 条积木链？"))
+                                .color(egui::Color32::from_rgb(255, 59, 48)));
+                            ui.horizontal(|ui| {
+                                if ui.button("确定删除").clicked() {
+                                    ws_action = Some(WsAction::DeleteAll);
+                                    close = true;
+                                }
+                                if ui.button("取消").clicked() {
+                                    self.confirm_delete_all = false;
+                                }
+                            });
+                        } else if ui.add_enabled(count > 0, egui::Button::new(
+                            format!("删除全部（{count} 条链）"))).clicked() {
+                            self.confirm_delete_all = true; // 先确认，不直接删
+                        }
+                    });
+                });
+            if self.workspace_menu_just_opened {
+                self.workspace_menu_just_opened = false;
+            } else {
+                if ctx.input(|i| i.pointer.secondary_clicked()) { close = true; }
+                if ctx.input(|i| i.pointer.primary_clicked()) {
+                    if let Some(pointer) = ctx.pointer_latest_pos() {
+                        if !area.response.rect.contains(pointer) { close = true; }
+                    }
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { close = true; }
+            }
+            match ws_action {
+                Some(WsAction::Undo) => self.undo(),
+                Some(WsAction::Redo) => self.redo(),
+                Some(WsAction::CleanUp) => self.clean_up(),
+                Some(WsAction::DeleteAll) => {
+                    self.snapshot();
+                    self.canvas.clear();
+                    self.selected = None;
+                    self.context_menu = None;
+                    self.inline_edit = None;
+                    self.output.push(format!("已删除全部 {count} 条积木链（可撤销）"));
+                }
+                None => {}
+            }
+            if close {
+                self.workspace_menu = None;
+                self.confirm_delete_all = false;
             }
         }
 
@@ -3766,10 +3952,10 @@ mod tests {
         let l3 = cblock("if", "如果", out);
         let l2 = cblock("repeat", "重复", l3.clone());
         let l1 = cblock("if", "如果", l2.clone());
-        // 每层父框宽 >= 缩进 + 子链宽 + 右内边距 14，不溢出
-        assert!(l3.width() >= INDENT + 120.0 + 14.0);
-        assert!(l2.width() >= INDENT + l3.width() + 14.0);
-        assert!(l1.width() >= INDENT + l2.width() + 14.0);
+        // 每层父框宽 >= 缩进 + 子链宽 + 右内边距 10，不溢出
+        assert!(l3.width() >= INDENT + out.width() + 10.0);
+        assert!(l2.width() >= INDENT + l3.width() + 10.0);
+        assert!(l1.width() >= INDENT + l2.width() + 10.0);
         assert!(l1.width() > l2.width() && l2.width() > l3.width());
         // 高度逐层累加：头部 + 内层 + 底栏
         assert_eq!(l1.height(), BLOCK_H + l2.height() + BOTTOM_BAR);
@@ -3918,17 +4104,60 @@ mod tests {
 
     #[test]
     fn version_compare_and_cblock_proportions() {
-        assert!(version_newer("v0.32", "0.31"));
-        assert!(version_newer("v1.0", "0.31"));
-        assert!(!version_newer("v0.31", "0.31"));
-        assert!(!version_newer("v0.30", "0.31"));
-        // C形空块：底栏加厚、宽度收窄、空槽 44
+        assert!(version_newer("v0.33", "0.32"));
+        assert!(version_newer("v1.0", "0.32"));
+        assert!(!version_newer("v0.32", "0.32"));
+        assert!(!version_newer("v0.31", "0.32"));
+        // C形空块自适应紧凑：空腔/底栏收缩，宽度只跟头部走
         let if_b = Block::new("if", "如果", [255,159,10], "");
         assert_eq!(if_b.height(), BLOCK_H + EMPTY_BODY_H + BOTTOM_BAR);
-        assert!(BOTTOM_BAR >= 24.0 && if_b.width() <= 170.0);
-        assert_eq!(if_b.slot_w(), 44.0);
+        assert!(if_b.width() <= 150.0, "空如果宽 {}", if_b.width());
+        assert_eq!(if_b.slot_w(), 64.0); // 条件六边形槽
         let if_else = Block::new("if_else", "如果否则", [255,159,10], "");
         assert_eq!(if_else.height(),
                    BLOCK_H + EMPTY_BODY_H + ELSE_BAR + EMPTY_BODY_H + BOTTOM_BAR);
+        assert!(if_else.width() <= 150.0);
+        // 放入积木才撑开：腔高/宽随内容增长
+        let mut filled = if_b.clone();
+        filled.body = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "")));
+        assert!(filled.height() > if_b.height());
+        assert!(filled.width() > if_b.width());
+        // 遍历双槽不过宽；无参语句贴合标签
+        let fe = Block::new("for_each", "遍历", [94,92,230], "");
+        assert!(fe.width() <= 200.0, "遍历宽 {}", fe.width());
+        let cont = Block::new("continue", "继续", [94,92,230], "");
+        assert!(cont.width() <= 90.0, "继续宽 {}", cont.width());
+        let repeat = Block::new("repeat", "重复", [94,92,230], "");
+        assert!(repeat.width() <= 180.0, "重复宽 {}", repeat.width());
+    }
+
+    #[test]
+    fn scratch_labels_bool_and_hat() {
+        // 学生化标签：如果【】那么 / 重复执行【】次 / 当【】时重复执行
+        let if_b = Block::new("if", "如果", [255,159,10], "");
+        assert_eq!(if_b.prefix_label(), "如果");
+        assert_eq!(if_b.suffix(), "那么");
+        let repeat = Block::new("repeat", "重复执行", [94,92,230], "");
+        assert_eq!(repeat.prefix_label(), "重复执行");
+        assert_eq!(repeat.suffix(), "次");
+        let wh = Block::new("while", "当", [94,92,230], "");
+        assert_eq!(wh.suffix(), "时重复执行");
+        assert_eq!(Block::new("time_wait", "等待", [255,159,10], "").suffix(), "毫秒");
+        // 布尔六边形 vs 数值胶囊形状互斥
+        assert!(Block::new("compare", "比较", [48,209,88], "<").is_bool_expr());
+        assert!(Block::new("logic_op", "与或", [255,159,10], "与").is_bool_expr());
+        assert!(Block::new("logic_not", "非", [255,159,10], "").is_bool_expr());
+        assert!(Block::new("logic_bool", "真假", [255,159,10], "真").is_bool_expr());
+        assert!(!Block::new("math_number", "数字", [48,209,88], "50").is_bool_expr());
+        assert!(if_b.is_condition_slot() && wh.is_condition_slot());
+        // 帽子入口：无参数、代码只生成下方链
+        let mut hat = Block::new("program_start", "程序开始", [255,191,0], "");
+        assert!(hat.is_hat() && !hat.has_param());
+        hat.next = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "1")));
+        assert_eq!(hat.code(0), "print(1)\n");
+        let (_, out) = run_block(&hat);
+        assert_eq!(out, vec!["1".to_string()]);
     }
 }
