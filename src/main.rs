@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.57
+//! RobotBlocks 全 Rust 原生版 v0.58
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -6,7 +6,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const VERSION: &str = "0.57";
+const VERSION: &str = "0.58";
 const BLOCK_H: f32 = 44.0;
 const EXPR_H: f32 = 34.0;
 const INDENT: f32 = 16.0; // C形左侧竖脊宽，Scratch 比例
@@ -2878,43 +2878,145 @@ fn find_snap(targets: &[SnapTarget], drag: &Block,
 /// 缩小视图时不至于吸不上、放大时不误吸
 fn find_snap_zoom(targets: &[SnapTarget], drag: &Block,
              drag_pos: egui::Pos2, zoom: f32) -> Option<SnapTarget> {
-    if drag.is_hat() || drag.kind == "module_def" { return None; } // 帽子/模块定义只能作顶层入口
+    snap_candidate(targets, drag, drag_pos, zoom, 1.0).map(|h| h.target)
+}
+
+/// 接近中的吸附候选（动感反馈用）：radius_factor > 1 时在真正吸附
+/// 容差外就提前给出候选，strength 随距离 0→1，松手判定仍只认
+/// find_snap_zoom 的 1.0 倍容差，提示不改变吸附结果。
+struct SnapHint {
+    target: SnapTarget,
+    strength: f32, // 0 刚进入提示圈，1 已在吸附容差内
+}
+fn snap_candidate(targets: &[SnapTarget], drag: &Block,
+             drag_pos: egui::Pos2, zoom: f32,
+             radius_factor: f32) -> Option<SnapHint> {
+    if drag.is_hat() || drag.kind == "module_def" { return None; }
     let is_expr = drag.shape() == Shape::Expr;
     let anchor = snap_anchor(drag, drag_pos);
     let drag_bool = drag.is_bool_expr();
     let drag_flex = matches!(drag.kind.as_str(), "var_get" | "module_call_expr");
-    let mut best: Option<(f32, SnapTarget)> = None;
+    let mut best: Option<(f32, SnapTarget, f32, f32)> = None;
     for t in targets {
-        // ideal：拖拽块前端小点与目标对齐时的理想位置
-        // limit：四方向对称容差半径；penalty：同距类型优先
         let (limit, penalty, ideal) = match t.kind {
             SnapKind::Input | SnapKind::Input2 => {
                 if !is_expr { continue; }
-                // 布尔可进普通值槽（输出/赋值），数值不可进条件槽
                 if t.bool_slot && !drag_bool && !drag_flex { continue; }
                 (28.0, 0.0, t.rect.center())
             }
             SnapKind::Body | SnapKind::Body2 => {
                 if is_expr { continue; }
-                // 腔内首块原点 = 腔 rect 左上，前端小点在其左缘中间
                 (30.0, 4.0, t.rect.min + egui::vec2(2.0, BLOCK_H / 2.0))
             }
             SnapKind::Next => {
                 if is_expr { continue; }
-                // 链尾 rect 上移了 8px，下方首块原点 = rect.min + (0, 8)
                 (30.0, 8.0,
                  egui::pos2(t.rect.min.x + 2.0,
                             t.rect.min.y + 8.0 + BLOCK_H / 2.0))
             }
         };
+        let limit = limit / zoom.max(0.1);
         let dist = anchor.distance(ideal);
-        if dist > limit / zoom.max(0.1) { continue; }
+        if dist > limit * radius_factor { continue; }
         let score = dist + penalty;
-        if best.as_ref().map(|(bs, _)| score < *bs).unwrap_or(true) {
-            best = Some((score, t.clone()));
+        if best.as_ref().map(|(bs, _, _, _)| score < *bs).unwrap_or(true) {
+            best = Some((score, t.clone(), dist, limit));
         }
     }
-    best.map(|(_, t)| t)
+    best.map(|(_, target, dist, limit)| SnapHint {
+        target,
+        strength: (1.0 - (dist - limit).max(0.0)
+            / (limit * (radius_factor - 1.0)).max(1.0)).clamp(0.0, 1.0),
+    })
+}
+
+/// 落点预览矩形（画布坐标）：吸附成功后拖拽块实际占据的位置
+fn snap_landing_rect(hint: &SnapHint, drag: &Block) -> egui::Rect {
+    let t = &hint.target;
+    match t.kind {
+        SnapKind::Input | SnapKind::Input2 => {
+            // 嵌入后按槽高缩放并在槽内居中，与 draw_slot 一致
+            let scale = t.rect.height() / drag.height().max(1.0);
+            let size = egui::vec2(drag.width(), drag.height()) * scale;
+            egui::Rect::from_center_size(t.rect.center(), size)
+        }
+        SnapKind::Body | SnapKind::Body2 => egui::Rect::from_min_size(
+            t.rect.min, egui::vec2(drag.chain_width(), drag.chain_height())),
+        SnapKind::Next => egui::Rect::from_min_size(
+            t.rect.min + egui::vec2(0.0, 8.0),
+            egui::vec2(drag.chain_width(), drag.chain_height())),
+    }
+}
+
+/// 矩形周长上的点（流光沿边框行走用），frac 0..1
+fn rect_perimeter_point(rect: egui::Rect, frac: f32) -> egui::Pos2 {
+    let w = rect.width().max(1.0);
+    let h = rect.height().max(1.0);
+    let mut d = frac.rem_euclid(1.0) * 2.0 * (w + h);
+    if d < w { return egui::pos2(rect.left() + d, rect.top()); }
+    d -= w;
+    if d < h { return egui::pos2(rect.right(), rect.top() + d); }
+    d -= h;
+    if d < w { return egui::pos2(rect.right() - d, rect.bottom()); }
+    egui::pos2(rect.left(), rect.bottom() - (d - w))
+}
+
+/// 吸附接近反馈：目标槽呼吸高亮（弹簧放大+金边）+ 边框流光 +
+/// 落点半透明影子。克制：单金色、alpha 随接近程度，默认静态无此层。
+/// origin = canvas_rect.min + pan（画布坐标→屏幕的平移），zoom 为画布缩放。
+fn draw_snap_hint(painter: &egui::Painter, hint: &SnapHint, drag: &Block,
+                  origin: egui::Pos2, zoom: f32, spring: f32, now: f64) {
+    let to_screen = |r: egui::Rect| egui::Rect::from_min_size(
+        origin + r.min.to_vec2() * zoom, r.size() * zoom);
+    let strength = hint.strength;
+    let breathe = 0.5 + 0.5 * (now as f32 * 4.2).sin(); // 约 0.67Hz 呼吸
+    let glow = spring.clamp(0.0, 1.15) * (0.35 + 0.65 * strength);
+    // 落点影子：拖拽块自身颜色半透明，布尔块画六边形、表达式胶囊
+    let land = to_screen(snap_landing_rect(hint, drag));
+    let fill_a = (26.0 + 64.0 * strength * glow) as u8;
+    let fill = egui::Color32::from_rgba_unmultiplied(
+        drag.colour[0], drag.colour[1], drag.colour[2], fill_a);
+    let edge = egui::Color32::from_rgba_unmultiplied(
+        255, 214, 100, (90.0 + 140.0 * strength * glow) as u8);
+    if drag.is_bool_expr() {
+        painter.add(egui::Shape::convex_polygon(
+            hexagon_points(land), fill, egui::Stroke::new(1.6_f32, edge)));
+    } else {
+        let radius = if drag.shape() == Shape::Expr {
+            land.height() / 2.0 } else { 9.0 * zoom };
+        painter.rect_filled(land, radius, fill);
+        painter.rect_stroke(land, radius, egui::Stroke::new(1.6_f32, edge));
+    }
+    // 目标槽高亮：弹簧放大描边，呼吸 alpha；C腔只描入口上沿避免整腔抢眼
+    let slot = to_screen(hint.target.rect);
+    // C腔高亮只描入口上沿一条，不整腔描边抢眼
+    let slot = match hint.target.kind {
+        SnapKind::Body | SnapKind::Body2 => egui::Rect::from_min_size(
+            slot.min, egui::vec2(slot.width(),
+                slot.height().min(BLOCK_H * 0.55 * zoom))),
+        _ => slot,
+    };
+    let expand = (1.5 + 2.5 * breathe) * glow;
+    let hl = slot.expand(expand);
+    let hl_a = ((70.0 + 110.0 * breathe) * glow) as u8;
+    let radius = (hl.height() / 2.0).min(14.0 * zoom + expand);
+    painter.rect_stroke(hl, radius, egui::Stroke::new(2.0_f32,
+        egui::Color32::from_rgba_unmultiplied(255, 214, 100, hl_a)));
+    // 边框流光：一段亮弧沿高亮框周长缓慢行走（约 3 秒一圈）
+    if glow > 0.15 {
+        let head = (now as f32 * 0.33).rem_euclid(1.0);
+        let seg = 0.14;
+        let steps = 10;
+        let mut prev = rect_perimeter_point(hl, head);
+        for k in 1..=steps {
+            let pt = rect_perimeter_point(hl, head + seg * k as f32 / steps as f32);
+            let fade = 1.0 - k as f32 / steps as f32;
+            painter.line_segment([prev, pt], egui::Stroke::new(2.4_f32,
+                egui::Color32::from_rgba_unmultiplied(255, 236, 170,
+                    (200.0 * fade * glow) as u8)));
+            prev = pt;
+        }
+    }
 }
 
 /// 槽位已有手填文本被表达式替换时，把旧值弹成一块积木放回画布：
@@ -3969,6 +4071,8 @@ struct App {
     snap_scale: Spring,
     snap_chain: Option<usize>,
     snap_flash: f32,
+    snap_flash_rect: Option<egui::Rect>, // 吸附成功闪光的槽位（画布坐标）
+    snap_hint_spring: Spring, // 接近槽位时高亮放大弹簧（0 静止）
     press_springs: HashMap<String, Spring>,
     trash_spring: Spring,
     variables: Vec<String>,
@@ -4065,7 +4169,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.57 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.58 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -4075,7 +4179,8 @@ impl Default for App {
                flyout_spring: Spring::new(0.0), flyout_cat: None,
                flyout_jump: None,
                flyout_open_time: 0.0, snap_scale: Spring::new(1.0),
-               snap_chain: None, snap_flash: 0.0,
+               snap_chain: None, snap_flash: 0.0, snap_flash_rect: None,
+               snap_hint_spring: Spring::new(0.0),
                press_springs: HashMap::new(), trash_spring: Spring::new(1.0),
                variables: variables0, new_var_input: String::new(),
                var_msg: String::new(), theme_manual: false, copy_msg: String::new(),
@@ -4439,9 +4544,12 @@ impl eframe::App for App {
         let now = ctx.input(|i| i.time);
         self.flyout_spring.step(dt);
         self.snap_scale.step(dt);
+        self.snap_hint_spring.step(dt);
         self.trash_spring.step(dt);
         if self.snap_flash > 0.0 { self.snap_flash = (self.snap_flash - dt * 6.0).max(0.0); }
+        if self.snap_flash <= 0.0 { self.snap_flash_rect = None; }
         let animating = self.flyout_spring.active() || self.snap_scale.active()
+            || self.snap_hint_spring.active()
             || self.trash_spring.active() || self.snap_flash > 0.0
             || self.cat_springs.iter().any(|sp| sp.active())
             || self.press_springs.values().any(|sp| sp.active());
@@ -6186,6 +6294,54 @@ impl eframe::App for App {
                 }
             }
 
+            // 吸附接近反馈：拖动中提前 2.4 倍容差探测最近槽位，
+            // 槽位呼吸高亮+流光+落点影子，画在宿主之上、拖拽链之下；
+            // 拖向垃圾桶/功能区或已松手时不提示，避免误导
+            let mut hint_shown = false;
+            if pointer_down && action.is_none() && !near_trash {
+                if let Some(d) = dragging {
+                    let over_fn = ctx.pointer_latest_pos()
+                        .map(|p| over_function_area(p)).unwrap_or(false);
+                    if d < self.canvas.len() && !over_fn {
+                        let mut targets = Vec::new();
+                        for (j, head) in self.canvas.iter().enumerate() {
+                            if j == d { continue; }
+                            collect_targets(head, egui::pos2(head.x, head.y),
+                                            j, &mut Vec::new(), &mut targets);
+                        }
+                        let drag_pos = egui::pos2(
+                            self.canvas[d].x, self.canvas[d].y);
+                        if let Some(hint) = snap_candidate(&targets,
+                                &self.canvas[d], drag_pos, zoom, 2.4) {
+                            self.snap_hint_spring.target = 1.0;
+                            let drag_clone = self.canvas[d].clone();
+                            draw_snap_hint(&painter, &hint, &drag_clone,
+                                canvas_rect.min + pan, zoom,
+                                self.snap_hint_spring.value,
+                                ctx.input(|i| i.time));
+                            hint_shown = true;
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            if !hint_shown && self.flyout_drag.is_none() {
+                self.snap_hint_spring.target = 0.0;
+            }
+            // 吸附成功闪光：槽位处金框扩散淡出（弹性回弹见 snap_scale）
+            if self.snap_flash > 0.0 {
+                if let Some(fr) = self.snap_flash_rect {
+                    let screen = egui::Rect::from_min_size(
+                        canvas_rect.min + pan + fr.min.to_vec2() * zoom,
+                        fr.size() * zoom)
+                        .expand((1.0 - self.snap_flash) * 12.0 + 2.0);
+                    painter.rect_stroke(screen,
+                        (screen.height() / 2.0).min(16.0),
+                        egui::Stroke::new(2.5_f32,
+                            egui::Color32::from_rgba_unmultiplied(255, 214, 100,
+                                (self.snap_flash * 220.0) as u8)));
+                }
+            }
             // 拖拽中的链用 Foreground 图层绘制，永远置顶（包括拖向删除区时）
             if let Some(d) = dragging {
                 if d < self.canvas.len() {
@@ -6209,7 +6365,10 @@ impl eframe::App for App {
                     self.selected = None;
                 }
                 Some(Action::Snap(drag, target)) => {
+                    let flash_rect = target.rect;
                     if let Some(t) = apply_snap(&mut self.canvas, drag, &target) {
+                        self.snap_flash_rect = Some(flash_rect);
+                        self.snap_hint_spring.target = 0.0;
                         self.selected = Some(t);
                         self.snap_chain = Some(t);
                         self.snap_scale.value = 1.0;
@@ -6881,9 +7040,14 @@ impl eframe::App for App {
                         }
                         let drag_pos = egui::pos2(
                             self.canvas[idx].x, self.canvas[idx].y);
-                        match find_snap_zoom(&targets, &self.canvas[idx], drag_pos, self.zoom)
-                            .and_then(|t| apply_snap(&mut self.canvas, idx, &t)) {
+                        let snap_t = find_snap_zoom(&targets,
+                            &self.canvas[idx], drag_pos, self.zoom);
+                        let flash_rect = snap_t.as_ref().map(|t| t.rect);
+                        match snap_t.and_then(|t|
+                                apply_snap(&mut self.canvas, idx, &t)) {
                             Some(t) => {
+                                self.snap_flash_rect = flash_rect;
+                                self.snap_hint_spring.target = 0.0;
                                 self.selected = Some(t);
                                 self.snap_chain = Some(t);
                                 self.snap_scale.value = 1.0;
@@ -6903,6 +7067,30 @@ impl eframe::App for App {
                     egui::Order::Foreground, egui::Id::new("flyout_drag")));
                 let block = block.clone();
                 let grab = *grab;
+                // 面板拖出接近槽位同样提示：影子/高亮在拖影之下
+                let mut hint_shown = false;
+                if let Some(rect) = self.canvas_rect {
+                    if rect.contains(p) {
+                        let ghost_origin = p - grab * self.zoom;
+                        let pos = (ghost_origin - rect.min - self.pan)
+                            / self.zoom;
+                        let mut targets = Vec::new();
+                        for (j, head) in self.canvas.iter().enumerate() {
+                            collect_targets(head, egui::pos2(head.x, head.y),
+                                            j, &mut Vec::new(), &mut targets);
+                        }
+                        if let Some(hint) = snap_candidate(&targets, &block,
+                                pos.to_pos2(), self.zoom, 2.4) {
+                            self.snap_hint_spring.target = 1.0;
+                            draw_snap_hint(&painter, &hint, &block,
+                                rect.min + self.pan, self.zoom,
+                                self.snap_hint_spring.value,
+                                ctx.input(|i| i.time));
+                            hint_shown = true;
+                        }
+                    }
+                }
+                if !hint_shown { self.snap_hint_spring.target = 0.0; }
                 draw_block(ctx, &mut self.tex_cache, &painter, &block,
                     p - grab * self.zoom, self.zoom);
                 ctx.request_repaint();
@@ -7533,6 +7721,42 @@ mod tests {
         let far_pos = left.center() - egui::vec2(60.0, EXPR_H/2.0);
         assert!(find_snap(&cts, &canvas[host_idx].input.clone().unwrap(),
                           far_pos).is_none());
+    }
+
+    #[test]
+    fn snap_hint_approach_feedback() {
+        // 接近反馈：容差外 2.4 倍内提前提示，strength 随接近增大，
+        // 但松手吸附判定（1.0 倍）不变
+        let host = Block::new("text_print", "输出", [255,159,10], "");
+        let mut targets = Vec::new();
+        collect_targets(&host, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut targets);
+        let num = Block::new("math_number", "数字", [48,209,88], "50");
+        let slot = host.slot_rect(egui::pos2(0.0, 0.0));
+        let on_slot = slot.center() - egui::vec2(2.0, EXPR_H / 2.0);
+        // 距槽中心 50px：已超出 28 吸附容差（不吸），但在提示圈内
+        let near = on_slot + egui::vec2(0.0, 50.0);
+        assert!(find_snap(&targets, &num, near).is_none());
+        let hint = snap_candidate(&targets, &num, near, 1.0, 2.4)
+            .expect("接近槽位应给出提示候选");
+        assert!(hint.strength > 0.0 && hint.strength < 1.0);
+        // 对准槽位：strength 满格，落点影子居中于槽、按槽高缩放
+        let hint = snap_candidate(&targets, &num, on_slot, 1.0, 2.4)
+            .expect("对准槽位应有候选");
+        assert_eq!(hint.strength, 1.0);
+        let land = snap_landing_rect(&hint, &num);
+        assert!((land.center() - slot.center()).length() < 0.01);
+        assert!((land.height() - slot.height()).abs() < 0.01);
+        // 远离提示圈：无候选，默认静态
+        assert!(snap_candidate(&targets, &num,
+            on_slot + egui::vec2(0.0, 200.0), 1.0, 2.4).is_none());
+        // 流光周长点在框上
+        let r = egui::Rect::from_min_size(egui::pos2(0.0, 0.0),
+                                          egui::vec2(100.0, 40.0));
+        for f in [0.0, 0.25, 0.5, 0.9] {
+            let pt = rect_perimeter_point(r, f);
+            assert!(r.expand(0.01).contains(pt));
+        }
     }
 
     #[test]
