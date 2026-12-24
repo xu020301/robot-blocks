@@ -2,7 +2,7 @@
 
 use crate::*;
 
-pub(crate) const VERSION: &str = "0.94";
+pub(crate) const VERSION: &str = "0.95";
 
 /// AI 助手 / AI 生成代码的输入框固定尺寸：
 /// 框体不随内容行数、最长行或面板拉宽而无限延长，长内容
@@ -393,6 +393,280 @@ pub(crate) fn module_panel_entry(ui: &mut egui::Ui) -> bool {
     }
     let resp = resp.on_hover_text(tr("模块面板 · 导入开发板", "Modules · Import board"));
     resp.clicked()
+}
+
+/// 右侧栏收起/展开按钮尺寸：展开时横向胶囊、收起后竖向胶囊，
+/// 两种状态都不放文字，只靠图标表意（含义见悬停提示）。
+pub(crate) fn sidebar_toggle_size(collapsed: bool) -> egui::Vec2 {
+    if collapsed { egui::vec2(26.0, 44.0) } else { egui::vec2(34.0, 28.0) }
+}
+
+/// 侧栏图标箭头折线：收起状态箭头朝左（点开向左展开），
+/// 展开状态箭头朝右（点后向右收起到边栏）。
+pub(crate) fn sidebar_chevron_points(center: egui::Pos2,
+                                     collapsed: bool) -> [egui::Pos2; 3] {
+    let dir = if collapsed { -1.0 } else { 1.0 };
+    [egui::pos2(center.x - dir * 2.8, center.y - 4.2),
+     egui::pos2(center.x + dir * 2.8, center.y),
+     egui::pos2(center.x - dir * 2.8, center.y + 4.2)]
+}
+
+/// 右侧栏收起/展开图标按钮：面板轮廓 + 右侧分区（琥珀色半透明
+/// 填充，呼应应用图标）+ 方向箭头，纯 egui 底层绘制、无文字、
+/// 无 emoji。悬停/按下只变色不变尺寸，布局不抖；默认静态。
+pub(crate) fn sidebar_toggle_button(ui: &mut egui::Ui,
+                                    collapsed: bool, en: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        sidebar_toggle_size(collapsed), egui::Sense::click());
+    let painter = ui.painter();
+    let accent = egui::Color32::from_rgb(255, 179, 64);
+    let active = resp.hovered() || resp.is_pointer_button_down_on();
+    let ink = if active { ui.visuals().text_color() }
+        else { ui.visuals().weak_text_color() };
+    // 胶囊底：悬停淡琥珀 + 细环，按下加深；默认无底保持克制
+    if resp.is_pointer_button_down_on() {
+        painter.rect_filled(rect, 13.0,
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64, 46));
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 13.0,
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64, 26));
+        painter.rect_stroke(rect, 13.0, egui::Stroke::new(1.0_f32,
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64, 110)));
+    }
+    // 面板轮廓：圆角框 + 右侧分区，箭头在主区指向开/关方向
+    let panel = egui::Rect::from_center_size(
+        rect.center(), egui::vec2(20.0, 15.0));
+    let divider_x = panel.right() - 5.5;
+    let pane = egui::Rect::from_min_max(
+        egui::pos2(divider_x, panel.top() + 1.5),
+        egui::pos2(panel.right() - 1.5, panel.bottom() - 1.5));
+    painter.rect_filled(pane, 3.0,
+        egui::Color32::from_rgba_unmultiplied(
+            accent.r(), accent.g(), accent.b(),
+            if active { 150 } else { 95 }));
+    painter.rect_stroke(panel, 4.0, egui::Stroke::new(1.6_f32, ink));
+    painter.line_segment(
+        [egui::pos2(divider_x, panel.top()),
+         egui::pos2(divider_x, panel.bottom())],
+        egui::Stroke::new(1.6_f32, ink));
+    let chevron_center = egui::pos2(
+        (panel.left() + divider_x) / 2.0, panel.center().y);
+    painter.add(egui::Shape::line(
+        sidebar_chevron_points(chevron_center, collapsed).to_vec(),
+        egui::Stroke::new(1.8_f32, ink)));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if collapsed {
+            if en { "Expand panel" } else { "展开右侧栏" }
+        } else if en { "Collapse panel" } else { "收起右侧栏" })
+        .clicked()
+}
+
+/// AI 助手设计重置：深海军蓝 + 琥珀四角星，呼应应用图标，
+/// 无脸、无文字、无 emoji；入口、面板标题、配置页共用同一标志。
+pub(crate) fn ai_accent() -> egui::Color32 {
+    egui::Color32::from_rgb(255, 179, 64)
+}
+
+pub(crate) fn ai_navy() -> egui::Color32 {
+    egui::Color32::from_rgb(13, 27, 62)
+}
+
+/// 四角星轮廓点：上下左右四尖、斜向四凹，上下左右对称。
+pub(crate) fn ai_spark_points(center: egui::Pos2,
+                              radius: f32) -> [egui::Pos2; 8] {
+    let inner = radius * 0.24;
+    [egui::pos2(center.x, center.y - radius),
+     egui::pos2(center.x + inner, center.y - inner),
+     egui::pos2(center.x + radius, center.y),
+     egui::pos2(center.x + inner, center.y + inner),
+     egui::pos2(center.x, center.y + radius),
+     egui::pos2(center.x - inner, center.y + inner),
+     egui::pos2(center.x - radius, center.y),
+     egui::pos2(center.x - inner, center.y - inner)]
+}
+
+pub(crate) fn draw_ai_spark(painter: &egui::Painter, center: egui::Pos2,
+                            radius: f32, color: egui::Color32) {
+    // 凹四角星拆成八个三角形填充，不依赖凹多边形三角化
+    let points = ai_spark_points(center, radius);
+    for i in 0..8 {
+        painter.add(egui::Shape::convex_polygon(
+            vec![center, points[i], points[(i + 1) % 8]],
+            color, egui::Stroke::NONE));
+    }
+}
+
+/// AI 标志徽章：海军蓝圆角方 + 琥珀四角星 + 右上小星点。
+pub(crate) fn draw_ai_mark(painter: &egui::Painter, rect: egui::Rect) {
+    painter.rect_filled(rect, rect.width() * 0.32, ai_navy());
+    painter.rect_stroke(rect, rect.width() * 0.32,
+        egui::Stroke::new(1.0_f32,
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64, 120)));
+    draw_ai_spark(painter,
+        rect.center() + egui::vec2(-rect.width() * 0.06,
+                                   rect.height() * 0.04),
+        rect.width() * 0.30, ai_accent());
+    draw_ai_spark(painter,
+        rect.center() + egui::vec2(rect.width() * 0.27,
+                                   -rect.height() * 0.27),
+        rect.width() * 0.11, egui::Color32::WHITE);
+}
+
+pub(crate) fn ai_assistant_launcher_size() -> egui::Vec2 {
+    egui::vec2(52.0, 52.0)
+}
+
+/// 悬浮入口：52px 圆形无文字按钮。关闭态四角星、打开态叉号，
+/// 思考中右下小点；悬停/按下只变色不变尺寸，布局不抖。
+pub(crate) fn ai_assistant_launcher(ui: &mut egui::Ui, open: bool,
+                                    thinking: bool, en: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        ai_assistant_launcher_size(), egui::Sense::click());
+    let painter = ui.painter();
+    let center = rect.center();
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    if hovered || pressed {
+        painter.circle_filled(center, 26.0,
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64,
+                if pressed { 52 } else { 30 }));
+    }
+    painter.circle_filled(center + egui::vec2(0.0, 2.0), 24.0,
+        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 52));
+    painter.circle_filled(center, 24.0,
+        if pressed { egui::Color32::from_rgb(9, 20, 48) }
+        else { ai_navy() });
+    painter.circle_stroke(center, 23.5, egui::Stroke::new(1.2_f32,
+        egui::Color32::from_rgba_unmultiplied(255, 179, 64,
+            if hovered || open { 220 } else { 130 })));
+    painter.circle_stroke(center, 19.5, egui::Stroke::new(1.0_f32,
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36)));
+    if open {
+        let stroke = egui::Stroke::new(2.2_f32, egui::Color32::WHITE);
+        painter.line_segment(
+            [center + egui::vec2(-6.0, -6.0),
+             center + egui::vec2(6.0, 6.0)], stroke);
+        painter.line_segment(
+            [center + egui::vec2(6.0, -6.0),
+             center + egui::vec2(-6.0, 6.0)], stroke);
+    } else {
+        draw_ai_spark(painter, center + egui::vec2(-2.0, 1.5),
+            11.5, ai_accent());
+        draw_ai_spark(painter, center + egui::vec2(10.0, -9.0),
+            4.2, egui::Color32::WHITE);
+    }
+    if thinking {
+        let dot = center + egui::vec2(17.0, 17.0);
+        painter.circle_filled(dot, 5.0, ui.visuals().window_fill);
+        painter.circle_filled(dot, 3.4,
+            egui::Color32::from_rgb(48, 209, 88));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if open {
+            if en { "Close AI assistant" } else { "收起 AI 助手" }
+        } else if en { "AI assistant" } else { "AI 助手" })
+        .clicked()
+}
+
+/// 面板关闭图标：30px 圆形命中区 + 叉号，无文字。
+pub(crate) fn ai_close_button(ui: &mut egui::Ui, en: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(30.0, 30.0), egui::Sense::click());
+    let painter = ui.painter();
+    if resp.is_pointer_button_down_on() || resp.hovered() {
+        painter.circle_filled(rect.center(), 14.0,
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64,
+                if resp.is_pointer_button_down_on() { 52 } else { 30 }));
+    }
+    let ink = if resp.hovered() || resp.is_pointer_button_down_on() {
+        ui.visuals().text_color()
+    } else { ui.visuals().weak_text_color() };
+    let stroke = egui::Stroke::new(1.8_f32, ink);
+    painter.line_segment(
+        [rect.center() + egui::vec2(-4.5, -4.5),
+         rect.center() + egui::vec2(4.5, 4.5)], stroke);
+    painter.line_segment(
+        [rect.center() + egui::vec2(4.5, -4.5),
+         rect.center() + egui::vec2(-4.5, 4.5)], stroke);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if en { "Close" } else { "关闭" })
+        .clicked()
+}
+
+/// 发送箭头折线：竖线 + 上箭头，圆形发送按钮内居中。
+pub(crate) fn ai_send_arrow_points(center: egui::Pos2)
+    -> ([egui::Pos2; 2], [egui::Pos2; 3]) {
+    ([egui::pos2(center.x, center.y + 7.0),
+      egui::pos2(center.x, center.y - 6.0)],
+     [egui::pos2(center.x - 5.5, center.y - 1.5),
+      egui::pos2(center.x, center.y - 7.0),
+      egui::pos2(center.x + 5.5, center.y - 1.5)])
+}
+
+/// 发送按钮：40px 圆形上箭头，无文字；可用时海军蓝底琥珀环，
+/// 不可用时弱化，不改变尺寸。
+pub(crate) fn ai_send_button(ui: &mut egui::Ui, enabled: bool,
+                             en: bool) -> bool {
+    let sense = if enabled { egui::Sense::click() }
+        else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(40.0, 40.0), sense);
+    let painter = ui.painter();
+    let center = rect.center();
+    if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
+        painter.circle_filled(center, 20.0,
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64,
+                if resp.is_pointer_button_down_on() { 52 } else { 30 }));
+    }
+    painter.circle_filled(center, 19.0, if enabled { ai_navy() }
+        else { ui.visuals().widgets.inactive.bg_fill });
+    painter.circle_stroke(center, 18.5, egui::Stroke::new(1.1_f32,
+        if enabled {
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64, 190)
+        } else { ui.visuals().widgets.inactive.bg_stroke.color }));
+    let ink = if enabled { egui::Color32::WHITE }
+        else { ui.visuals().weak_text_color() };
+    let (shaft, head) = ai_send_arrow_points(center);
+    let stroke = egui::Stroke::new(2.1_f32, ink);
+    painter.line_segment(shaft, stroke);
+    painter.add(egui::Shape::line(head.to_vec(), stroke));
+    let resp = resp.on_hover_text(if en { "Send" } else { "发送" });
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    } else { false }
+}
+
+/// 启动开关：46x26 胶囊开关，开时海军蓝轨道 + 琥珀旋钮，
+/// 关时弱化轨道；只在 AI 助手配置页签使用。
+pub(crate) fn ai_assistant_switch(ui: &mut egui::Ui, on: bool,
+                                  en: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(46.0, 26.0), egui::Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 13.0, if on { ai_navy() }
+        else { ui.visuals().widgets.inactive.bg_fill });
+    painter.rect_stroke(rect, 13.0, egui::Stroke::new(1.0_f32,
+        if on {
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64, 190)
+        } else { ui.visuals().widgets.inactive.bg_stroke.color }));
+    let knob = egui::pos2(
+        if on { rect.right() - 13.0 } else { rect.left() + 13.0 },
+        rect.center().y);
+    painter.circle_filled(knob, 9.0,
+        if on { ai_accent() } else { ui.visuals().weak_text_color() });
+    if on {
+        draw_ai_spark(painter, knob, 4.6, ai_navy());
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if on {
+            if en { "Disable AI assistant" } else { "关闭 AI 助手" }
+        } else if en { "Enable AI assistant" } else { "启动 AI 助手" })
+        .clicked()
+}
+
+/// 聊天气泡最大宽：面板内容宽的 78%，左右对齐留出呼吸感。
+pub(crate) fn ai_bubble_max_width(content_w: f32) -> f32 {
+    (content_w.max(0.0) * 0.78).max(80.0)
 }
 
 pub(crate) enum FlyoutAction { None, Clicked, DragStarted(egui::Vec2) }
@@ -1551,7 +1825,11 @@ impl eframe::App for App {
                 }
                 ui.separator();
                 ui.menu_button(if en { "File" } else { "文件" }, |ui| {
-                    ui.set_min_width(200.0);
+                    // 文件项最长「另存为...」，100px 足够；
+                    // 200px 时右侧大片空白（「...」是打开对话框
+                    // 的省略号，不是文字被截断）。设置菜单有
+                    // 「深色（跟随系统）」长文案，仍保留 200px。
+                    ui.set_min_width(100.0);
                     if ui.button(if en { "New" } else { "新建" }).clicked() {
                         if self.dirty && !self.pending_new {
                             self.pending_new = true;
@@ -1861,19 +2139,20 @@ impl eframe::App for App {
         egui::SidePanel::right("code").exact_width(right_w).resizable(false).show(ctx, |ui| {
           if self.right_collapsed {
             ui.add_space(6.0);
-            // 窄边竖排按钮：点开恢复右侧栏
-            let btn = egui::Button::new(if en { "O\np\ne\nn" } else { "打\n开\n右\n侧\n栏" })
-                .min_size(egui::vec2(26.0, 150.0));
-            if ui.add(btn).on_hover_text(if en { "Expand panel" } else { "展开右侧栏" }).clicked() {
+            // 窄边只留无文字图标胶囊：点开恢复右侧栏
+            if sidebar_toggle_button(ui, true, en) {
                 self.right_collapsed = false;
             }
           } else {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.heading(if en { "Search blocks" } else { "搜索积木" });
-                if ui.small_button(if en { "Hide" } else { "收起" }).on_hover_text(if en { "Collapse panel" } else { "收缩右侧栏到边栏" }).clicked() {
-                    self.right_collapsed = true;
-                }
+                ui.with_layout(egui::Layout::right_to_left(
+                    egui::Align::Center), |ui| {
+                    if sidebar_toggle_button(ui, false, en) {
+                        self.right_collapsed = true;
+                    }
+                });
             });
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.search_query)
@@ -3057,14 +3336,32 @@ impl eframe::App for App {
                     }
                     blank_rects.push(ui.separator().rect);
                     if self.ext_tab == "ai_config" {
-                        ui.label(egui::RichText::new(if en { "AI settings" } else { "AI 助手配置" }).strong().size(16.0));
-                        if ui.checkbox(&mut self.ai_settings.assistant_on,
-                                       if en { "Enable AI assistant" } else { "启动 AI 助手" }).changed() {
-                            if !self.ai_settings.assistant_on {
-                                self.show_ai_assistant = false;
-                            }
-                            self.save_all_settings();
-                        }
+                        ui.horizontal(|ui| {
+                            let (mark, _) = ui.allocate_exact_size(
+                                egui::vec2(32.0, 32.0),
+                                egui::Sense::hover());
+                            draw_ai_mark(ui.painter(), mark);
+                            ui.label(egui::RichText::new(
+                                if en { "AI settings" }
+                                else { "AI 助手配置" })
+                                .strong().size(16.0));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(
+                                    egui::Align::Center), |ui| {
+                                if ai_assistant_switch(ui,
+                                        self.ai_settings.assistant_on,
+                                        en) {
+                                    self.ai_settings.assistant_on =
+                                        !self.ai_settings.assistant_on;
+                                    if !self.ai_settings.assistant_on {
+                                        self.show_ai_assistant = false;
+                                    }
+                                    self.save_all_settings();
+                                }
+                                ui.label(if en { "AI assistant" }
+                                         else { "AI 助手" });
+                            });
+                        });
                         ui.strong(if en { "AI generate code" } else { "AI 生成代码" });
                         fixed_multiline_input(ui, "ai_blocks_prompt",
                             &mut self.ai_blocks_prompt,
@@ -5128,109 +5425,253 @@ impl eframe::App for App {
             }
         }
 
-        // AI 助手悬浮帮助：右下角按钮 + 聊天面板（类似网页悬浮客服）。
-        // 默认关闭：只在模块面板手动开启后才显示按钮和面板。
+        // AI 助手悬浮层：右下角圆形图标入口 + 圆角聊天面板。
+        // 默认关闭：只在模块面板手动开启后才显示入口和面板。
         if self.ai_settings.assistant_on {
             let screen = ctx.screen_rect();
-            let panel_w = (screen.width() - 36.0).clamp(280.0, 380.0);
-            let chat_h = (screen.height() - 300.0).clamp(200.0, 420.0);
-            // 按钮与面板拆成两个独立 Area：按钮固定尺寸锚定右下角永不位移；
-            // 面板固定高度锚定按钮上方，展开/收起只做平滑上滑，不再因
-            // Area 尺寸变化滞后一帧而弹跳。
+            let panel_w = (screen.width() - 36.0).clamp(300.0, 404.0);
+            let panel_h = (screen.height() - 110.0).clamp(360.0, 620.0);
+            let content_w = panel_w - 28.0;
+            let chat_h = (panel_h - 149.0).max(150.0);
+            // 入口与面板拆成两个独立 Area：入口固定 52px 锚定右下角
+            // 永不位移；面板固定宽高锚定入口上方，展开/收起只做
+            // 平滑上滑，不因内容多少改变外框。
             let anim = ctx.animate_bool(
                 egui::Id::new("ai_assistant_anim"), self.show_ai_assistant);
-            let panel_h = (screen.height() - 110.0).clamp(320.0, 620.0);
             let panel_rect = if self.show_ai_assistant || anim > 0.01 {
                 Some(egui::Area::new(egui::Id::new("ai_assistant_panel"))
                     .order(egui::Order::Foreground)
                     .anchor(egui::Align2::RIGHT_BOTTOM,
-                        egui::vec2(-18.0, -74.0 + (1.0 - anim) * 14.0))
+                        egui::vec2(-18.0, -82.0 + (1.0 - anim) * 14.0))
                     .show(ctx, |ui| {
                         ui.set_width(panel_w);
-                        egui::Frame::window(&ctx.style())
-                            .inner_margin(egui::Margin::same(12.0))
+                        egui::Frame::none()
+                            .fill(ui.visuals().window_fill)
+                            .rounding(18.0)
+                            .stroke(egui::Stroke::new(1.0_f32,
+                                ui.visuals().widgets.inactive
+                                    .bg_stroke.color))
+                            .inner_margin(egui::Margin::same(14.0))
                             .show(ui, |ui| {
-                                ui.set_width(panel_w - 24.0);
-                                egui::ScrollArea::vertical()
-                                    .max_height(panel_h)
-                                    .min_scrolled_height(panel_h)
-                                    .show(ui, |ui| {
-                                ui.set_width(panel_w - 40.0);
-                                { // 聊天框常驻：未配置时快捷/发送禁用并有上方提示
-                                ui.add_space(6.0);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("ai_chat")
-                                    .max_height(chat_h)
-                                    .stick_to_bottom(true)
-                                    .show(ui, |ui| {
-                                        for (is_user, text)
-                                            in self.ai_messages.clone() {
-                                            let fill = if is_user {
-                                                egui::Color32::from_rgba_unmultiplied(
-                                                    10, 132, 255, 42)
-                                            } else {
-                                                ui.visuals().faint_bg_color
-                                            };
-                                            egui::Frame::none()
-                                                .fill(fill)
-                                                .rounding(10.0)
-                                                .inner_margin(
-                                                    egui::Margin::same(8.0))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(
-                                                        panel_w - 56.0);
-                                                    ui.label(
-                                                        egui::RichText::new(
-                                                            if is_user {
-                                                                "我"
-                                                            } else { "AI" })
-                                                        .size(11.0).strong()
-                                                        .color(ui.visuals()
-                                                            .weak_text_color()));
-                                                    ui.label(&text);
-                                                });
-                                            ui.add_space(6.0);
-                                        }
-                                        if self.ai_rx.is_some() {
-                                            ui.label(egui::RichText::new("AI 思考中...")
-                                                .color(ui.visuals().weak_text_color()));
-                                        }
-                                    });
-                                if !self.ai_last_usage.is_empty() {
-                                    ui.label(egui::RichText::new(
-                                        &self.ai_last_usage)
-                                        .size(11.0)
-                                        .color(ui.visuals()
-                                            .weak_text_color()));
-                                }
-                                ui.add_space(6.0);
-                                let resp = fixed_multiline_input(ui,
-                                    "ai_chat_input", &mut self.ai_input, "",
-                                    egui::vec2(AI_CHAT_INPUT_WIDTH,
-                                               AI_PROMPT_INPUT_HEIGHT),
-                                    2, false, false);
-                                let ctrl_enter = resp.has_focus()
-                                    && ui.input(|i| i.modifiers.ctrl
-                                        && i.key_pressed(egui::Key::Enter));
+                                ui.set_width(content_w);
+                                ui.set_min_height(panel_h - 28.0);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                // 标题行：标志 + 名称 + 状态点 + 关闭图标
                                 ui.horizontal(|ui| {
+                                    let (mark, _) =
+                                        ui.allocate_exact_size(
+                                            egui::vec2(32.0, 32.0),
+                                            egui::Sense::hover());
+                                    draw_ai_mark(ui.painter(), mark);
+                                    ui.label(egui::RichText::new(
+                                        if en { "AI assistant" }
+                                        else { "AI 助手" })
+                                        .strong().size(15.0));
+                                    let ready = self.ai_settings
+                                        .validate().is_ok();
+                                    let (dot, _) =
+                                        ui.allocate_exact_size(
+                                            egui::vec2(10.0, 10.0),
+                                            egui::Sense::hover());
+                                    ui.painter().circle_filled(
+                                        dot.center(), 3.6,
+                                        if ready {
+                                            egui::Color32::from_rgb(
+                                                48, 209, 88)
+                                        } else { ai_accent() });
                                     ui.with_layout(
                                         egui::Layout::right_to_left(
                                             egui::Align::Center), |ui| {
-                                        // 聊天发送不依赖模型配置：FAQ/终端输出本地匹配直答，
-                                        // 未命中且未配置时 send_ai_message 会指引配置
-                                        let can_send = self.ai_rx.is_none()
-                                            && !self.ai_input.trim().is_empty();
-                                        if ui.add_enabled(can_send,
-                                                egui::Button::new("发送"))
-                                            .clicked() || (ctrl_enter && can_send) {
-                                            let prompt =
-                                                std::mem::take(&mut self.ai_input);
-                                            self.send_ai_message(prompt);
+                                        if ai_close_button(ui, en) {
+                                            self.show_ai_assistant = false;
                                         }
                                     });
                                 });
-                                }
+                                ui.add_space(10.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("ai_chat")
+                                    .max_height(chat_h)
+                                    .min_scrolled_height(chat_h)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        ui.set_width(content_w - 14.0);
+                                        if self.ai_messages.is_empty()
+                                            && self.ai_rx.is_none() {
+                                            let (empty, _) =
+                                                ui.allocate_exact_size(
+                                                    egui::vec2(
+                                                        content_w - 14.0,
+                                                        chat_h),
+                                                    egui::Sense::hover());
+                                            draw_ai_spark(ui.painter(),
+                                                empty.center()
+                                                    + egui::vec2(-8.0, 4.0),
+                                                26.0,
+                                                egui::Color32::
+                                                    from_rgba_unmultiplied(
+                                                        255, 179, 64, 92));
+                                            draw_ai_spark(ui.painter(),
+                                                empty.center()
+                                                    + egui::vec2(24.0, -22.0),
+                                                10.0,
+                                                egui::Color32::
+                                                    from_rgba_unmultiplied(
+                                                        120, 170, 255, 110));
+                                        }
+                                        for (is_user, text)
+                                            in self.ai_messages.clone() {
+                                            let layout = if is_user {
+                                                egui::Layout::right_to_left(
+                                                    egui::Align::TOP)
+                                            } else {
+                                                egui::Layout::left_to_right(
+                                                    egui::Align::TOP)
+                                            };
+                                            // 短消息气泡按最长行收窄，
+                                            // 长消息封顶 78% 后换行
+                                            let longest = text.lines()
+                                                .map(|line| line.chars()
+                                                    .map(|c| if (c as u32) > 127 {
+                                                        15.0
+                                                    } else { 8.0 })
+                                                    .sum::<f32>())
+                                                .fold(0.0_f32, f32::max);
+                                            let bubble_w = longest
+                                                .min(ai_bubble_max_width(
+                                                    content_w - 14.0))
+                                                .max(24.0);
+                                            ui.with_layout(layout, |ui| {
+                                                let fill = if is_user {
+                                                    ai_navy()
+                                                } else {
+                                                    ui.visuals()
+                                                        .faint_bg_color
+                                                };
+                                                egui::Frame::none()
+                                                    .fill(fill)
+                                                    .rounding(14.0)
+                                                    .inner_margin(
+                                                        egui::Margin {
+                                                            left: 12.0,
+                                                            right: 12.0,
+                                                            top: 9.0,
+                                                            bottom: 9.0,
+                                                        })
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(bubble_w);
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                &text)
+                                                            .color(
+                                                                if is_user {
+                                                                    egui::Color32::WHITE
+                                                                } else {
+                                                                    ui.visuals()
+                                                                        .text_color()
+                                                                }));
+                                                    });
+                                            });
+                                            ui.add_space(8.0);
+                                        }
+                                        if self.ai_rx.is_some() {
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(
+                                                    egui::Align::TOP), |ui| {
+                                                egui::Frame::none()
+                                                    .fill(ui.visuals()
+                                                        .faint_bg_color)
+                                                    .rounding(14.0)
+                                                    .inner_margin(
+                                                        egui::Margin {
+                                                            left: 12.0,
+                                                            right: 12.0,
+                                                            top: 10.0,
+                                                            bottom: 10.0,
+                                                        })
+                                                    .show(ui, |ui| {
+                                                        let (dots, _) = ui
+                                                            .allocate_exact_size(
+                                                                egui::vec2(
+                                                                    34.0,
+                                                                    10.0),
+                                                                egui::Sense::hover());
+                                                        let time = ui.ctx()
+                                                            .input(|i| i.time);
+                                                        for i in 0..3 {
+                                                            let phase =
+                                                                ((time * 2.4)
+                                                                    + i as f64
+                                                                        * 0.33)
+                                                                    .fract();
+                                                            let alpha =
+                                                                (70.0 + phase
+                                                                    * 150.0)
+                                                                    as u8;
+                                                            ui.painter()
+                                                                .circle_filled(
+                                                                    dots.left_center()
+                                                                        + egui::vec2(
+                                                                            5.0 + i as f32 * 12.0,
+                                                                            0.0),
+                                                                    3.2,
+                                                                    egui::Color32::
+                                                                        from_rgba_unmultiplied(
+                                                                            255, 179, 64,
+                                                                            alpha));
+                                                        }
+                                                    });
+                                            });
+                                        }
                                     });
+                                if self.ai_last_usage.is_empty() {
+                                    ui.add_space(15.0);
+                                } else {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(
+                                            egui::Align::Center), |ui| {
+                                        ui.label(egui::RichText::new(
+                                            &self.ai_last_usage)
+                                            .size(11.0)
+                                            .color(ui.visuals()
+                                                .weak_text_color()));
+                                    });
+                                }
+                                ui.add_space(8.0);
+                                // 输入区：固定高输入框 + 圆形发送图标，
+                                // 面板够宽时输入框保持 320px 固定长
+                                let mut send_clicked = false;
+                                let mut ctrl_enter = false;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let resp = fixed_multiline_input(ui,
+                                        "ai_chat_input", &mut self.ai_input,
+                                        if en { "Ask anything" }
+                                        else { "问点什么" },
+                                        egui::vec2(
+                                            (content_w - 48.0)
+                                                .min(AI_CHAT_INPUT_WIDTH),
+                                            AI_PROMPT_INPUT_HEIGHT),
+                                        2, false, false);
+                                    ctrl_enter = resp.has_focus()
+                                        && ui.input(|i| i.modifiers.ctrl
+                                            && i.key_pressed(
+                                                egui::Key::Enter));
+                                    ui.vertical(|ui| {
+                                        ui.add_space(8.0);
+                                        let can_send = self.ai_rx.is_none()
+                                            && !self.ai_input.trim()
+                                                .is_empty();
+                                        send_clicked = ai_send_button(
+                                            ui, can_send, en);
+                                    });
+                                });
+                                let can_send = self.ai_rx.is_none()
+                                    && !self.ai_input.trim().is_empty();
+                                if can_send && (send_clicked || ctrl_enter) {
+                                    let prompt =
+                                        std::mem::take(&mut self.ai_input);
+                                    self.send_ai_message(prompt);
+                                }
                             });
                     }).response.rect)
             } else { None };
@@ -5238,12 +5679,8 @@ impl eframe::App for App {
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -18.0))
                 .show(ctx, |ui| {
-                    let label = if self.show_ai_assistant {
-                        "收起助手"
-                    } else { "AI 助手" };
-                    if ui.add_sized([104.0, 46.0],
-                            egui::Button::new(label).rounding(23.0))
-                        .clicked() {
+                    if ai_assistant_launcher(ui, self.show_ai_assistant,
+                                             self.ai_rx.is_some(), en) {
                         self.show_ai_assistant = !self.show_ai_assistant;
                     }
                 });

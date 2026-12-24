@@ -2661,3 +2661,47 @@
         }
         assert!(Block::text_w("random") + 10.0 >= 62.0);
     }
+
+    #[test]
+    fn sidebar_toggle_icon_no_text_direction() {
+        // 收起态竖胶囊、展开态横胶囊，都不放文字；
+        // 收起时箭头朝左（展开方向），展开时朝右（收起方向）
+        assert_eq!(sidebar_toggle_size(true), egui::vec2(26.0, 44.0));
+        assert_eq!(sidebar_toggle_size(false), egui::vec2(34.0, 28.0));
+        let c = egui::pos2(100.0, 50.0);
+        let open = sidebar_chevron_points(c, true);
+        assert!(open[1].x < open[0].x && open[1].x < open[2].x,
+            "收起态箭头应朝左");
+        let close = sidebar_chevron_points(c, false);
+        assert!(close[1].x > close[0].x && close[1].x > close[2].x,
+            "展开态箭头应朝右");
+        // 箭头上下对称、落在面板图标主区内不压右侧分区
+        assert_eq!(open[0].y + open[2].y, 2.0 * c.y);
+        assert!(close[1].x - c.x <= 2.8);
+    }
+
+    #[test]
+    fn ai_assistant_design_reset_icon_geometry() {
+        // 入口固定圆形命中区，不再是文字胶囊；开/关同尺寸不抖
+        assert_eq!(ai_assistant_launcher_size(), egui::vec2(52.0, 52.0));
+        // 四角星上下左右对称、尖点在半径上、凹点明显内收
+        let c = egui::pos2(100.0, 80.0);
+        let p = ai_spark_points(c, 12.0);
+        assert_eq!(p[0], egui::pos2(100.0, 68.0));
+        assert_eq!(p[2], egui::pos2(112.0, 80.0));
+        assert_eq!(p[4], egui::pos2(100.0, 92.0));
+        assert_eq!(p[6], egui::pos2(88.0, 80.0));
+        assert!(p[1].x - c.x < 4.0 && c.y - p[1].y < 4.0);
+        assert_eq!(p[0].x + p[4].x, 2.0 * c.x);
+        assert_eq!(p[2].y + p[6].y, 2.0 * c.y);
+        // 发送箭头居中朝上，左右对称
+        let (shaft, head) = ai_send_arrow_points(c);
+        assert_eq!(shaft[0].x, c.x);
+        assert_eq!(shaft[1].x, c.x);
+        assert!(head[1].y < head[0].y && head[1].y < head[2].y);
+        assert_eq!(head[0].x + head[2].x, 2.0 * c.x);
+        // 气泡最宽 78%，小面板也有下限不挤成一条
+        assert!((ai_bubble_max_width(362.0) - 282.36).abs() < 0.01);
+        assert_eq!(ai_bubble_max_width(50.0), 80.0);
+        assert_eq!(ai_bubble_max_width(-10.0), 80.0);
+    }
