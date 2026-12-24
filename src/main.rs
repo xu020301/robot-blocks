@@ -1,4 +1,4 @@
-//! RobotBlocks 全 Rust 原生版 v0.71
+//! RobotBlocks 全 Rust 原生版 v0.72
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 
@@ -1899,7 +1899,7 @@ fn all_extensions() -> Vec<Extension> {
 
 /// 扩展积木注册表：kind -> 定义（含所属扩展 id）。
 /// Block 的形状/代码生成/试运行都查这里，动态注册后立即生效，
-/// 无需重启（AI 生成扩展确认导入即走这里）。
+/// 无需重启（已保存自定义扩展启动恢复即走这里）。
 fn ext_registry()
     -> &'static std::sync::RwLock<HashMap<String, ExtensionBlock>> {
     use std::sync::{OnceLock, RwLock};
@@ -2172,6 +2172,7 @@ fn validate_ai_extension(mut ext: Extension,
 
 /// 从 AI 回复里提取 Extension JSON 并校验：容忍 markdown 代码围栏
 /// 与 JSON 前后说明文字，解析/校验失败把真实原因带出来。
+#[allow(dead_code)] // 保留给已保存自定义扩展的校验/导入
 fn parse_ai_extension(text: &str, existing: &[Extension])
                       -> Result<Extension, String> {
     let start = text.find('{')
@@ -2184,41 +2185,6 @@ fn parse_ai_extension(text: &str, existing: &[Extension])
     let ext: Extension = serde_json::from_str(&text[start..=end])
         .map_err(|e| format!("AI 生成的 JSON 解析失败：{e}"))?;
     validate_ai_extension(ext, existing)
-}
-
-/// AI 生成扩展的提示词：只输出 Extension JSON，结构/约束写全，
-/// 已有 id/kind 列出防重名。单参数槽、代码模板 {param}、
-/// 表达式须 sim 模拟值（试运行明说模拟，非真机数据）。
-fn ai_extension_messages(prompt: &str, existing: &[Extension])
-                         -> Vec<(String, String)> {
-    let ids: Vec<&str> = existing.iter().map(|e| e.id.as_str()).collect();
-    let kinds: Vec<&str> = existing.iter()
-        .flat_map(|e| e.sections.iter()
-            .flat_map(|sec| sec.blocks.iter().map(|b| b.kind.as_str())))
-        .collect();
-    let system = format!(
-        "你是 RobotBlocks 图形化编程软件的扩展生成器。\
-         根据用户描述生成一个开发板/硬件扩展的积木定义。\
-         只输出一个 JSON 对象，不要 markdown 围栏，不要任何解释。\
-         结构：{{\"id\":\"ai_xxx\",\"name\":\"中文名\",\"description\":\"一句话介绍\",\
-         \"category\":\"AI生成\",\"icon\":\"单字\",\"tags\":\"搜索词\",\
-         \"available\":true,\"colour\":[R,G,B],\"sections\":[{{\"title\":\"分节名\",\
-         \"blocks\":[{{\"kind\":\"ext_xxx\",\"label\":\"中文标签 参数名\",\
-         \"default_value\":\"\",\"has_param\":true,\"expr\":false,\
-         \"bool_expr\":false,\"code\":\"device.method({{param}})\",\
-         \"sim\":null,\"param_text\":false}}]}}]}}。\
-         约束：id 小写字母开头、只含小写字母数字下划线；\
-         每块 kind 必须 ext_ 前缀且全局唯一；积木总数 4-16 个；\
-         每块只有一个参数槽，has_param=true 时 code 必须含 {{param}} 占位，\
-         无参数时 has_param=false 且 code 不含占位；\
-         传感器读数用 expr=true、has_param=false、sim 给模拟数值；\
-         布尔判断用 expr=true、bool_expr=true、sim 给 0 或 1；\
-         文本参数 param_text=true；label 用适合小学生的中文；\
-         code 是单行 Python 风格驱动调用。\
-         已有扩展 id（不可重名）：{}。已有积木 kind（不可重名）：{}。",
-        ids.join("、"), kinds.join("、"));
-    vec![("system".into(), system),
-         ("user".into(), prompt.trim().to_string())]
 }
 
 // ----- 代码反向生成积木（基础版，真解析） -----
@@ -2970,7 +2936,7 @@ fn parse_python_to_blocks(code: &str)
     }
 }
 
-/// AI 生成积木：从回复提取 Python（容忍 ```python 围栏与围栏外说明文字）
+/// AI 生成代码：从回复提取 Python（容忍 ```python 围栏与围栏外说明文字）
 fn extract_python_code(text: &str) -> String {
     let t = text.trim();
     if let Some(start) = t.find("```") {
@@ -2995,7 +2961,7 @@ fn count_blocks_recursive(block: &Block) -> usize {
         .map(count_blocks_recursive).sum::<usize>()
 }
 
-/// AI 生成积木提示词：只许输出反向解析器支持的受限 Python 子集，
+/// AI 生成代码提示词：只许输出反向解析器支持的受限 Python 子集，
 /// 生成后走 parse_python_to_blocks 真解析，超范围整段拒绝报行号。
 fn ai_blocks_messages(prompt: &str, context: &str)
     -> Vec<(String, String)> {
@@ -4797,7 +4763,7 @@ const FAQ: &[Faq] = &[
         answer: "开发板在分类栏底部的模块面板里导入，目前 OpenMV/K230/ESP32 等还是「未开通」，只能看不能装。已开通的功能扩展导入后，功能列表会新增分类，试运行是模拟值。" },
     Faq { title: "模块面板", core: &["模块面板", "扩展面板"],
         keys: &["打开", "在哪", "芯片"],
-        answer: "点分类栏最底部的芯片图标打开模块面板，里面有模块列表、AI 生成扩展、AI 助手配置、代码反向生成四个页签，面板可以拖动和缩放。" },
+        answer: "点分类栏最底部的芯片图标打开模块面板，里面有模块列表、AI 助手配置、代码反向生成三个页签，面板可以拖动和缩放。AI 生成代码输入在右侧终端区。" },
     Faq { title: "AI 模型配置", core: &["模型配置", "配置ai", "配置模型", "连通测试", "闪电", "api key", "apikey"],
         keys: &["ai", "模型", "连接", "测试"],
         answer: "模块面板「AI 助手配置」页签：选服务商→拉取模型列表（或手填）→勾选启用→选默认模型。模型行尾的小闪电可以单独测这个模型通不通，显示延迟或失败原因。助教推荐非推理的免费模型。" },
@@ -4807,9 +4773,9 @@ const FAQ: &[Faq] = &[
     Faq { title: "SOUL 人格", core: &["soul", "人格"],
         keys: &["ai", "助教", "语气"],
         answer: "SOUL 是 AI 助教的人格说明，在模块面板「AI 助手配置」里可以改、单独保存，也能打开/导出 SOUL.md 文件，改乱了可以重置为默认。" },
-    Faq { title: "AI 生成积木", core: &["生成积木模式", "ai生成积木", "描述生成"],
+    Faq { title: "AI 生成代码", core: &["生成代码模式", "ai生成代码", "生成积木模式", "描述生成"],
         keys: &["ai", "生成", "程序"],
-        answer: "点悬浮助手里的「生成积木」开关，下方描述需求发送，AI 生成代码并解析成积木，到模块面板预览确认后才导入。也可以在模块面板「代码反向生成」页签里用。" },
+        answer: "AI 生成代码在右侧终端区：描述需求点生成，代码会自动写入模块面板代码反向框并打开该页签，检查修改后点「解析并生成积木」。悬浮 AI 助手不生成代码，只识别终端输出并匹配常见问题。" },
     Faq { title: "代码反向生成", core: &["反向生成", "代码变积木", "粘贴代码"],
         keys: &["python", "解析"],
         answer: "模块面板「代码反向生成」页签粘贴 Python 代码，点解析就生成积木链。支持基础语法（print/赋值/if/for/while/def 等），超出范围会报行号、整段不生成，改掉那行再试。" },
@@ -4915,17 +4881,8 @@ const FAQ: &[Faq] = &[
 ];
 
 /// 本地 FAQ 匹配：核心词命中才算，辅助词加分；涉及当前程序/
-/// 选中积木/查错/生成程序的提问不拦截，交给 AI 带上下文回答。
-fn match_faq(prompt: &str) -> Option<&'static Faq> {
-    let q: String = prompt.trim().to_lowercase().chars()
-        .filter(|c| !c.is_whitespace()
-            && !"，。？！、；：,.?!;:\"'「」《》".contains(*c))
-        .collect();
-    if q.is_empty() { return None; }
-    const CONTEXT_ONLY: &[&str] = &["当前", "选中", "这块", "这个积木",
-        "我的程序", "我的积木", "帮我查错", "帮我看", "解释我",
-        "帮我做", "帮我写", "做一个程序", "写一个程序", "生成一个"];
-    if CONTEXT_ONLY.iter().any(|k| q.contains(k)) { return None; }
+/// 选中积木/查错/生成程序的提问不拦截，交给终端输出识别/AI。
+fn faq_score_match(q: &str) -> Option<&'static Faq> {
     let mut best: Option<(&Faq, usize)> = None;
     for faq in FAQ {
         let core_hits = faq.core.iter().filter(|k| q.contains(*k)).count();
@@ -4937,6 +4894,42 @@ fn match_faq(prompt: &str) -> Option<&'static Faq> {
         }
     }
     best.map(|(faq, _)| faq)
+}
+
+fn normalize_faq_text(text: &str) -> String {
+    text.trim().to_lowercase().chars()
+        .filter(|c| !c.is_whitespace()
+            && !"，。？！、；：,.?!;:\"'「」《》".contains(*c))
+        .collect()
+}
+
+fn match_faq(prompt: &str) -> Option<&'static Faq> {
+    let q = normalize_faq_text(prompt);
+    if q.is_empty() { return None; }
+    const CONTEXT_ONLY: &[&str] = &["当前", "选中", "这块", "这个积木",
+        "我的程序", "我的积木", "帮我查错", "帮我看", "解释我",
+        "帮我做", "帮我写", "做一个程序", "写一个程序", "生成一个"];
+    if CONTEXT_ONLY.iter().any(|k| q.contains(k)) { return None; }
+    faq_score_match(&q)
+}
+
+/// 悬浮助手只识别终端输出：用户问输出/报错/结果时，
+/// 先拿最近终端输出去 FAQ 库里匹配对应条目（如空值/死循环），
+/// 命中本地直答；未命中才把终端输出（不带积木代码）发给 AI 得出结果。
+fn match_faq_terminal(prompt: &str, output: &[String])
+    -> Option<&'static Faq> {
+    const ASK_TERMINAL: &[&str] = &["终端", "输出", "报错", "错误",
+        "结果", "看看", "分析", "什么意思", "为什么", "怎么回事",
+        "没反应", "不动", "试运行", "运行"];
+    if !ASK_TERMINAL.iter().any(|k| prompt.contains(k)) {
+        return None;
+    }
+    let recent = output.iter().rev().take(12)
+        .collect::<Vec<_>>().into_iter().rev()
+        .map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
+    let q = normalize_faq_text(&recent);
+    if q.is_empty() { return None; }
+    faq_score_match(&q)
 }
 
 /// token 粗估：中文约 1 字 1 token，ASCII 约 4 字 1 token。
@@ -5615,6 +5608,10 @@ struct App {
     var_msg: String,
     theme_manual: bool,
     copy_msg: String,
+    show_code_panel: bool,   // 代码预览独立展开面板
+    show_output_panel: bool, // 输出独立展开面板
+    code_panel_rect: Option<egui::Rect>,
+    output_panel_rect: Option<egui::Rect>,
     modules: Vec<String>,
     new_module_input: String,
     module_msg: String,
@@ -5671,24 +5668,16 @@ struct App {
     ext_filter: String,
     favorite_extensions: Vec<String>,
     recent_extensions: Vec<String>,
-    ext_tab: String,              // modules 模块面板 / ai AI生成 / code 代码反向
-    ai_ext_prompt: String,
-    ai_ext_preview: String,
-    ai_ext_msg: String,
-    ai_ext_rx: Option<std::sync::mpsc::Receiver<Result<AiReply, String>>>,
-    ai_ext_input_tokens: usize, // 本次扩展生成发送估算（用量展示）
-    custom_extensions: Vec<Extension>, // AI 生成导入（持久化 settings）
+    ext_tab: String,              // modules 模块面板 / ai_config AI配置 / code 代码反向
+    custom_extensions: Vec<Extension>, // 已保存自定义扩展（持久化 settings，启动恢复）
     code_reverse_input: String,
     code_reverse_msg: String,
-    // AI 生成积木：描述 -> 受限 Python -> 反向解析预览 -> 确认导入
+    // AI 生成代码：描述 -> 受限 Python -> 自动写入代码反向输入框 -> 解析生成积木
     ai_blocks_prompt: String,
-    ai_blocks_preview: String, // AI 生成的 Python（可编辑，导入时重新解析）
     ai_blocks_msg: String,
     ai_blocks_rx: Option<std::sync::mpsc::Receiver<Result<AiReply, String>>>,
     ai_blocks_pending_cache_key: Option<String>,
     ai_blocks_input_tokens: usize,
-    ai_blocks_from_chat: bool, // 本次生成来自聊天（结果回聊天框）
-    ai_blocks_mode: bool,      // 聊天「生成积木」模式开关
     update_status: String,
     update_rx: Option<std::sync::mpsc::Receiver<String>>,
     show_ai_assistant: bool,       // 右下角悬浮 AI 助手面板
@@ -5750,7 +5739,7 @@ impl Default for App {
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
         }
-        let mut output0 = vec!["RobotBlocks v0.71 就绪".to_string()];
+        let mut output0 = vec!["RobotBlocks v0.72 就绪".to_string()];
         if !restored_msg.is_empty() { output0.push(restored_msg); }
         let mut app = Self { cats: categories(), selected_cat: None, canvas: canvas0,
                output: output0, dark: false,
@@ -5765,6 +5754,8 @@ impl Default for App {
                press_springs: HashMap::new(), trash_spring: Spring::new(1.0),
                variables: variables0, new_var_input: String::new(),
                var_msg: String::new(), theme_manual: false, copy_msg: String::new(),
+               show_code_panel: false, show_output_panel: false,
+               code_panel_rect: None, output_panel_rect: None,
                modules: modules0, new_module_input: String::new(),
                module_msg: String::new(), flyout_drag: None, canvas_rect: None,
                detach_drag: None, detach_grab: egui::Vec2::ZERO, context_menu: None, context_menu_just_opened: false, context_menu_pre: None,
@@ -5793,16 +5784,12 @@ impl Default for App {
                favorite_extensions: favorite_ext0,
                recent_extensions: recent_ext0,
                ext_tab: "modules".into(),
-               ai_ext_prompt: String::new(), ai_ext_preview: String::new(),
-               ai_ext_msg: String::new(), ai_ext_rx: None, ai_ext_input_tokens: 0,
                custom_extensions: custom_ext0,
                code_reverse_input: String::new(),
                code_reverse_msg: String::new(),
                ai_blocks_prompt: String::new(),
-               ai_blocks_preview: String::new(),
                ai_blocks_msg: String::new(), ai_blocks_rx: None,
                ai_blocks_pending_cache_key: None, ai_blocks_input_tokens: 0,
-               ai_blocks_from_chat: false, ai_blocks_mode: false,
                update_status: String::new(),
                update_rx: None,
                show_ai_assistant: false,
@@ -5897,6 +5884,19 @@ impl App {
             if enabled.is_empty() { "无".into() }
                 else { enabled.join("、") },
             selected)
+    }
+    /// 悬浮助手专用上下文：只带最近终端输出，不带积木/代码/选中链。
+    fn ai_terminal_context(&self, reasoning: bool) -> String {
+        let (out_max, out_lines) =
+            if reasoning { (400, 8) } else { (1000, 12) };
+        let recent = self.output.iter().rev().take(out_lines)
+            .collect::<Vec<_>>().into_iter().rev()
+            .map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
+        if recent.is_empty() {
+            "终端输出：（暂无输出）".into()
+        } else {
+            format!("终端输出：\n{}", truncate_chars(&recent, out_max))
+        }
     }
     /// AI 助手整体配置（模块面板「AI 助手配置」页签）：
     /// 服务商 / Base URL / API Key / 模型拉取与筛选 / 默认模型 /
@@ -6453,9 +6453,10 @@ impl App {
             // 启动开关关闭时悬浮助手不显示，正常到不了这里
             return;
         }
-        // 常见问题先本地匹配：命中直接答、0 token，未配置模型也能答；
-        // 未命中再走 AI（涉及当前程序的问题 match_faq 不拦截）
-        if let Some(faq) = match_faq(&prompt) {
+        // 常见问题先本地匹配：先按提问、再按终端输出匹配 FAQ 库，
+        // 命中直接答、0 token，未配置模型也能答；未命中再走 AI
+        if let Some(faq) = match_faq(&prompt)
+            .or_else(|| match_faq_terminal(&prompt, &self.output)) {
             self.ai_messages.push((true, prompt));
             self.ai_messages.push((false,
                 format!("【常见问题 · {}】\n{}", faq.title, faq.answer)));
@@ -6480,15 +6481,11 @@ impl App {
                 return;
             }
         };
-        // 省 token：上下文按需分级（简单问题不带代码、概念问题轻量、
-        // 涉及当前程序才全量）；推理模型在此基础上再减量
+        // 悬浮助手只识别终端输出：上下文只带最近终端输出，
+        // 不带积木代码/选中链；生成代码只在模块面板代码反向页
         let reasoning = model_is_reasoning(&model);
         let level = classify_ai_context(&prompt, !self.canvas.is_empty());
-        let context = match level {
-            AiContextLevel::None => String::new(),
-            AiContextLevel::Light => self.ai_context_light(),
-            AiContextLevel::Full => self.ai_context(reasoning),
-        };
+        let context = self.ai_terminal_context(reasoning);
         // 缓存：相同问题 + 同模型 + 同上下文直接复用，0 token 不发请求
         let cache_key = ai_cache_key(&model, &prompt, &context);
         if let Some(cached) = self.ai_answer_cache.get(&cache_key).cloned() {
@@ -6520,9 +6517,8 @@ impl App {
         let soul = compact_soul(&soul_raw,
             reasoning || level == AiContextLevel::None);
         let mut system = soul;
-        if !context.is_empty() {
-            system.push_str(&format!("\n\n当前程序上下文：\n{context}"));
-        }
+        system.push_str(&format!(
+            "\n\n只根据下面终端输出得出结果或对应常见问题，不要生成代码：\n{context}"));
         if !summary.is_empty() {
             system.push_str(&format!("\n\n更早对话摘要：{summary}"));
         }
@@ -6537,38 +6533,9 @@ impl App {
             let _ = tx.send(ai_chat(provider, model, messages, max_tokens));
         });
     }
-    /// AI 生成扩展：用用户已配置模型真请求生成 Extension JSON，
-    /// 后台线程不卡 UI；未配置/空描述如实报错，不假装生成。
-    fn start_ai_extension_generation(&mut self) {
-        if self.ai_ext_rx.is_some() { return; }
-        let prompt = self.ai_ext_prompt.trim().to_string();
-        if prompt.is_empty() {
-            self.ai_ext_msg = "错误：先描述想要的开发板/硬件功能".into();
-            return;
-        }
-        let (provider, model) = match self.ai_settings.active() {
-            Ok(active) => active,
-            Err(e) => {
-                self.ai_ext_msg = format!(
-                    "错误：AI 模型未配置（{e}）。请先在模块面板「AI 助手配置」页签选服务商、拉取/手填模型、勾选启用并选默认模型。");
-                return;
-            }
-        };
-        let messages = ai_extension_messages(&prompt, &self.extensions);
-        self.ai_ext_input_tokens = estimate_messages_tokens(&messages);
-        let max_tokens = ai_generation_max_tokens(&model, &prompt, 1600, 2600);
-        self.ai_ext_msg = format!(
-            "正在用 {} / {} 生成扩展…", provider.name, model);
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.ai_ext_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(ai_chat(provider, model, messages, max_tokens));
-        });
-    }
-    /// AI 生成积木：描述需求 -> AI 生成受限 Python -> 反向解析预览。
-    /// 聊天与模块面板共用；未配置/空描述如实报错，不假装生成。
-    fn start_ai_blocks_generation(&mut self, prompt: String,
-                                  from_chat: bool) {
+    /// AI 生成代码：输入框在右侧终端区，描述需求 -> AI 生成
+    /// 受限 Python -> 写入代码反向输入框。未配置/空描述如实报错。
+    fn start_ai_blocks_generation(&mut self, prompt: String) {
         if self.ai_blocks_rx.is_some() { return; }
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() {
@@ -6580,18 +6547,9 @@ impl App {
             Err(e) => {
                 self.ai_blocks_msg = format!(
                     "错误：AI 模型未配置（{e}）。请先在模块面板「AI 助手配置」页签选服务商、拉取/手填模型、勾选启用并选默认模型。");
-                if from_chat {
-                    self.ai_messages.push((false, self.ai_blocks_msg.clone()));
-                    self.show_extension_manager = true;
-                    self.ext_tab = "ai_config".into();
-                }
                 return;
             }
         };
-        if from_chat {
-            self.ai_messages.push((true, format!("生成积木：{prompt}")));
-        }
-        self.ai_blocks_from_chat = from_chat;
         // 省 token：默认生成新链不带现有代码；明确说修改/接着现有程序才带
         let wants_existing = ["修改", "现有", "当前程序", "接着", "在上面",
             "原来的", "改一下"].iter().any(|k| prompt.contains(k));
@@ -6602,7 +6560,7 @@ impl App {
         };
         // 缓存：同描述同模型同上下文复用上次生成的代码，0 token
         let cache_key = ai_cache_key(&model,
-            &format!("生成积木：{prompt}"), &context);
+            &format!("生成代码：{prompt}"), &context);
         if let Some(cached) =
                 self.ai_answer_cache.get(&cache_key).cloned() {
             self.ai_last_usage =
@@ -6616,7 +6574,7 @@ impl App {
         self.ai_blocks_pending_cache_key = Some(cache_key);
         let max_tokens = ai_generation_max_tokens(&model, &prompt, 700, 1600);
         self.ai_blocks_msg = format!(
-            "正在用 {} / {} 生成受限 Python 并解析成积木…",
+            "正在用 {} / {} 生成代码…",
             provider.name, model);
         let (tx, rx) = std::sync::mpsc::channel();
         self.ai_blocks_rx = Some(rx);
@@ -6624,103 +6582,29 @@ impl App {
             let _ = tx.send(ai_chat(provider, model, messages, max_tokens));
         });
     }
-    /// AI 生成积木结果落地：提取代码真解析，预览确认才导入；
-    /// 解析失败报行号，预览保留可手改。缓存命中与真请求共用。
+    /// AI 生成代码结果落地：提取代码写入反向输入框并真解析校验；
+    /// 解析失败报行号，代码框里可手改。缓存命中与真请求共用。
     fn apply_ai_blocks_answer(&mut self, answer: &str, usage_note: &str) {
-        self.ai_blocks_preview = extract_python_code(answer);
-        match parse_python_to_blocks(&self.ai_blocks_preview) {
+        // 生成的代码自动写入可粘贴的代码反向输入框，可直接改再解析
+        self.code_reverse_input = extract_python_code(answer);
+        self.code_reverse_msg.clear();
+        match parse_python_to_blocks(&self.code_reverse_input) {
             Ok((chain, vars, modules)) => {
                 self.ai_blocks_msg = format!(
-                    "AI 已生成并解析通过：{} 块积木（新变量 {} 个、新模块 {} 个）。检查预览代码无误后点「确认导入积木」；也可改预览，导入时重新解析。{usage_note}",
+                    "AI 已生成代码并自动写入代码反向框，解析通过：{} 块积木（新变量 {} 个、新模块 {} 个）。检查或修改代码后点「解析并生成积木」。{usage_note}",
                     count_blocks_recursive(&chain),
                     vars.len(), modules.len());
             }
             Err(e) => {
                 self.ai_blocks_msg = format!(
-                    "错误：AI 生成代码解析失败，{e}。可改预览代码后点「确认导入积木」，或重新生成。{usage_note}");
+                    "错误：AI 生成代码已写入代码反向框，但解析失败，{e}。可直接改代码框后点「解析并生成积木」，或重新生成。{usage_note}");
             }
-        }
-        if self.ai_blocks_from_chat {
-            self.ai_messages.push((false, format!(
-                "{}\n\n```python\n{}\n```",
-                self.ai_blocks_msg, self.ai_blocks_preview)));
-            // 聊天里生成也到面板预览确认，避免误导入
-            self.show_extension_manager = true;
-            self.ext_tab = "code".into();
         }
         self.output.push(self.ai_blocks_msg.clone());
-    }
-    /// 确认导入 AI 预览代码：重新真解析（预览可手改），成功才上画布，
-    /// 失败报行号且不生成半截链。撤销可用。
-    fn import_ai_blocks_preview(&mut self) {
-        match parse_python_to_blocks(&self.ai_blocks_preview.clone()) {
-            Ok((mut chain, new_vars, new_modules)) => {
-                let count = count_blocks_recursive(&chain);
-                self.snapshot();
-                let (x, y) = self.spawn_pos();
-                chain.x = x;
-                chain.y = y;
-                for v in &new_vars {
-                    if !self.variables.contains(v) {
-                        self.variables.push(v.clone());
-                    }
-                }
-                for m in &new_modules {
-                    if !self.modules.contains(m) {
-                        self.modules.push(m.clone());
-                    }
-                }
-                let has_hat = self.canvas.iter().any(|b| b.is_hat());
-                self.canvas.push(chain);
-                self.selected = Some(self.canvas.len() - 1);
-                self.code_reverse_input = self.ai_blocks_preview.clone();
-                self.ai_blocks_preview.clear();
-                self.ai_blocks_msg = format!(
-                    "已导入 AI 生成积木链（{count} 块，新变量 {} 个、新模块 {} 个）{}",
-                    new_vars.len(), new_modules.len(),
-                    if has_hat {
-                        "；画布已有程序开始帽子，试运行只跑帽子链，请把新链拼到帽子下方"
-                    } else { "" });
-                self.output.push(self.ai_blocks_msg.clone());
-                if self.ai_blocks_from_chat {
-                    self.ai_messages.push((false, self.ai_blocks_msg.clone()));
-                }
-                self.show_extension_manager = false;
-            }
-            Err(e) => {
-                self.ai_blocks_msg = format!(
-                    "错误：AI 生成代码解析失败，{e}。可改预览代码后重新确认导入，或重新生成。");
-                self.output.push(self.ai_blocks_msg.clone());
-                if self.ai_blocks_from_chat {
-                    self.ai_messages.push((false, self.ai_blocks_msg.clone()));
-                }
-            }
-        }
-    }
-    /// 确认导入预览里的扩展 JSON：重新校验后动态注册、持久化并启用，
-    /// 功能列表立即新增分类，无需重启。校验失败真报错不导入。
-    fn import_ai_extension_preview(&mut self) {
-        match parse_ai_extension(&self.ai_ext_preview, &self.extensions) {
-            Ok(ext) => {
-                let name = ext.name.clone();
-                let count = ext.block_count();
-                let id = ext.id.clone();
-                register_extension(&ext);
-                self.custom_extensions.retain(|e| e.id != id);
-                self.custom_extensions.push(ext.clone());
-                self.extensions.retain(|e| e.id != id);
-                self.extensions.push(ext);
-                self.ai_ext_msg = format!(
-                    "已导入并启用扩展「{name}」（{count} 个积木），                     功能列表已新增分类；试运行传感器值为模拟值，非真机数据。");
-                self.output.push(self.ai_ext_msg.clone());
-                // set_extension_enabled 内部保存 settings（含自定义扩展）
-                self.set_extension_enabled(&id, true);
-            }
-            Err(e) => {
-                self.ai_ext_msg = format!("错误：导入失败，{e}");
-                self.output.push(self.ai_ext_msg.clone());
-            }
-        }
+        // 输入在终端区、代码框在模块面板：生成后自动打开代码反向页签
+        self.ext_tab = "code".into();
+        self.show_extension_manager = true;
+        self.ext_panel_just_opened = true;
     }
     fn snapshot(&mut self) {
         self.undo_stack.push((self.canvas.clone(),
@@ -7056,6 +6940,12 @@ impl eframe::App for App {
             } else if self.workspace_menu.is_some() {
                 self.workspace_menu = None;
                 self.confirm_delete_all = false;
+            } else if self.show_output_panel {
+                self.show_output_panel = false;
+                self.output_panel_rect = None;
+            } else if self.show_code_panel {
+                self.show_code_panel = false;
+                self.code_panel_rect = None;
             } else if self.show_ai_assistant {
                 self.show_ai_assistant = false;
             } else if self.show_extension_manager {
@@ -7196,47 +7086,7 @@ impl eframe::App for App {
                 }
             }
         }
-        // AI 生成扩展结果回 UI：解析校验通过才给预览确认，失败真报错
-        if let Some(rx) = &self.ai_ext_rx {
-            match rx.try_recv() {
-                Ok(Ok(reply)) => {
-                    let answer = reply.text.clone();
-                    let usage = format_ai_usage(
-                        self.ai_ext_input_tokens, &reply);
-                    match parse_ai_extension(&answer, &self.extensions) {
-                        Ok(ext) => {
-                            self.ai_ext_msg = format!(
-                                "AI 已生成扩展「{}」（{} 个积木）并通过校验，检查预览无误后点「确认导入并启用」；也可直接改预览 JSON，导入时重新校验。{usage}",
-                                ext.name, ext.block_count());
-                            self.ai_ext_preview =
-                                serde_json::to_string_pretty(&ext)
-                                    .unwrap_or_default();
-                        }
-                        Err(e) => {
-                            // 原始回复放进预览供手改，错误原因明说
-                            self.ai_ext_preview = answer;
-                            self.ai_ext_msg = format!(
-                                "错误：AI 回复校验未通过，{e}。可改预览后点「确认导入并启用」，或重新生成。{usage}");
-                        }
-                    }
-                    self.ai_ext_rx = None;
-                }
-                Ok(Err(err)) => {
-                    self.ai_ext_msg = format!("错误：{err}");
-                    self.ai_ext_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.ai_ext_msg =
-                        "错误：AI 生成线程异常结束，请重试。".into();
-                    self.ai_ext_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(
-                        std::time::Duration::from_millis(200));
-                }
-            }
-        }
-        // AI 生成积木结果回 UI：提取受限 Python 真解析，预览确认才导入；
+        // AI 生成代码结果回 UI：提取受限 Python 写入反向输入框，真解析校验；
         // 解析失败报行号，预览代码保留可手改后重新确认
         if let Some(rx) = &self.ai_blocks_rx {
             match rx.try_recv() {
@@ -7258,19 +7108,11 @@ impl eframe::App for App {
                 Ok(Err(err)) => {
                     self.ai_blocks_pending_cache_key = None;
                     self.ai_blocks_msg = format!("错误：{err}");
-                    if self.ai_blocks_from_chat {
-                        self.ai_messages.push(
-                            (false, self.ai_blocks_msg.clone()));
-                    }
                     self.ai_blocks_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.ai_blocks_msg =
-                        "错误：AI 生成积木线程异常结束，请重试。".into();
-                    if self.ai_blocks_from_chat {
-                        self.ai_messages.push(
-                            (false, self.ai_blocks_msg.clone()));
-                    }
+                        "错误：AI 生成代码线程异常结束，请重试。".into();
                     self.ai_blocks_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -7632,16 +7474,36 @@ impl eframe::App for App {
                 }
                 ui.separator();
             }
-            ui.heading(format!("代码预览（{}）", self.target_lang.name()));
+            ui.horizontal(|ui| {
+                ui.heading(format!("代码预览（{}）", self.target_lang.name()));
+                if ui.small_button(if self.show_code_panel {
+                    "收起" } else { "展开" }).clicked() {
+                    self.show_code_panel = !self.show_code_panel;
+                    if !self.show_code_panel { self.code_panel_rect = None; }
+                }
+            });
             let code = self.generated_code();
+            // 代码预览框固定高度：同输出框方案，内容再多也只在框内滚动，
+            // 不随行数长高把下方输出/试运行/终端往下压。
+            // auto_shrink 双关（横向填满右栏、滑动栏贴右）+ min/max 同高，
+            // 代码很少时也占满固定高，布局纹丝不动。
+            let code_h = if searching { 150.0 } else { 250.0 };
             egui::ScrollArea::vertical().id_salt("code")
-                .max_height(if searching { 150.0 } else { 300.0 })
+                .auto_shrink([false, false])
+                .min_scrolled_height(code_h)
+                .max_height(code_h)
                 .stick_to_bottom(true).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.monospace(&code);
             });
             ui.separator();
             ui.horizontal(|ui| {
                 ui.heading("输出");
+                if ui.small_button(if self.show_output_panel {
+                    "收起" } else { "展开" }).clicked() {
+                    self.show_output_panel = !self.show_output_panel;
+                    if !self.show_output_panel { self.output_panel_rect = None; }
+                }
                 if ui.small_button("复制全部").clicked() {
                     ctx.copy_text(self.output.join("\n"));
                     self.copy_msg = "已复制全部输出".into();
@@ -7654,8 +7516,15 @@ impl eframe::App for App {
             ui.label(egui::RichText::new("右键某一行复制该行").size(11.0)
                 .color(ui.visuals().weak_text_color()));
             let mut copy_line: Option<String> = None;
+            // 输出框固定高度：内容再多也只在框内滚动，
+            // 不随行数长高把下方试运行/终端/AI 输入往下压。
+            // auto_shrink 双关 + min/max 同高，空输出时也占满固定高。
+            let out_h = if searching { 120.0 } else { 190.0 };
             egui::ScrollArea::vertical().id_salt("out")
-                .max_height(if searching { 120.0 } else { 240.0 }).stick_to_bottom(true).show(ui, |ui| {
+                .auto_shrink([false, false])
+                .min_scrolled_height(out_h)
+                .max_height(out_h).stick_to_bottom(true).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 for line in &self.output {
                     let resp = ui.add(egui::Label::new(line)
                         .sense(egui::Sense::click()));
@@ -7732,7 +7601,117 @@ impl eframe::App for App {
                     }
                 }
             }
+            // AI 生成代码输入合并到终端区：描述需求 -> 生成受限 Python
+            // -> 自动写入模块面板代码反向框（生成后自动打开该页签检查）
+            ui.separator();
+            ui.label("AI 生成代码");
+            ui.add(egui::TextEdit::multiline(&mut self.ai_blocks_prompt)
+                .hint_text("描述想要的程序，如：重复 5 次输出计数")
+                .desired_rows(2)
+                .desired_width(f32::INFINITY));
+            ui.horizontal(|ui| {
+                let generating = self.ai_blocks_rx.is_some();
+                if ui.add_enabled(!generating,
+                    egui::Button::new(if generating {
+                        "生成中…"
+                    } else { "AI 生成代码" })).clicked() {
+                    let prompt = self.ai_blocks_prompt.clone();
+                    self.start_ai_blocks_generation(prompt);
+                }
+                if !self.code_reverse_input.is_empty()
+                    && ui.button("打开代码反向框").clicked() {
+                    self.ext_tab = "code".into();
+                    self.show_extension_manager = true;
+                    self.ext_panel_just_opened = true;
+                }
+            });
+            if !self.ai_blocks_msg.is_empty() {
+                let is_err = self.ai_blocks_msg.starts_with("错误");
+                ui.label(egui::RichText::new(&self.ai_blocks_msg)
+                    .size(12.0)
+                    .color(if is_err {
+                        egui::Color32::from_rgb(255, 59, 48)
+                    } else { ui.visuals().weak_text_color() }));
+            }
         });
+
+
+        // 代码预览独立展开面板：可拖动缩放，完整内容双向滚动
+        if self.show_code_panel {
+            let mut open = true;
+            let code_full = self.generated_code();
+            let resp = egui::Window::new(format!(
+                "代码预览（{}）", self.target_lang.name()))
+                .id(egui::Id::new("code_full_panel"))
+                .open(&mut open)
+                .order(egui::Order::Foreground)
+                .default_size([640.0, 520.0])
+                .min_size([320.0, 240.0])
+                .resizable(true).movable(true)
+                .show(ctx, |ui| {
+                    if ui.small_button("复制全部代码").clicked() {
+                        ctx.copy_text(code_full.clone());
+                        self.copy_msg = "已复制全部代码".into();
+                    }
+                    egui::ScrollArea::both().id_salt("code_full")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.monospace(&code_full);
+                        });
+                });
+            if let Some(resp) = resp {
+                self.code_panel_rect = Some(resp.response.rect);
+            }
+            if !open {
+                self.show_code_panel = false;
+                self.code_panel_rect = None;
+            }
+        }
+        // 输出独立展开面板：可拖动缩放，完整内容双向滚动，右键复制行
+        if self.show_output_panel {
+            let mut open = true;
+            let mut copy_line_full: Option<String> = None;
+            let resp = egui::Window::new("输出")
+                .id(egui::Id::new("output_full_panel"))
+                .open(&mut open)
+                .order(egui::Order::Foreground)
+                .default_size([640.0, 520.0])
+                .min_size([320.0, 240.0])
+                .resizable(true).movable(true)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("复制全部").clicked() {
+                            ctx.copy_text(self.output.join("\n"));
+                            self.copy_msg = "已复制全部输出".into();
+                        }
+                        ui.label(egui::RichText::new("右键某一行复制该行")
+                            .size(11.0).color(ui.visuals().weak_text_color()));
+                    });
+                    egui::ScrollArea::both().id_salt("output_full")
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &self.output {
+                                let r = ui.add(egui::Label::new(line)
+                                    .sense(egui::Sense::click()));
+                                if r.secondary_clicked() {
+                                    copy_line_full = Some(line.clone());
+                                }
+                            }
+                        });
+                });
+            if let Some(line) = copy_line_full {
+                ctx.copy_text(line);
+                self.copy_msg = "已复制该行".into();
+            }
+            if let Some(resp) = resp {
+                self.output_panel_rect = Some(resp.response.rect);
+            }
+            if !open {
+                self.show_output_panel = false;
+                self.output_panel_rect = None;
+            }
+        }
 
         // 搜索结果动作：定位到左侧分类 / 点击生成 / 拖出生成（拖影与落点走 flyout_drag）
         if let Some(ci) = search_locate {
@@ -8094,7 +8073,8 @@ impl eframe::App for App {
           }
         }
 
-        // 模块面板 + AI 生成扩展 + 代码反向生成（搜索/筛选/收藏保留）
+        // 模块面板（AI 生成输入在终端区，代码写入代码反向页签）
+        if self.ext_tab == "ai" { self.ext_tab = "code".into(); }
         if self.show_extension_manager {
             let ext_list = self.extensions.clone();
             let enabled = self.enabled_extensions.clone();
@@ -8104,10 +8084,6 @@ impl eframe::App for App {
             let mut toggles: Vec<(String, bool)> = Vec::new();
             let mut fav_toggles: Vec<String> = Vec::new();
             let mut code_reverse_generate = false;
-            let mut ai_blocks_generate = false;
-            let mut ai_blocks_import = false;
-            let mut ai_ext_generate = false;
-            let mut ai_ext_import = false;
             let mut hover_preview: Option<Extension> = None;
             // 筛选选项：全部/收藏/最近/已启用 + 各扩展分类
             let mut filters: Vec<String> = vec!["全部".into(), "收藏".into(),
@@ -8236,7 +8212,6 @@ impl eframe::App for App {
                     }
                     ui.horizontal(|ui| {
                         for (tab, label) in [("modules", "模块面板"),
-                                             ("ai", "AI 生成扩展"),
                                              ("ai_config", "AI 助手配置"),
                                              ("code", "代码反向生成")] {
                             let selected = self.ext_tab == tab;
@@ -8305,7 +8280,7 @@ impl eframe::App for App {
                     if self.ext_tab == "ai_config" {
                         ui.label(egui::RichText::new("AI 助手配置").strong().size(16.0));
                         ui.label(egui::RichText::new(
-                            "服务商、模型、API Key、连通测试与助教人格（SOUL）都在这里配置；启动开关在本面板上方。悬浮 AI 助手只保留聊天框，AI 生成扩展直接调用这里配置的 API。")
+                            "服务商、模型、API Key、连通测试与助教人格（SOUL）都在这里配置；启动开关在本面板上方。悬浮 AI 助手只识别终端输出并匹配常见问题，AI 生成代码在右侧终端区、直接调用这里配置的 API，生成后写入代码反向框。")
                             .size(12.0).color(ui.visuals().weak_text_color()));
                         let fill_h = (ui.available_height() - 8.0).max(80.0);
                         egui::ScrollArea::vertical().id_salt("ai_config")
@@ -8316,117 +8291,10 @@ impl eframe::App for App {
                                 let w = ui.available_width();
                                 self.ai_config_ui(ui, w);
                             });
-                    } else if self.ext_tab == "ai" {
-                        ui.label(egui::RichText::new("AI 生成扩展").strong().size(16.0));
-                        ui.label(egui::RichText::new(
-                            "流程：① 先在本面板「AI 助手配置」页签配置服务商/模型（悬浮 AI 助手只保留聊天框）；② 描述开发板/硬件功能，直接调用已配置 API 真生成积木定义 JSON（无预设模板）；③ 校验通过后预览确认，再导入启用。描述会发送到你配置的接口，勿发隐私；试运行传感器值为模拟值。")
-                            .size(12.0).color(ui.visuals().weak_text_color()));
-                        match self.ai_settings.active() {
-                            Ok((provider, model)) => {
-                                ui.label(egui::RichText::new(format!(
-                                    "将直接调用 AI 助手已配置 API：{} / {}（在「AI 助手配置」页签修改）", provider.name, model))
-                                    .size(12.0)
-                                    .color(ui.visuals().weak_text_color()));
-                            }
-                            Err(e) => {
-                                ui.label(egui::RichText::new(format!(
-                                    "模型未配置：{e}。请先在本面板「AI 助手配置」页签选服务商、拉取/手填模型、勾选启用并选默认模型，再回来生成。"))
-                                    .size(12.0)
-                                    .color(egui::Color32::from_rgb(255, 59, 48)));
-                            }
-                        }
-                        ui.add(egui::TextEdit::multiline(&mut self.ai_ext_prompt)
-                            .hint_text("例如：一块带超声波和双电机的巡线小车主控")
-                            .desired_rows(3).desired_width(f32::INFINITY));
-                        ui.horizontal_wrapped(|ui| {
-                            let generating = self.ai_ext_rx.is_some();
-                            if ui.add_enabled(!generating,
-                                egui::Button::new(if generating {
-                                    "生成中…"
-                                } else {
-                                    "AI 生成扩展"
-                                })).clicked() {
-                                ai_ext_generate = true;
-                            }
-                            if !self.ai_ext_preview.is_empty()
-                                && ui.button("确认导入并启用").clicked() {
-                                ai_ext_import = true;
-                            }
-                            if !self.ai_ext_preview.is_empty()
-                                && ui.small_button("关闭预览").clicked() {
-                                self.ai_ext_preview.clear();
-                                self.ai_ext_msg.clear();
-                            }
-                        });
-                        if !self.ai_ext_msg.is_empty() {
-                            let is_err = self.ai_ext_msg.starts_with("错误");
-                            ui.label(egui::RichText::new(&self.ai_ext_msg)
-                                .size(12.0)
-                                .color(if is_err {
-                                    egui::Color32::from_rgb(255, 59, 48)
-                                } else { ui.visuals().weak_text_color() }));
-                        }
-                        if !self.ai_ext_preview.is_empty() {
-                            let fill_h = (ui.available_height() - 8.0).max(80.0);
-                            egui::ScrollArea::vertical().id_salt("ai_json")
-                                .auto_shrink([false, false])
-                                .min_scrolled_height(fill_h)
-                                .max_height(fill_h)
-                                .show(ui, |ui| {
-                                ui.add(egui::TextEdit::multiline(
-                                    &mut self.ai_ext_preview)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_rows(16)
-                                    .desired_width(f32::INFINITY));
-                            });
-                        }
                     } else if self.ext_tab == "code" {
-                        ui.label(egui::RichText::new("AI 生成积木").strong().size(16.0));
-                        ui.label(egui::RichText::new(
-                            "描述需求，AI 生成受限 Python 后真解析成积木链，预览确认才导入；解析失败报行号。描述与压缩后的程序上下文会发送到你配置的接口，勿发隐私。")
-                            .size(12.0).color(ui.visuals().weak_text_color()));
-                        ui.add(egui::TextEdit::multiline(
-                            &mut self.ai_blocks_prompt)
-                            .hint_text("例如：小车巡线，距离小于 20 时停下并输出警告（传感器用模拟值）")
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY));
-                        ui.horizontal_wrapped(|ui| {
-                            let generating = self.ai_blocks_rx.is_some();
-                            if ui.add_enabled(!generating,
-                                egui::Button::new(if generating {
-                                    "生成中…"
-                                } else { "AI 生成积木" })).clicked() {
-                                ai_blocks_generate = true;
-                            }
-                            if !self.ai_blocks_preview.is_empty()
-                                && ui.button("确认导入积木").clicked() {
-                                ai_blocks_import = true;
-                            }
-                            if !self.ai_blocks_preview.is_empty()
-                                && ui.small_button("关闭预览").clicked() {
-                                self.ai_blocks_preview.clear();
-                                self.ai_blocks_msg.clear();
-                            }
-                        });
-                        if !self.ai_blocks_msg.is_empty() {
-                            let is_err = self.ai_blocks_msg.starts_with("错误");
-                            ui.label(egui::RichText::new(&self.ai_blocks_msg)
-                                .size(12.0)
-                                .color(if is_err {
-                                    egui::Color32::from_rgb(255, 59, 48)
-                                } else { ui.visuals().weak_text_color() }));
-                        }
-                        if !self.ai_blocks_preview.is_empty() {
-                            ui.add(egui::TextEdit::multiline(
-                                &mut self.ai_blocks_preview)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_rows(8)
-                                .desired_width(f32::INFINITY));
-                        }
-                        ui.separator();
                         ui.label(egui::RichText::new("代码反向生成积木").strong().size(16.0));
                         ui.label(egui::RichText::new(
-                            "粘贴 Python 代码，真解析生成积木链（全有或全无）。基础版支持 print/赋值/if-elif-else/for/while/def+return/break/continue/注释/等待/列表添加；超出范围报行号且不生成半截链。")
+                            "粘贴 Python 代码，或在右侧终端区用 AI 生成代码自动写入这里。真解析生成积木链（全有或全无）。基础版支持 print/赋值/if-elif-else/for/while/def+return/break/continue/注释/等待/列表添加；超出范围报行号且不生成半截链。")
                             .size(12.0).color(ui.visuals().weak_text_color()));
                         ui.add(egui::TextEdit::multiline(
                             &mut self.code_reverse_input)
@@ -8632,19 +8500,6 @@ impl eframe::App for App {
                 self.ext_panel_rect = None;
                 self.ext_panel_blank.clear();
             }
-            if ai_ext_generate {
-                self.start_ai_extension_generation();
-            }
-            if ai_ext_import {
-                self.import_ai_extension_preview();
-            }
-            if ai_blocks_generate {
-                let prompt = self.ai_blocks_prompt.clone();
-                self.start_ai_blocks_generation(prompt, false);
-            }
-            if ai_blocks_import {
-                self.import_ai_blocks_preview();
-            }
             if code_reverse_generate {
                 match parse_python_to_blocks(&self.code_reverse_input.clone()) {
                     Ok((mut chain, new_vars, new_modules)) => {
@@ -8708,6 +8563,10 @@ impl eframe::App for App {
                             .unwrap_or(false)).unwrap_or(false)))
                 || ctx.pointer_latest_pos().map(|pointer|
                     self.ai_assistant_rect.map(|r| r.contains(pointer))
+                        .unwrap_or(false)
+                    || self.code_panel_rect.map(|r| r.contains(pointer))
+                        .unwrap_or(false)
+                    || self.output_panel_rect.map(|r| r.contains(pointer))
                         .unwrap_or(false)).unwrap_or(false);
             let bg_pan = if bg_resp.dragged() && !pointer_over_panel {
                 bg_resp.drag_delta()
@@ -9946,18 +9805,6 @@ impl eframe::App for App {
                                     .min_scrolled_height(panel_h)
                                     .show(ui, |ui| {
                                 ui.set_width(panel_w - 40.0);
-                                let pending = self.ai_rx.is_some()
-                                    || self.ai_blocks_rx.is_some()
-                                    || self.ai_settings.validate().is_err();
-                                ui.horizontal(|ui| {
-                                    if ui.add_enabled(!pending,
-                                        egui::Button::new("生成积木")
-                                            .selected(self.ai_blocks_mode))
-                                        .clicked() {
-                                        self.ai_blocks_mode =
-                                            !self.ai_blocks_mode;
-                                    }
-                                });
                                 { // 聊天框常驻：未配置时快捷/发送禁用并有上方提示
                                 ui.add_space(6.0);
                                 egui::ScrollArea::vertical()
@@ -9993,12 +9840,9 @@ impl eframe::App for App {
                                                 });
                                             ui.add_space(6.0);
                                         }
-                                        if self.ai_rx.is_some()
-                                            || self.ai_blocks_rx.is_some() {
+                                        if self.ai_rx.is_some() {
                                             ui.label(egui::RichText::new(
-                                                if self.ai_blocks_rx.is_some() {
-                                                    "AI 生成积木中..."
-                                                } else { "AI 思考中..." })
+                                                "AI 思考中..."
                                                 .color(ui.visuals()
                                                     .weak_text_color()));
                                         }
@@ -10023,24 +9867,16 @@ impl eframe::App for App {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(
                                             egui::Align::Center), |ui| {
-                                        // 聊天发送不依赖模型配置：常见问题本地直答，
-                                        // 未命中且未配置时 send_ai_message 会指引配置；
-                                        // 生成积木模式仍需已配置模型
+                                        // 聊天发送不依赖模型配置：FAQ/终端输出本地匹配直答，
+                                        // 未命中且未配置时 send_ai_message 会指引配置
                                         let can_send = self.ai_rx.is_none()
-                                            && self.ai_blocks_rx.is_none()
-                                            && (!self.ai_blocks_mode || !pending)
                                             && !self.ai_input.trim().is_empty();
                                         if ui.add_enabled(can_send,
                                                 egui::Button::new("发送"))
                                             .clicked() || (ctrl_enter && can_send) {
                                             let prompt =
                                                 std::mem::take(&mut self.ai_input);
-                                            if self.ai_blocks_mode {
-                                                self.start_ai_blocks_generation(
-                                                    prompt, true);
-                                            } else {
-                                                self.send_ai_message(prompt);
-                                            }
+                                            self.send_ai_message(prompt);
                                         }
                                     });
                                 });
@@ -10775,10 +10611,6 @@ mod tests {
             .extension_id, "ai_test_board");
         assert!(all_extensions().iter()
             .any(|e| e.id == "ai_test_board"));
-        // 提示词带已有 id/kind 防重名
-        let msgs = ai_extension_messages("巡线小车", &existing);
-        assert!(msgs[0].1.contains("ext_car_forward"));
-        assert_eq!(msgs[1].1, "巡线小车");
         // 代码反向：赋值/for range/if-else/print 真解析真运行
         let (chain, vars, modules) = parse_python_to_blocks(
             "total = 0\nfor i in range(3):\n    total += i\n\
@@ -10820,7 +10652,7 @@ mod tests {
         assert!(err2.contains("多参数"), "{err2}");
         assert!(parse_python_to_blocks("").is_err());
         assert!(parse_python_to_blocks("x = {\"a\": 1}\n").is_err());
-        // AI 生成积木：围栏提取 + 受限提示词 + 块数 + 解析失败带行号
+        // AI 生成代码：围栏提取 + 受限提示词 + 块数 + 解析失败带行号
         assert_eq!(extract_python_code(
             "好的\n```python\nprint(1)\n```\n完成"), "print(1)");
         assert_eq!(extract_python_code("print(2)"), "print(2)");
@@ -10885,6 +10717,12 @@ mod tests {
         assert!(match_faq("帮我查错，为什么报错").is_none());
         assert!(match_faq("帮我做一个循环程序").is_none());
         assert!(match_faq("今天天气怎么样").is_none());
+        // 悬浮助手按终端输出匹配 FAQ：空值报错对应空值条目
+        assert_eq!(match_faq_terminal("终端报错什么意思",
+            &["错误：空值：输出框没有填".to_string()])
+            .map(|f| f.title), Some("空值报错"));
+        assert!(match_faq_terminal("什么是循环",
+            &["错误：空值".to_string()]).is_none());
         // token 估算与历史摘要
         assert!(estimate_tokens("你好世界") >= 4);
         assert!(estimate_tokens("hello world hello") < 6);
