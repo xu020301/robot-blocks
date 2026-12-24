@@ -398,7 +398,8 @@ pub(crate) fn module_panel_entry(ui: &mut egui::Ui) -> bool {
 /// 右侧栏收起/展开按钮尺寸：展开时横向胶囊、收起后竖向胶囊，
 /// 两种状态都不放文字，只靠图标表意（含义见悬停提示）。
 pub(crate) fn sidebar_toggle_size(collapsed: bool) -> egui::Vec2 {
-    if collapsed { egui::vec2(26.0, 44.0) } else { egui::vec2(34.0, 28.0) }
+    // 命中区放大到好点：收起态 40x64 竖胶囊、展开态 52x44 横胶囊
+    if collapsed { egui::vec2(40.0, 64.0) } else { egui::vec2(52.0, 44.0) }
 }
 
 /// 侧栏图标箭头折线：收起状态箭头朝左（点开向左展开），
@@ -406,9 +407,9 @@ pub(crate) fn sidebar_toggle_size(collapsed: bool) -> egui::Vec2 {
 pub(crate) fn sidebar_chevron_points(center: egui::Pos2,
                                      collapsed: bool) -> [egui::Pos2; 3] {
     let dir = if collapsed { -1.0 } else { 1.0 };
-    [egui::pos2(center.x - dir * 2.8, center.y - 4.2),
-     egui::pos2(center.x + dir * 2.8, center.y),
-     egui::pos2(center.x - dir * 2.8, center.y + 4.2)]
+    [egui::pos2(center.x - dir * 4.2, center.y - 6.4),
+     egui::pos2(center.x + dir * 4.2, center.y),
+     egui::pos2(center.x - dir * 4.2, center.y + 6.4)]
 }
 
 /// 右侧栏收起/展开图标按钮：面板轮廓 + 右侧分区（琥珀色半透明
@@ -424,36 +425,38 @@ pub(crate) fn sidebar_toggle_button(ui: &mut egui::Ui,
     let ink = if active { ui.visuals().text_color() }
         else { ui.visuals().weak_text_color() };
     // 胶囊底：悬停淡琥珀 + 细环，按下加深；默认无底保持克制
+    let capsule_r = rect.width().min(rect.height()) / 2.0;
     if resp.is_pointer_button_down_on() {
-        painter.rect_filled(rect, 13.0,
+        painter.rect_filled(rect, capsule_r,
             egui::Color32::from_rgba_unmultiplied(255, 179, 64, 46));
     } else if resp.hovered() {
-        painter.rect_filled(rect, 13.0,
+        painter.rect_filled(rect, capsule_r,
             egui::Color32::from_rgba_unmultiplied(255, 179, 64, 26));
-        painter.rect_stroke(rect, 13.0, egui::Stroke::new(1.0_f32,
+        painter.rect_stroke(rect, capsule_r, egui::Stroke::new(1.2_f32,
             egui::Color32::from_rgba_unmultiplied(255, 179, 64, 110)));
     }
-    // 面板轮廓：圆角框 + 右侧分区，箭头在主区指向开/关方向
+    // 面板轮廓随按钮同步放大：圆角框 + 右侧分区，
+    // 箭头在主区指向开/关方向
     let panel = egui::Rect::from_center_size(
-        rect.center(), egui::vec2(20.0, 15.0));
-    let divider_x = panel.right() - 5.5;
+        rect.center(), egui::vec2(30.0, 22.0));
+    let divider_x = panel.right() - 8.0;
     let pane = egui::Rect::from_min_max(
-        egui::pos2(divider_x, panel.top() + 1.5),
-        egui::pos2(panel.right() - 1.5, panel.bottom() - 1.5));
-    painter.rect_filled(pane, 3.0,
+        egui::pos2(divider_x, panel.top() + 2.2),
+        egui::pos2(panel.right() - 2.2, panel.bottom() - 2.2));
+    painter.rect_filled(pane, 4.0,
         egui::Color32::from_rgba_unmultiplied(
             accent.r(), accent.g(), accent.b(),
             if active { 150 } else { 95 }));
-    painter.rect_stroke(panel, 4.0, egui::Stroke::new(1.6_f32, ink));
+    painter.rect_stroke(panel, 6.0, egui::Stroke::new(2.0_f32, ink));
     painter.line_segment(
         [egui::pos2(divider_x, panel.top()),
          egui::pos2(divider_x, panel.bottom())],
-        egui::Stroke::new(1.6_f32, ink));
+        egui::Stroke::new(2.0_f32, ink));
     let chevron_center = egui::pos2(
         (panel.left() + divider_x) / 2.0, panel.center().y);
     painter.add(egui::Shape::line(
         sidebar_chevron_points(chevron_center, collapsed).to_vec(),
-        egui::Stroke::new(1.8_f32, ink)));
+        egui::Stroke::new(2.2_f32, ink)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(if collapsed {
             if en { "Expand panel" } else { "展开右侧栏" }
@@ -667,6 +670,64 @@ pub(crate) fn ai_assistant_switch(ui: &mut egui::Ui, on: bool,
 /// 聊天气泡最大宽：面板内容宽的 78%，左右对齐留出呼吸感。
 pub(crate) fn ai_bubble_max_width(content_w: f32) -> f32 {
     (content_w.max(0.0) * 0.78).max(80.0)
+}
+
+/// AI 聊天面板像网页助手一样固定 404x620：消息再多也只在
+/// 聊天区内滚动；仅当软件窗口本身放不下时才收窄防溢出，
+/// 绝不随消息内容变宽变高（提问后长回复曾把面板撑满屏）。
+pub(crate) const AI_PANEL_FIXED_SIZE: egui::Vec2 =
+    egui::vec2(404.0, 620.0);
+pub(crate) fn ai_panel_size(screen: egui::Vec2) -> egui::Vec2 {
+    egui::vec2(
+        (screen.x - 36.0).clamp(300.0, AI_PANEL_FIXED_SIZE.x),
+        (screen.y - 100.0).clamp(360.0, AI_PANEL_FIXED_SIZE.y))
+}
+
+/// 气泡文字宽度估算（与气泡收窄判定同一把尺）。
+pub(crate) fn ai_char_width(c: char) -> f32 {
+    if (c as u32) > 127 { 15.0 } else { 8.0 }
+}
+
+/// 气泡文字预换行：按气泡宽硬换行，长代码/链接等不可断的
+/// 长行也断开。egui Label 默认不在长单词中间断行，不预换行
+/// 时一整行长文本会把气泡、聊天区、面板一路撑宽占满屏；
+/// 预换行后每行估算宽都不超过气泡宽，内容只能在框内长高
+/// 并由聊天区滚动。优先在空格处断，断行处空格去掉。
+pub(crate) fn ai_wrap_bubble_text(text: &str, bubble_w: f32) -> String {
+    let limit = bubble_w.max(24.0);
+    let mut out = String::new();
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 { out.push('\n'); }
+        let mut seg: Vec<char> = Vec::new();
+        let mut seg_w = 0.0_f32;
+        for c in line.chars() {
+            let cw = ai_char_width(c);
+            if seg_w + cw > limit && !seg.is_empty() {
+                if let Some(sp) = seg.iter().rposition(|&x| x == ' ') {
+                    if sp > 0 {
+                        let rest: Vec<char> = seg.split_off(sp + 1);
+                        seg.pop();
+                        out.extend(seg.iter());
+                        out.push('\n');
+                        seg = rest;
+                        seg_w = seg.iter().map(|&x| ai_char_width(x))
+                            .sum();
+                    }
+                }
+                if seg_w + cw > limit && !seg.is_empty() {
+                    out.extend(seg.iter());
+                    out.push('\n');
+                    seg.clear();
+                    seg_w = 0.0;
+                }
+                if seg.is_empty() && c == ' ' { continue; }
+            }
+            seg.push(c);
+            seg_w += cw;
+        }
+        out.extend(seg.iter());
+    }
+    out
 }
 
 pub(crate) enum FlyoutAction { None, Clicked, DragStarted(egui::Vec2) }
@@ -2135,14 +2196,17 @@ impl eframe::App for App {
         let mut search_locate: Option<usize> = None;
 
         // 右侧查看代码入口 + 输出 + 真终端（可收缩到边栏，只留窄边）
-        let right_w = if self.right_collapsed { 38.0 } else { 350.0 };
+        // 收起窄边随放大后的按钮加宽，保证 40px 胶囊居中不挤边
+        let right_w = if self.right_collapsed { 64.0 } else { 350.0 };
         egui::SidePanel::right("code").exact_width(right_w).resizable(false).show(ctx, |ui| {
           if self.right_collapsed {
-            ui.add_space(6.0);
-            // 窄边只留无文字图标胶囊：点开恢复右侧栏
-            if sidebar_toggle_button(ui, true, en) {
-                self.right_collapsed = false;
-            }
+            ui.add_space(8.0);
+            // 窄边只留无文字图标胶囊：居中，点开恢复右侧栏
+            ui.vertical_centered(|ui| {
+                if sidebar_toggle_button(ui, true, en) {
+                    self.right_collapsed = false;
+                }
+            });
           } else {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -5429,10 +5493,12 @@ impl eframe::App for App {
         // 默认关闭：只在模块面板手动开启后才显示入口和面板。
         if self.ai_settings.assistant_on {
             let screen = ctx.screen_rect();
-            let panel_w = (screen.width() - 36.0).clamp(300.0, 404.0);
-            let panel_h = (screen.height() - 110.0).clamp(360.0, 620.0);
+            let panel_size = ai_panel_size(screen.size());
+            let (panel_w, panel_h) = (panel_size.x, panel_size.y);
             let content_w = panel_w - 28.0;
-            let chat_h = (panel_h - 149.0).max(150.0);
+            // 聊天区高留 7px 余量：标题+聊天+用量+输入总高恒
+            // 小于内容区高，内容再多也撑不高面板（只在区内滚动）
+            let chat_h = (panel_h - 156.0).max(150.0);
             // 入口与面板拆成两个独立 Area：入口固定 52px 锚定右下角
             // 永不位移；面板固定宽高锚定入口上方，展开/收起只做
             // 平滑上滑，不因内容多少改变外框。
@@ -5441,10 +5507,16 @@ impl eframe::App for App {
             let panel_rect = if self.show_ai_assistant || anim > 0.01 {
                 Some(egui::Area::new(egui::Id::new("ai_assistant_panel"))
                     .order(egui::Order::Foreground)
+                    .movable(false)
                     .anchor(egui::Align2::RIGHT_BOTTOM,
                         egui::vec2(-18.0, -82.0 + (1.0 - anim) * 14.0))
                     .show(ctx, |ui| {
-                        ui.set_width(panel_w);
+                        // 几何钉死（min=max）：Area 自动尺寸时消息
+                        // 内容会反撑外框，锚定右下角就向左上占满
+                        // 屏；钉死后内容只能在框内滚动/裁剪
+                        ui.set_min_size(panel_size);
+                        ui.set_max_width(panel_w);
+                        ui.set_max_height(panel_h);
                         egui::Frame::none()
                             .fill(ui.visuals().window_fill)
                             .rounding(18.0)
@@ -5453,8 +5525,10 @@ impl eframe::App for App {
                                     .bg_stroke.color))
                             .inner_margin(egui::Margin::same(14.0))
                             .show(ui, |ui| {
-                                ui.set_width(content_w);
-                                ui.set_min_height(panel_h - 28.0);
+                                ui.set_min_size(egui::vec2(
+                                    content_w, panel_h - 28.0));
+                                ui.set_max_width(content_w);
+                                ui.set_max_height(panel_h - 28.0);
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 // 标题行：标志 + 名称 + 状态点 + 关闭图标
                                 ui.horizontal(|ui| {
@@ -5490,11 +5564,17 @@ impl eframe::App for App {
                                 ui.add_space(10.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("ai_chat")
+                                    // 视口宽高钉死：不钉宽时气泡长行
+                                    // 会把视口和面板一起撑宽占满屏
+                                    .auto_shrink([false, false])
+                                    .min_scrolled_width(content_w)
+                                    .max_width(content_w)
                                     .max_height(chat_h)
                                     .min_scrolled_height(chat_h)
                                     .stick_to_bottom(true)
                                     .show(ui, |ui| {
                                         ui.set_width(content_w - 14.0);
+                                        ui.set_max_width(content_w - 14.0);
                                         if self.ai_messages.is_empty()
                                             && self.ai_rx.is_none() {
                                             let (empty, _) =
@@ -5531,15 +5611,18 @@ impl eframe::App for App {
                                             // 长消息封顶 78% 后换行
                                             let longest = text.lines()
                                                 .map(|line| line.chars()
-                                                    .map(|c| if (c as u32) > 127 {
-                                                        15.0
-                                                    } else { 8.0 })
+                                                    .map(ai_char_width)
                                                     .sum::<f32>())
                                                 .fold(0.0_f32, f32::max);
                                             let bubble_w = longest
                                                 .min(ai_bubble_max_width(
                                                     content_w - 14.0))
                                                 .max(24.0);
+                                            // 预换行：长代码/链接等不可断
+                                            // 长行也断在气泡宽内，不撑面板
+                                            let wrapped =
+                                                ai_wrap_bubble_text(
+                                                    &text, bubble_w);
                                             ui.with_layout(layout, |ui| {
                                                 let fill = if is_user {
                                                     ai_navy()
@@ -5559,9 +5642,11 @@ impl eframe::App for App {
                                                         })
                                                     .show(ui, |ui| {
                                                         ui.set_width(bubble_w);
+                                                        ui.set_max_width(
+                                                            bubble_w);
                                                         ui.label(
                                                             egui::RichText::new(
-                                                                &text)
+                                                                &wrapped)
                                                             .color(
                                                                 if is_user {
                                                                     egui::Color32::WHITE

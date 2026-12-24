@@ -2666,8 +2666,8 @@
     fn sidebar_toggle_icon_no_text_direction() {
         // 收起态竖胶囊、展开态横胶囊，都不放文字；
         // 收起时箭头朝左（展开方向），展开时朝右（收起方向）
-        assert_eq!(sidebar_toggle_size(true), egui::vec2(26.0, 44.0));
-        assert_eq!(sidebar_toggle_size(false), egui::vec2(34.0, 28.0));
+        assert_eq!(sidebar_toggle_size(true), egui::vec2(40.0, 64.0));
+        assert_eq!(sidebar_toggle_size(false), egui::vec2(52.0, 44.0));
         let c = egui::pos2(100.0, 50.0);
         let open = sidebar_chevron_points(c, true);
         assert!(open[1].x < open[0].x && open[1].x < open[2].x,
@@ -2677,7 +2677,7 @@
             "展开态箭头应朝右");
         // 箭头上下对称、落在面板图标主区内不压右侧分区
         assert_eq!(open[0].y + open[2].y, 2.0 * c.y);
-        assert!(close[1].x - c.x <= 2.8);
+        assert!(close[1].x - c.x <= 4.2);
     }
 
     #[test]
@@ -2704,4 +2704,52 @@
         assert!((ai_bubble_max_width(362.0) - 282.36).abs() < 0.01);
         assert_eq!(ai_bubble_max_width(50.0), 80.0);
         assert_eq!(ai_bubble_max_width(-10.0), 80.0);
+    }
+
+    #[test]
+    fn ai_panel_never_fills_screen() {
+        // 面板像网页助手固定 404x620：窗口够大时尺寸恒定，
+        // 与消息多少无关；窗口放不下才收窄防溢出
+        assert_eq!(AI_PANEL_FIXED_SIZE, egui::vec2(404.0, 620.0));
+        assert_eq!(ai_panel_size(egui::vec2(2560.0, 1440.0)),
+                   AI_PANEL_FIXED_SIZE);
+        assert_eq!(ai_panel_size(egui::vec2(1280.0, 720.0)),
+                   AI_PANEL_FIXED_SIZE);
+        assert_eq!(ai_panel_size(egui::vec2(800.0, 600.0)),
+                   egui::vec2(404.0, 500.0));
+        assert_eq!(ai_panel_size(egui::vec2(320.0, 400.0)),
+                   egui::vec2(300.0, 360.0));
+        // 不可断长行（长链接/代码）预换行后每行不超气泡宽，
+        // 内容不丢字（去掉断行符与原文一致）
+        let long = "https://example.com/".repeat(20);
+        let wrapped = ai_wrap_bubble_text(&long, 160.0);
+        assert!(wrapped.contains('\n'));
+        for line in wrapped.lines() {
+            let w: f32 = line.chars().map(ai_char_width).sum();
+            assert!(w <= 160.0, "行宽 {w} 超气泡宽");
+        }
+        assert_eq!(wrapped.replace('\n', ""), long);
+        // 长中文同样断行不超宽
+        let zh = "机器人沿黑线行驶时需要不断修正方向".repeat(10);
+        let wrapped = ai_wrap_bubble_text(&zh, 150.0);
+        for line in wrapped.lines() {
+            let w: f32 = line.chars().map(ai_char_width).sum();
+            assert!(w <= 150.0, "行宽 {w} 超气泡宽");
+        }
+        assert_eq!(wrapped.replace('\n', ""), zh);
+        // 短文本与已有换行原样保留
+        assert_eq!(ai_wrap_bubble_text("你好", 160.0), "你好");
+        assert_eq!(ai_wrap_bubble_text("第一行\n第二行", 160.0),
+                   "第一行\n第二行");
+        // 带空格的长句优先在空格断，不丢词
+        let sentence = "the quick brown fox jumps over the lazy dog"
+            .repeat(4);
+        let wrapped = ai_wrap_bubble_text(&sentence, 120.0);
+        for line in wrapped.lines() {
+            let w: f32 = line.chars().map(ai_char_width).sum();
+            assert!(w <= 120.0, "行宽 {w} 超气泡宽");
+        }
+        assert_eq!(wrapped.replace('\n', " ").split_whitespace()
+            .collect::<Vec<_>>(),
+            sentence.split_whitespace().collect::<Vec<_>>());
     }

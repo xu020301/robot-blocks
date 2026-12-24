@@ -325,7 +325,7 @@ pub(crate) const FAQ: &[Faq] = &[
         answer: "SOUL 是 AI 助教的人格说明，默认收起，在模块面板「AI 助手配置」里点「查看 SOUL」展开后可以改、单独保存，也能打开/导出 SOUL.md 文件，改乱了可以重置为默认。" },
     Faq { title: "AI 生成代码", core: &["生成代码模式", "ai生成代码", "生成积木模式", "描述生成"],
         keys: &["ai", "生成", "程序"],
-        answer: "AI 生成代码在模块面板「AI 助手配置」页签里，默认关闭：先在本页签启动 AI 助手并配置好模型，再描述需求生成，代码会自动写入代码反向框，检查后点「解析并生成积木」。AI 助手与 AI 生成代码描述框都是固定宽高，长内容只在框内滚动，不会把框无限撑长。" },
+        answer: "AI 生成代码在模块面板「AI 助手配置」页签里，默认关闭：先在本页签启动 AI 助手并配置好模型，再描述需求生成，生成完会自动弹出代码反向生成快捷窗口，代码已写入其中，检查后点「解析并生成积木」。AI 助手与 AI 生成代码描述框都是固定宽高，长内容只在框内滚动，不会把框无限撑长。" },
     Faq { title: "代码反向生成", core: &["反向生成", "代码变积木", "粘贴代码"],
         keys: &["python", "解析"],
         answer: "右侧「查看代码」旁点「反向生成」（或模块面板「代码反向生成」页签）粘贴 Python 代码，点解析就生成积木链。代码框不固定，填满面板，滚动条吸附右侧边栏，长代码双向滚动、超长行不换行。支持基础语法（print/赋值/if/for/while/def 等）、三引号文档字符串、常见库 import（无操作/模拟），超出范围会报行号、整段不生成，改掉那行再试。" },
@@ -1744,19 +1744,22 @@ impl App {
         match parse_python_to_blocks(&self.code_reverse_input) {
             Ok((chain, vars, modules)) => {
                 self.ai_blocks_msg = format!(
-                    "AI 已生成代码并自动写入代码反向框，解析通过：{} 块积木（新变量 {} 个、新模块 {} 个）。检查或修改代码后点「解析并生成积木」。{usage_note}",
+                    "AI 已生成代码，解析通过：{} 块积木（新变量 {} 个、新模块 {} 个）。检查或修改代码后点「解析并生成积木」。{usage_note}",
                     count_blocks_recursive(&chain),
                     vars.len(), modules.len());
             }
             Err(e) => {
                 self.ai_blocks_msg = format!(
-                    "错误：AI 生成代码已写入代码反向框，但解析失败，{e}。可直接改代码框后点「解析并生成积木」，或重新生成。{usage_note}");
+                    "错误：AI 生成代码解析失败，{e}。可直接改代码框后点「解析并生成积木」，或重新生成。{usage_note}");
             }
         }
         self.output.push(self.ai_blocks_msg.clone().into());
-        // 生成后自动切到代码反向页签看写入的代码
-        self.ext_tab = "code".into();
-        self.show_extension_manager = true;
-        self.ext_panel_just_opened = true;
+        // 生成完直接弹出代码反向生成快捷窗口（与右侧「反向生成」
+        // 入口同一窗口），状态同步到窗口里；关掉模块面板，
+        // 不再切到模块面板里的代码反向页签绕一圈。
+        self.code_reverse_msg = self.ai_blocks_msg.clone();
+        self.show_extension_manager = false;
+        self.ext_panel_just_opened = false;
+        self.show_reverse_panel = true;
     }
 }
