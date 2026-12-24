@@ -18,6 +18,13 @@ pub(crate) fn fixed_input_length(available: f32, fixed: f32) -> f32 {
     available.max(0.0).min(fixed)
 }
 
+/// 终端快捷「串口监视」开关：返回 (是否显示, 是否刚打开)。
+/// 打开当帧必须置 just_opened：按钮在监视窗口外，
+/// 同帧点外关闭判定会把刚打开的窗口误关。
+pub(crate) fn serial_monitor_toggle(showing: bool) -> (bool, bool) {
+    (!showing, !showing)
+}
+
 /// 固定宽高多行输入框：外层滚动视口钉死宽高，内层 TextEdit
 /// 只按固定宽换行、内容再长也只在视口内滚动，不撑大面板。
 pub(crate) fn fixed_multiline_input(ui: &mut egui::Ui, id_salt: &str,
@@ -2342,7 +2349,7 @@ impl eframe::App for App {
             });
             ui.separator();
             ui.label(if en { "Terminal" } else { "终端" });
-            // 终端快捷只保留正式两项：串口列表（真枚举）/清屏
+            // 终端快捷三项：串口列表（真枚举）/串口监视（开关窗口）/清屏
             ui.horizontal(|ui| {
                 if ui.button(if en { "Serial ports" } else { "串口列表" }).clicked() {
                     self.refresh_serial_ports();
@@ -2356,6 +2363,11 @@ impl eframe::App for App {
                             format!("Serial ports: {ports}")
                         } else { format!("串口列表：{ports}") }.into());
                     }
+                }
+                if ui.button(if en { "Serial monitor" } else { "串口监视" }).clicked() {
+                    (self.show_serial_monitor,
+                     self.serial_monitor_just_opened) =
+                        serial_monitor_toggle(self.show_serial_monitor);
                 }
                 if ui.button(if en { "Clear" } else { "清屏" }).clicked() {
                     self.output.clear();

@@ -600,6 +600,15 @@
     }
 
     #[test]
+    fn terminal_serial_monitor_shortcut_toggle() {
+        // 终端快捷「串口监视」：关->开置 just_opened，
+        // 防按钮在窗口外、同帧点外判定误关刚打开的窗口
+        assert_eq!(serial_monitor_toggle(false), (true, true));
+        // 开->关不置 just_opened
+        assert_eq!(serial_monitor_toggle(true), (false, false));
+    }
+
+    #[test]
     fn serial_monitor_copy_and_wrapping() {
         // 一行拆两包不提前断行；半行显示在整段文本末尾可复制
         let (mut log, mut partial, mut pending, mut skip) =
