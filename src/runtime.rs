@@ -1585,8 +1585,16 @@ impl Block {
             'p' => {
                 if let Some(n) = Self::hw_pin_number(t) {
                     Ok(Value::Num(n as f64))
+                } else if vars.contains_key(t) {
+                    generic(vars, out)
+                } else if let Some(pin) = Self::hw_custom_pin(t) {
+                    // 自定义引脚归一（gpio21 与 GPIO21 同一状态键）；
+                    // 纯数字编号也走这里，与引脚块嵌入时一致
+                    if pin.parse::<f64>().is_ok() {
+                        Ok(Value::Num(pin.parse().unwrap()))
+                    } else { Ok(Value::Str(pin)) }
                 } else if t.parse::<f64>().is_ok() || t.starts_with('"')
-                    || t.starts_with('\'') || vars.contains_key(t) {
+                    || t.starts_with('\'') {
                     generic(vars, out)
                 } else { Ok(Value::Str(t.into())) }
             }
@@ -1874,10 +1882,16 @@ impl Block {
                  modules: &HashMap<String, Block>, depth: usize)
         -> Result<Value, String> {
         if self.kind == "hw_pin" {
-            // 引脚块：D13 -> 13，A0 -> 14（与数字口同一状态键）
+            // 引脚块：D13 -> 13，A0 -> 14（与数字口同一状态键）；
+            // 自定义引脚（GPIO21/PA5/38 等其它主板命名）按归一标识
             return match Self::hw_pin_number(&self.value) {
                 Some(n) => Ok(Value::Num(n as f64)),
-                None => Err(format!("引脚编号不合法：{}", self.value)),
+                None => match Self::hw_custom_pin(&self.value) {
+                    Some(pin) => Ok(Value::Str(pin)),
+                    None => Err(format!(
+                        "引脚编号不合法：{}（可下拉选或自定义如 GPIO21/PA5/38）",
+                        self.value)),
+                },
             };
         }
         if self.hw_spec().is_some() {

@@ -656,6 +656,56 @@ pub(crate) fn github_module_urls(input: &str)
     }
 }
 
+/// 解析并校验独立模块 JSON：GitHub 与本地文件导入共用。
+/// 只接受积木定义数据，不执行模块文件里的任何代码。
+pub(crate) fn parse_module_json(text: &str, existing: &[Extension],
+                                default_category: &str,
+                                default_tags: &str,
+                                parse_hint: &str)
+    -> Result<Extension, String> {
+    if text.len() > 512 * 1024 {
+        return Err("模块文件超过 512KB，已拒绝导入".into());
+    }
+    let mut ext: Extension = serde_json::from_str(text)
+        .map_err(|e| format!("模块 JSON 解析失败：{e}{parse_hint}"))?;
+    if ext.category.trim().is_empty() {
+        ext.category = default_category.into();
+    }
+    if ext.icon.trim().is_empty() {
+        ext.icon = ext.name.trim().chars().next()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "模".into());
+    }
+    if ext.tags.trim().is_empty() {
+        ext.tags = default_tags.into();
+    }
+    validate_ai_extension(ext, existing)
+}
+
+/// 从本地 .json 文件导入独立模块：与 GitHub 导入同一大小上限
+/// 和校验；existing 由调用方剔除可替换的已导入自定义模块，
+/// 故重复导入同 id 是更新，与内置模块撞 id 仍拒绝。
+pub(crate) fn load_local_module(path: &std::path::Path,
+                                existing: &[Extension])
+    -> Result<Extension, String> {
+    let is_json = path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    if !is_json {
+        return Err("请选择 .json 模块文件".into());
+    }
+    let size = std::fs::metadata(path)
+        .map_err(|e| format!("读取模块文件失败：{e}"))?.len();
+    if size > 512 * 1024 {
+        return Err("模块文件超过 512KB，已拒绝导入".into());
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("读取模块文件失败：{e}"))?;
+    parse_module_json(&text, existing, "本地导入", "本地 自定义",
+        "（文件内容须为模块定义 JSON，如 robotblocks-extension.json）")
+}
+
 /// 从 GitHub 拉取并校验一个独立模块：大小封顶、JSON 须为
 /// Extension 结构、积木定义走与 AI/外部导入同一套校验
 /// （id/kind 唯一、ext_ 前缀、模板占位、模拟值），不合格整段
@@ -679,24 +729,9 @@ pub(crate) fn fetch_github_module(input: &str, existing: &[Extension])
                 resp.into_reader().take(512 * 1024 + 1)
                     .read_to_string(&mut text)
                     .map_err(|e| format!("读取模块文件失败：{e}"))?;
-                if text.len() > 512 * 1024 {
-                    return Err("模块文件超过 512KB，已拒绝导入".into());
-                }
-                let mut ext: Extension = serde_json::from_str(&text)
-                    .map_err(|e| format!(
-                        "模块 JSON 解析失败：{e}（仓库根目录须放                          robotblocks-extension.json，内容为模块定义）"))?;
-                if ext.category.trim().is_empty() {
-                    ext.category = "GitHub导入".into();
-                }
-                if ext.icon.trim().is_empty() {
-                    ext.icon = ext.name.trim().chars().next()
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "模".into());
-                }
-                if ext.tags.trim().is_empty() {
-                    ext.tags = "GitHub 自定义".into();
-                }
-                return validate_ai_extension(ext, existing);
+                return parse_module_json(&text, existing,
+                    "GitHub导入", "GitHub 自定义",
+                    "（仓库根目录须放 robotblocks-extension.json，内容为模块定义）");
             }
             Err(ureq::Error::Status(404, _)) => {
                 last_err = "仓库里没找到模块文件：根目录须放                     robotblocks-extension.json（或 extension.json），                    也可以直接贴模块 .json 文件的链接".into();
@@ -761,11 +796,37 @@ pub(crate) fn ext_panel_drag_zone(pointer: egui::Pos2, rect: egui::Rect,
     title || blank.iter().any(|r| r.contains(pointer))
 }
 
-/// 模块面板顶部拖动把手：固定 84x20 药丸，始终居中于预留的
-/// 24px 高拖动行。面板宽度、当前页签和下方内容变化都不改变
-/// 把手尺寸与纵向位置，避免三点看起来漂移或忽明忽暗。
-pub(crate) fn ext_panel_grip_rect(bar: egui::Rect) -> egui::Rect {
-    egui::Rect::from_center_size(bar.center(), egui::vec2(84.0, 20.0))
+/// 面板几何量化到整像素：位置/尺寸/chrome 每帧实测回写时，
+/// 分数像素会在鼠标移动触发的重绘里来回跳（egui 按物理像素
+/// 取整窗口矩形，回写值与设定值差半个像素，下一帧又跳回去），
+/// 居中的标题文字随之抖动。量化后设定值=回写值，帧间恒定。
+pub(crate) fn ext_panel_snap_pos(pos: egui::Pos2) -> egui::Pos2 {
+    egui::pos2(pos.x.round(), pos.y.round())
+}
+
+pub(crate) fn ext_panel_snap_size(size: egui::Vec2) -> egui::Vec2 {
+    egui::vec2(size.x.round(), size.y.round())
+}
+
+/// 模块面板三点：独立排在三个子面板页签之上，整组与顶部标题
+/// 一样按窗口实际中心居中。锚点用预留拖动行（整行占满内容区，
+/// 左右边距对称）的实测中心，而不是目标外框 pos+size/2：后者在
+/// chrome 校准/缩放当帧与实际窗口中心差几像素，三点会偏离标题
+/// 中心；实测行中心每帧与标题同中心，切换子面板/拖动/缩放时
+/// 三点始终居中不偏移。尺寸固定 84x20。
+/// 左上量化整像素：中心落在半像素时三点会抖。
+pub(crate) fn ext_panel_tab_dots_rect(row_rect: egui::Rect)
+                                      -> egui::Rect {
+    let r = egui::Rect::from_center_size(row_rect.center(),
+                                         egui::vec2(84.0, 20.0));
+    egui::Rect::from_min_size(ext_panel_snap_pos(r.min), r.size())
+}
+
+/// 三点与三个子面板一一对应：只有当前选中的那个发光，
+/// 未选中的灯灭。顺序与页签一致：模块 / AI 配置 / 代码反向。
+pub(crate) fn ext_panel_tab_dot_on(tab: &str, index: usize) -> bool {
+    matches!((tab, index),
+             ("modules", 0) | ("ai_config", 1) | ("code", 2))
 }
 
 /// 面板缩放方向位：左1 右2 上4 下8。指针落在边缘 8px 带内（含外侧 4px，
@@ -815,22 +876,24 @@ pub(crate) fn panel_resized_rect(start: egui::Rect, dirs: u8,
 /// 本帧 fixed_size = 目标外框 - chrome，外框即与目标一致、边框跟鼠标。
 pub(crate) fn ext_panel_fixed_size(outer: egui::Vec2, chrome: egui::Vec2)
                         -> egui::Vec2 {
-    egui::vec2((outer.x - chrome.x).max(200.0),
-               (outer.y - chrome.y).max(160.0))
+    ext_panel_snap_size(egui::vec2((outer.x - chrome.x).max(200.0),
+               (outer.y - chrome.y).max(160.0)))
 }
 
 pub(crate) fn ext_panel_measure_chrome(rect_size: egui::Vec2,
                             fixed_used: egui::Vec2) -> egui::Vec2 {
-    egui::vec2((rect_size.x - fixed_used.x).clamp(0.0, 80.0),
-               (rect_size.y - fixed_used.y).clamp(0.0, 80.0))
+    ext_panel_snap_size(egui::vec2(
+        (rect_size.x - fixed_used.x).clamp(0.0, 80.0),
+        (rect_size.y - fixed_used.y).clamp(0.0, 80.0)))
 }
 
 /// 面板位置钳制：标题栏始终留在屏幕内可抓回，不丢面板。
+/// 结果量化整像素，拖动/静止时标题文字不落在半像素上抖。
 pub(crate) fn clamp_ext_panel_pos(pos: egui::Pos2, size: egui::Vec2,
                        screen: egui::Rect) -> egui::Pos2 {
-    egui::pos2(
+    ext_panel_snap_pos(egui::pos2(
         pos.x.clamp(screen.left() - size.x + 90.0, screen.right() - 90.0),
-        pos.y.clamp(screen.top(), screen.bottom() - 42.0))
+        pos.y.clamp(screen.top(), screen.bottom() - 42.0)))
 }
 
 // ---------- 模块面板 / AI 扩展接口 / 代码反向生成 ----------
@@ -842,6 +905,28 @@ pub(crate) fn count_blocks_recursive(block: &Block) -> usize {
          &block.input, &block.input2].iter()
         .filter_map(|b| b.as_deref())
         .map(count_blocks_recursive).sum::<usize>()
+}
+
+/// 批量清理锁定槽误嵌（打开项目/恢复自动保存时调用）：
+/// 弹出的表达式放到原链右侧，不静默吞掉。
+pub(crate) fn sanitize_locked_slots(blocks: &mut Vec<Block>) {
+    let ejected = eject_locked_from(blocks);
+    blocks.extend(ejected);
+}
+
+/// 同上但弹出的块交回调用方（模块定义列表不能直接 append，
+/// 弹出的表达式应放回画布而不是混进定义列表）
+pub(crate) fn eject_locked_from(blocks: &mut Vec<Block>) -> Vec<Block> {
+    let mut ejected: Vec<Block> = Vec::new();
+    for b in blocks.iter_mut() {
+        let (hx, hy, before) = (b.x, b.y, ejected.len());
+        b.eject_locked_inputs(&mut ejected);
+        for (i, e) in ejected[before..].iter_mut().enumerate() {
+            e.x = hx + b.chain_width() + 24.0 + i as f32 * 24.0;
+            e.y = hy;
+        }
+    }
+    ejected
 }
 
 // ---------- 吸附目标收集 ----------
@@ -911,26 +996,35 @@ pub(crate) fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: us
         let mut lp = path.clone(); lp.push(2);
         let bool_slot = matches!(block.kind.as_str(),
             "logic_and" | "logic_or" | "logic_op");
-        out.push(SnapTarget { head, path: lp, kind: SnapKind::Input,
-            rect: sr(block.cmp_left_rect(origin)), bool_slot, capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
+        // 锁定下拉槽（SPI 总线号）不生成吸附目标，表达式嵌不进去
+        if !block.slot_locked(EditField::Left) {
+            out.push(SnapTarget { head, path: lp, kind: SnapKind::Input,
+                rect: sr(block.cmp_left_rect(origin)), bool_slot, capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
+        }
         let mut rp = path.clone(); rp.push(3);
-        out.push(SnapTarget { head, path: rp, kind: SnapKind::Input2,
-            rect: sr(block.cmp_right_rect(origin)), bool_slot, capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
+        if !block.slot_locked(EditField::Right) {
+            out.push(SnapTarget { head, path: rp, kind: SnapKind::Input2,
+                rect: sr(block.cmp_right_rect(origin)), bool_slot, capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
+        }
         // 自上而下：表达式压到双槽块头部上方即入最近的槽，
         // 不必前端小点精确对准槽中心（数学/数据表达式此前无反应主因）
         let header = sr(egui::Rect::from_min_size(origin,
             egui::vec2(block.width(), EXPR_H)));
-        let mut lp2 = path.clone(); lp2.push(2);
-        out.push(SnapTarget { head, path: lp2, kind: SnapKind::HeaderInput,
-            rect: sr(block.cmp_left_rect(origin)), bool_slot,
-            capture: header, flex: false });
-        let mut rp2 = path.clone(); rp2.push(3);
-        out.push(SnapTarget { head, path: rp2, kind: SnapKind::HeaderInput,
-            rect: sr(block.cmp_right_rect(origin)), bool_slot,
-            capture: header, flex: false });
+        if !block.slot_locked(EditField::Left) {
+            let mut lp2 = path.clone(); lp2.push(2);
+            out.push(SnapTarget { head, path: lp2, kind: SnapKind::HeaderInput,
+                rect: sr(block.cmp_left_rect(origin)), bool_slot,
+                capture: header, flex: false });
+        }
+        if !block.slot_locked(EditField::Right) {
+            let mut rp2 = path.clone(); rp2.push(3);
+            out.push(SnapTarget { head, path: rp2, kind: SnapKind::HeaderInput,
+                rect: sr(block.cmp_right_rect(origin)), bool_slot,
+                capture: header, flex: false });
+        }
     }
     // 单槽表达式槽（非/长度/绝对值/取整/调用表达式）
-    if block.is_unary_expr() {
+    if block.is_unary_expr() && !block.slot_locked(EditField::Left) {
         let mut lp = path.clone(); lp.push(2);
         out.push(SnapTarget { head, path: lp, kind: SnapKind::Input,
             rect: sr(block.not_slot_rect(origin)),
@@ -944,8 +1038,11 @@ pub(crate) fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: us
             flex: false });
     }
     // 参数槽（语句/C形头部右侧；模块定义参数名槽不吸附表达式）
+    // 锁定下拉槽（模式/电平/波特率/触发/定时器编号）不生成吸附
+    // 目标：拖表达式压到头部也不入槽，只能点开下拉在写死选项里选
     if block.shape() != Shape::Expr && block.has_param()
-        && !block.is_hat_shape() {
+        && !block.is_hat_shape()
+        && !block.slot_locked(EditField::Value) {
         out.push(SnapTarget { head, path: path.clone(), kind: SnapKind::Input,
             rect: sr(block.slot_rect(origin)),
             bool_slot: block.is_condition_slot() , capture: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO), flex: false });
@@ -992,17 +1089,24 @@ pub(crate) fn collect_targets_scaled(block: &Block, origin: egui::Pos2, head: us
             }
         }
     }
+    let input_field = if block.is_binary_expr() || block.is_unary_expr() {
+        EditField::Left
+    } else { EditField::Value };
     if let Some(e) = &block.input {
+        if !block.slot_locked(input_field) {
         let eo = origin + (block.input_origin(origin) - origin) * scale;
         path.push(2);
         collect_targets_scaled(e, eo, head, path, out, scale * EMBED_SCALE);
         path.pop();
+        }
     }
     if let Some(e) = &block.input2 {
-        let eo = origin + (block.input2_origin(origin) - origin) * scale;
-        path.push(3);
-        collect_targets_scaled(e, eo, head, path, out, scale * EMBED_SCALE);
-        path.pop();
+        if !block.slot_locked(EditField::Right) {
+            let eo = origin + (block.input2_origin(origin) - origin) * scale;
+            path.push(3);
+            collect_targets_scaled(e, eo, head, path, out, scale * EMBED_SCALE);
+            path.pop();
+        }
     }
     // 链尾底部（next）：判定区收紧，只覆盖尾部下方一小条
     match &block.next {
@@ -1241,7 +1345,8 @@ pub(crate) fn snap_candidates(targets: &[SnapTarget], drag: &Block,
             SnapKind::AdoptInput => {
                 // 语句自上而下压到独立表达式上：表达式收进语句参数槽
                 if is_expr || drag.is_hat() || drag.is_hat_shape()
-                    || !drag.has_param() { continue; }
+                    || !drag.has_param()
+                    || drag.slot_locked(EditField::Value) { continue; }
                 if drag.is_condition_slot() && !t.bool_slot && !t.flex {
                     continue;
                 }
@@ -1522,6 +1627,43 @@ pub(crate) fn apply_snap(canvas: &mut Vec<Block>, drag: usize,
               target: &SnapTarget) -> Option<usize> {
     if drag >= canvas.len() || target.head >= canvas.len() || drag == target.head {
         return None;
+    }
+    // 锁定下拉槽兜底：collect 已不生成这类目标，但旧目标/收纳路径
+    // 也不能把表达式塞进模式/电平/波特率等写死选项槽
+    if target.kind == SnapKind::AdoptInput
+        && canvas[drag].slot_locked(EditField::Value) {
+        return None;
+    }
+    if target.kind == SnapKind::Input2 && target.path.is_empty() {
+        return None;
+    }
+    if matches!(target.kind, SnapKind::Input | SnapKind::Input2
+                | SnapKind::HeaderInput) {
+        let host_path: Vec<u8> = match target.kind {
+            SnapKind::Input2 => target.path[..target.path.len() - 1].to_vec(),
+            SnapKind::HeaderInput | SnapKind::Input
+                if matches!(target.path.last(), Some(&2) | Some(&3))
+                    && canvas[target.head]
+                        .get_path(&target.path[..target.path.len() - 1])
+                        .map(|b| b.is_binary_expr() || b.is_unary_expr())
+                        .unwrap_or(false) =>
+                target.path[..target.path.len() - 1].to_vec(),
+            _ => target.path.clone(),
+        };
+        let host = canvas[target.head].get_path(&host_path);
+        let field = match host {
+            Some(h) if h.is_binary_expr() =>
+                if target.kind == SnapKind::Input2
+                    || (target.kind == SnapKind::HeaderInput
+                        && target.path.last() == Some(&3)) {
+                    EditField::Right
+                } else { EditField::Left },
+            Some(h) if h.is_unary_expr() => EditField::Left,
+            _ => EditField::Value,
+        };
+        if host.map(|b| b.slot_locked(field)).unwrap_or(false) {
+            return None;
+        }
     }
     if target.kind == SnapKind::AdoptInput {
         let mut dragged = canvas.remove(drag);
@@ -2469,10 +2611,23 @@ pub(crate) fn rename_in_block(b: &mut Block, old: &str, new: &str, is_module: bo
     }
 }
 
-/// 三角删除探测：快速拖向垃圾桶时，判定区沿速度方向扩展为三角形。
-/// 慢速（<900px/s）返回 None，判定与显示 54x54 完全一致。
-/// 三角形：顶点在垃圾桶中心沿速度方向前方 reach 处（覆盖过冲），
-/// 底边在中心后方（覆盖欠冲），底宽随速度增大；reach/half 均有上限防误判。
+/// 垃圾桶删除判定只看鼠标指针，不看积木包围盒：长积木尾巴
+/// 扫过垃圾桶不再误删，只有指针本身进判定区才删。
+/// 指针隐藏半径故意取小（5px），垃圾桶进入半径 34px
+/// （约覆盖 54x54 显示框），两者相加为进入距离；
+/// 退出半径放大到 48px 形成滞回带：已触发后指针退到
+/// 进入/退出之间仍保持删除状态，退过退出半径才取消，
+/// 再回来必须重新进入进入半径，边界来回不抖动误判。
+pub(crate) const TRASH_POINTER_RADIUS: f32 = 5.0;
+pub(crate) const TRASH_ENTER_RADIUS: f32 = 34.0;
+pub(crate) const TRASH_EXIT_RADIUS: f32 = 48.0;
+
+/// 三角删除探测：快速拖向垃圾桶时，判定区沿速度方向
+/// 向欠冲一侧扩展为小三角形，松手稍早也能删。
+/// 慢速（<900px/s）返回 None；轨迹横向偏差须小（对准），
+/// 且指针须在垃圾桶前方（欠冲侧）——已越过中心继续远离
+/// 时不再靠三角新触发，只靠滞回退出半径维持已触发状态，
+/// 防快速扫过/远离时误吸。三角尺寸封顶，远小于旧版。
 pub(crate) fn trash_triangle(pointer: egui::Pos2, trash: egui::Rect,
                   vel: egui::Vec2) -> Option<[egui::Pos2; 3]> {
     let speed = vel.length();
@@ -2480,16 +2635,16 @@ pub(crate) fn trash_triangle(pointer: egui::Pos2, trash: egui::Rect,
     let dir = vel / speed;
     let center = trash.center();
     let to_center = center - pointer;
-    // 朝向校验：指针轨迹须对准垃圾桶（横向偏差小），
-    // 且未远离（前方 460px 内，或已过冲到中心后方 reach 内）
     let along = to_center.dot(dir);
     let lateral = to_center.dot(egui::vec2(-dir.y, dir.x)).abs();
-    let reach = (70.0 + (speed - 900.0) * 0.06).clamp(70.0, 180.0);
-    if lateral > 110.0 || along > 460.0 || along < -reach { return None; }
-    let half = (40.0 + (speed - 900.0) * 0.03).clamp(40.0, 95.0);
+    // along>0 欠冲（还没到中心）；along 略负是刚越过中心，
+    // 再远就是远离，不给三角。along 过大是还离得远。
+    if lateral > 36.0 || along > 190.0 || along < -12.0 { return None; }
+    let reach = (64.0 + (speed - 900.0) * 0.02).clamp(64.0, 96.0);
+    let half = (26.0 + (speed - 900.0) * 0.008).clamp(26.0, 38.0);
     let perp = egui::vec2(-dir.y, dir.x);
     let apex = center + dir * reach;
-    let base = center - dir * (reach * 0.65);
+    let base = center - dir * (reach * 0.85);
     Some([apex, base + perp * half, base - perp * half])
 }
 
@@ -2530,7 +2685,7 @@ pub(crate) fn reset_view_pan(canvas_rect: egui::Rect, blocks: &[Block]) -> egui:
     }
 }
 
-/// 拖拽链屏幕包围盒（删除判定以积木本体为准，不看鼠标）
+/// 拖拽链屏幕包围盒（功能区删除判定用；垃圾桶判定不看它）
 pub(crate) fn block_screen_rect(b: &Block, canvas_rect: egui::Rect,
                      pan: egui::Vec2, zoom: f32) -> egui::Rect {
     let pos = canvas_rect.min + pan + egui::vec2(b.x, b.y) * zoom;
@@ -2538,31 +2693,24 @@ pub(crate) fn block_screen_rect(b: &Block, canvas_rect: egui::Rect,
         egui::vec2(b.chain_width() * zoom, b.chain_height() * zoom))
 }
 
-/// 松手删除判定（积木本体）：拖拽链包围盒与垃圾桶判定区（72x72）
-/// 重叠面积达到垃圾桶面积 18%，或积木中心进入判定区，即删除；
-/// 鼠标在桶上但积木没碰到不删，积木碰到但鼠标在别处也删。
-/// 快速拖动三角探测同样以积木中心/前端为准（三角隐形）。
-pub(crate) fn block_in_trash_zone(block: egui::Rect, trash: egui::Rect,
-                       vel: egui::Vec2) -> bool {
-    let zone = trash.expand(9.0);
-    let inter = block.intersect(zone);
-    let overlap = if inter.is_positive() {
-        inter.width() * inter.height() } else { 0.0 };
-    if overlap >= trash.width() * trash.height() * 0.18
-        || zone.contains(block.center()) {
+/// 垃圾桶删除状态（滞回）：armed 为上一帧是否已触发。
+/// 进入：指针小半径碰到进入半径，或快速欠冲进入三角区；
+/// 保持：已触发且指针未退过退出半径；
+/// 取消：退过退出半径且不在三角区（停在欠冲三角外也取消，
+/// 快速甩入才删、停住不删，防扫过误删）。
+pub(crate) fn trash_delete_armed(armed: bool, pointer: egui::Pos2,
+                      trash: egui::Rect, vel: egui::Vec2) -> bool {
+    let dist = (pointer - trash.center()).length();
+    if dist <= TRASH_ENTER_RADIUS + TRASH_POINTER_RADIUS {
         return true;
     }
-    // 三角探测：以积木中心轨迹对准垃圾桶，中心或朝向前端进入三角区
-    let center = block.center();
-    if let Some(tri) = trash_triangle(center, trash, vel) {
-        let front = center + vel.normalized() * (block.width() / 2.0);
-        return point_in_triangle(center, tri)
-            || point_in_triangle(front, tri)
-            || [block.left_top(), block.right_top(),
-                block.left_bottom(), block.right_bottom()]
-                .iter().any(|c| point_in_triangle(*c, tri));
+    if armed && dist <= TRASH_EXIT_RADIUS + TRASH_POINTER_RADIUS {
+        return true;
     }
-    false
+    match trash_triangle(pointer, trash, vel) {
+        Some(tri) => point_in_triangle(pointer, tri),
+        None => false,
+    }
 }
 
 /// 功能区删除判定（积木本体）：包围盒进入左侧功能区的宽度
@@ -2626,6 +2774,111 @@ impl Block {
             | ("hw_timer_stop", Value) => HW_TIMERS,
             _ => return None,
         })
+    }
+    /// 引脚槽（下拉里除 ATmega328P 编号外还可自定义输入，
+    /// 适配 ESP32/STM32 等其它主板的引脚命名）
+    pub(crate) fn is_pin_field(&self, field: EditField) -> bool {
+        use EditField::*;
+        matches!((self.kind.as_str(), field),
+            ("hw_pin", Value)
+            | ("hw_pin_mode", Left) | ("hw_digital_write", Left)
+            | ("hw_digital_read", Left) | ("hw_analog_read", Left)
+            | ("hw_pwm_write", Left) | ("hw_pwm_frequency", Left)
+            | ("hw_interrupt_enable", Left)
+            | ("hw_interrupt_triggered", Left)
+            | ("hw_pin_toggle", Value)
+            | ("hw_interrupt_disable", Value)
+            | ("hw_interrupt_clear", Value))
+    }
+    /// 自定义引脚归一：纯数字编号（38）、板上命名（GPIO21/PA5/
+    /// P1_13/D21/A6/LED_BUILTIN/P1.13）都可，空格去掉、字母大写，
+    /// 同一引脚不同写法归一成同一标识。空/含运算符/超长不合法。
+    pub(crate) fn hw_custom_pin(text: &str) -> Option<String> {
+        let t: String = text.trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .chars().filter(|c| !c.is_whitespace()).collect();
+        if t.is_empty() || t.len() > 24 { return None; }
+        if t.chars().all(|c| c.is_ascii_digit()) {
+            return t.parse::<u64>().ok()
+                .filter(|v| *v <= 9999).map(|v| v.to_string());
+        }
+        let mut chars = t.chars();
+        let first = chars.next().unwrap();
+        if !(first.is_ascii_alphabetic() || first == '_') { return None; }
+        if !t.chars().all(|c| c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '.' | '-')) { return None; }
+        if !t.chars().last().unwrap().is_ascii_alphanumeric() {
+            return None;
+        }
+        Some(t.to_uppercase())
+    }
+    /// 引脚状态键：328P 编号归一成数字（D13->13、A0->14），
+    /// 自定义引脚归一成大写命名；代码生成与试运行共用同一键。
+    pub(crate) fn hw_pin_key(text: &str) -> Option<String> {
+        if let Some(n) = Self::hw_pin_number(text) {
+            return Some(n.to_string());
+        }
+        Self::hw_custom_pin(text)
+    }
+    /// 锁定下拉槽：只能在写死的几样里选，不接受表达式嵌入顶替。
+    /// 模式（输入/输出/上拉/下拉）、电平（高/低）、波特率、触发方式
+    /// 是枚举值，变量/引脚块嵌进去语义就错了（将引脚 D0 设为【引脚 D5】、
+    /// 串口以波特率【变量】初始化）；串口/I2C/SPI 总线号、定时器编号
+    /// 是硬件资源编号，同样只下拉选。引脚槽不锁：引脚可以是变量
+    /// （循环扫引脚）或引脚块；占空比/频率/延时/发送数据等数值槽不锁，
+    /// 可以嵌入表达式计算。
+    pub(crate) fn slot_locked(&self, field: EditField) -> bool {
+        use EditField::*;
+        matches!((self.kind.as_str(), field),
+            ("hw_pin_mode", Value) | ("hw_digital_write", Value)
+            | ("hw_serial_init", Value)
+            | ("hw_interrupt_enable", Value)
+            | ("hw_serial_init", Left) | ("hw_serial_write", Left)
+            | ("hw_serial_available", Left) | ("hw_serial_read", Left)
+            | ("hw_i2c_init", Left) | ("hw_i2c_write", Left)
+            | ("hw_i2c_scan", Left) | ("hw_spi_init", Left)
+            | ("hw_spi_write", Left) | ("hw_spi_transfer", Left)
+            | ("hw_timer_start", Left) | ("hw_timer_read", Left)
+            | ("hw_timer_stop", Value))
+    }
+    /// 锁定槽默认值（旧存档/导入时槽里误嵌表达式、文本已被顶掉时恢复）
+    fn locked_slot_default(&self, field: EditField) -> &'static str {
+        use EditField::*;
+        match (self.kind.as_str(), field) {
+            ("hw_pin_mode", Value) => "输出",
+            ("hw_digital_write", Value) => "高电平",
+            ("hw_serial_init", Value) => "115200",
+            ("hw_interrupt_enable", Value) => "上升沿",
+            _ => "0", // 总线号 / 定时器编号
+        }
+    }
+    /// 把锁定槽里误嵌的表达式弹出（旧存档/导入文件可能带这种块），
+    /// 槽文本为空时恢复下拉默认值；弹出的块收集到 ejected 不丢失。
+    pub(crate) fn eject_locked_inputs(&mut self, ejected: &mut Vec<Block>) {
+        // input 对应字段：双槽表达式/单槽表达式=左槽，语句参数槽=Value
+        let input_field = if self.is_binary_expr() || self.is_unary_expr() {
+            EditField::Left
+        } else { EditField::Value };
+        if self.slot_locked(input_field) {
+            if let Some(e) = self.input.take() { ejected.push(*e); }
+            let text = if input_field == EditField::Left {
+                &mut self.left_text
+            } else { &mut self.value };
+            if text.trim().is_empty() {
+                *text = self.locked_slot_default(input_field).into();
+            }
+        }
+        if self.slot_locked(EditField::Right) {
+            if let Some(e) = self.input2.take() { ejected.push(*e); }
+            if self.right_text.trim().is_empty() {
+                self.right_text =
+                    self.locked_slot_default(EditField::Right).into();
+            }
+        }
+        for child in [&mut self.next, &mut self.body, &mut self.body2,
+                      &mut self.input, &mut self.input2] {
+            if let Some(c) = child { c.eject_locked_inputs(ejected); }
+        }
     }
     /// 引脚名归一：D13 -> 13，A0 -> 14（328P 上 A0 即数字 14），
     /// 纯数字/变量名原样。代码生成与试运行共用，保证同一引脚同一状态。
@@ -2741,7 +2994,7 @@ impl Block {
             | "hw_pin"
             | "hw_digital_read" | "hw_analog_read"
             | "hw_serial_available" | "hw_serial_read"
-            | "hw_i2c_read" | "hw_i2c_scan"
+            | "hw_i2c_read" | "hw_i2c_scan" | "hw_spi_transfer"
             | "hw_interrupt_triggered" | "hw_timer_read"
             | "hw_millis" | "hw_micros"
                 => Shape::Expr,
@@ -2834,7 +3087,7 @@ impl Block {
             | "py_convert" | "py_builtin" | "py_method"
             | "hw_digital_read" | "hw_analog_read"
             | "hw_serial_available" | "hw_serial_read"
-            | "hw_i2c_read" | "hw_i2c_scan" | "hw_spi_transfer"
+            | "hw_i2c_read" | "hw_i2c_scan"
             | "hw_interrupt_triggered" | "hw_timer_read")
     }
     pub(crate) fn unary_label(&self) -> String {
@@ -2969,7 +3222,12 @@ impl Block {
     }
     pub(crate) fn header_w(&self) -> f32 {
         if self.is_two_slot() {
-            self.second_slot_x() + self.slot_w() + BLOCK_TRAILING_PAD
+            // 后缀（初始化/Hz/毫秒）画在后槽之后，宽度必须一并算入，
+            // 否则文字会画到积木框外（串口初始化/PWM 频率等）
+            self.second_slot_x() + self.slot_w()
+                + if self.suffix().is_empty() { BLOCK_TRAILING_PAD }
+                  else { SUFFIX_GAP + Self::text_w(self.suffix())
+                         + BLOCK_TRAILING_PAD }
         } else if self.has_param() {
             let slot_end = if self.is_two_slot() {
                 self.second_slot_x() + self.slot_w()
@@ -3269,6 +3527,14 @@ impl Block {
                     Self::hw_pin_number(t).unwrap().to_string()
                 }
             }
+            // 自定义引脚（已归一的大写命名/纯数字编号）按字面量生成：
+            // GPIO21/PA5 等标识符原样，P1.13 等非标识符加引号；
+            // 混合大小写无数字的标识符是变量引用，不当引脚字面量
+            'p' if Self::hw_custom_pin(t).as_deref() == Some(t) => {
+                if t.parse::<f64>().is_ok() || py_is_ident(t) {
+                    t.to_string()
+                } else { format!("{t:?}") }
+            }
             'p' | 't' => {
                 if t.starts_with('"') || t.starts_with('\'')
                     || t.parse::<f64>().is_ok() || py_is_ident(t)
@@ -3294,9 +3560,8 @@ impl Block {
         };
         match code {
             'p' => match &value {
-                Value::Str(t) if Self::hw_pin_number(t).is_some() =>
-                    Ok(Value::Str(
-                        Self::hw_pin_number(t).unwrap().to_string())),
+                Value::Str(t) if Self::hw_pin_key(t).is_some() =>
+                    Ok(Value::Str(Self::hw_pin_key(t).unwrap())),
                 Value::Num(n) if n.is_finite() && n.fract() == 0.0
                     && *n >= 0.0 => Ok(Value::Str(fmt_num(Some(*n)))),
                 Value::Str(t) if !t.trim().is_empty() =>

@@ -9,28 +9,42 @@
 
 
     #[test]
-    fn trash_triangle_fast_drag() {
+    fn trash_pointer_small_radius_triangle_hysteresis() {
+        // 垃圾桶 54x54，中心 (927,627)
         let trash = egui::Rect::from_min_size(
             egui::pos2(900.0, 600.0), egui::vec2(54.0, 54.0));
-        // 慢速：无三角扩展，默认判定由显示 54 扩大为 72（每边 +9）
         let slow = egui::vec2(300.0, 200.0);
-        assert!(trash_triangle(egui::pos2(800.0, 550.0), trash, slow).is_none());
-        // 判定看积木本体不看鼠标：积木没碰到桶不删，碰到删
-        let blk = |x: f32, y: f32| egui::Rect::from_min_size(
-            egui::pos2(x, y), egui::vec2(120.0, 44.0));
-        assert!(!block_in_trash_zone(blk(700.0, 600.0), trash, slow));
-        assert!(block_in_trash_zone(blk(850.0, 605.0), trash, slow));
-        assert!(block_in_trash_zone(blk(900.0, 600.0), trash, slow));
-        assert!(!block_in_trash_zone(blk(900.0, 700.0), trash, slow));
-        // 快速朝向垃圾桶：欠冲与过冲都在三角区内（以积木中心为准）
+        let at = |x: f32| egui::pos2(x, 627.0);
+        // 只看指针小半径：指针远离不删（长积木尾巴扫过也不删，
+        // 判定接口根本不收积木包围盒）；指针进进入半径才触发
+        assert!(!trash_delete_armed(false, at(700.0), trash, slow));
+        assert!(!trash_delete_armed(false, at(880.0), trash, slow)); // 距中心 47>39
+        assert!(trash_delete_armed(false, at(900.0), trash, slow));  // 距中心 27
+        assert!(trash_delete_armed(false, trash.center(), trash, slow));
+        // 滞回：已触发退到 47 仍保持，退过退出半径 53 取消；
+        // 取消后回到 47 不重新触发，必须重新进进入半径
+        assert!(trash_delete_armed(true, at(880.0), trash, slow));
+        assert!(!trash_delete_armed(true, at(870.0), trash, slow)); // 距中心 57>53
+        assert!(!trash_delete_armed(false, at(880.0), trash, slow));
+        assert!(trash_delete_armed(false, at(895.0), trash, slow));
+        // 快速欠冲：指针还没进进入半径，轨迹对准且在三角区内触发；
+        // 同位置慢速/停住不触发（扫过停住不误删）
         let fast = egui::vec2(1600.0, 0.0);
-        assert!(block_in_trash_zone(blk(765.0, 605.0), trash, fast));
-        assert!(block_in_trash_zone(blk(930.0, 605.0), trash, fast));
-        // 快速但方向不对准（横向偏差大）：无扩展
-        assert!(trash_triangle(egui::pos2(800.0, 300.0), trash, fast).is_none());
-        // 快速远离垃圾桶：无扩展
-        assert!(trash_triangle(egui::pos2(800.0, 627.0), trash,
+        assert!(trash_triangle(at(875.0), trash, fast).is_some());
+        assert!(trash_delete_armed(false, at(875.0), trash, fast));
+        assert!(!trash_delete_armed(false, at(875.0), trash, slow));
+        // 快速但还离得远 / 横向不对准 / 远离方向：无三角、不触发
+        assert!(!trash_delete_armed(false, at(760.0), trash, fast));
+        assert!(trash_triangle(egui::pos2(875.0, 560.0), trash, fast).is_none());
+        assert!(!trash_delete_armed(false, egui::pos2(875.0, 560.0), trash, fast));
+        assert!(trash_triangle(at(875.0), trash,
                                egui::vec2(-1600.0, 0.0)).is_none());
+        assert!(!trash_delete_armed(false, at(875.0), trash,
+                                    egui::vec2(-1600.0, 0.0)));
+        // 快速过冲：已触发靠滞回退出半径维持，未触发不靠三角新吸
+        assert!(trash_delete_armed(true, at(975.0), trash, fast));  // 距中心 48<=53
+        assert!(!trash_delete_armed(false, at(975.0), trash, fast));
+        assert!(!trash_delete_armed(true, at(990.0), trash, fast)); // 距中心 63>53
         // 属性框嵌入显示名
         let var = Block::var_block("var_get", "变量 A".into(),
                                    [255, 55, 95], "", "A");
@@ -379,19 +393,23 @@
             .map(|i| flyout_fade_alpha(i as f32 / 16.0)).collect();
         assert!(alphas.windows(2).all(|w| w[1] >= w[0]));
         assert!(alphas.windows(2).all(|w| w[1] - w[0] <= 32));
-        // 悬浮积木栏按最长积木定宽：完整显示不截断，下限/上限钳制
-        assert_eq!(flyout_panel_width(200.0, 1400.0, 100.0), 280.0);
-        assert_eq!(flyout_panel_width(320.0, 1400.0, 100.0), 368.0);
-        assert!(!flyout_truncated(320.0,
-            flyout_panel_width(320.0, 1400.0, 100.0) - 40.0));
-        assert_eq!(flyout_panel_width(900.0, 1400.0, 100.0), 540.0);
-        assert_eq!(flyout_panel_width(900.0, 700.0, 100.0), 480.0);
-        // 悬浮矩形贴分类栏右侧、与画布同高（覆盖画布不推挤）
-        let r = flyout_overlay_rect(100.0, 52.0, 800.0, 368.0);
-        assert_eq!(r.left(), 100.0);
-        assert_eq!(r.right(), 468.0);
-        assert_eq!(r.top(), 52.0);
-        assert_eq!(r.bottom(), 800.0);
+        // 积木栏占位侧栏：默认 232 不自动扩宽，拖右边缘改宽并钳制
+        assert_eq!(FLYOUT_DEFAULT_WIDTH, 232.0);
+        assert_eq!(flyout_width_clamp(232.0, 1400.0, 100.0, 350.0), 232.0);
+        assert_eq!(flyout_width_clamp(100.0, 1400.0, 100.0, 350.0), 200.0);
+        assert_eq!(flyout_width_clamp(900.0, 1400.0, 100.0, 350.0), 640.0);
+        // 小窗口上限收窄保画布：1200-100-350-240=510
+        assert_eq!(flyout_width_clamp(900.0, 1200.0, 100.0, 350.0), 510.0);
+        assert_eq!(flyout_width_clamp(f32::NAN, 1400.0, 100.0, 350.0), 232.0);
+        // 拖宽：起始宽 + 位移；拖过头钳到上下限
+        assert_eq!(flyout_resized_width(232.0, 148.0, 1400.0, 100.0, 350.0),
+                   380.0);
+        assert_eq!(flyout_resized_width(232.0, -100.0, 1400.0, 100.0, 350.0),
+                   200.0);
+        assert_eq!(flyout_resized_width(232.0, 900.0, 1400.0, 100.0, 350.0),
+                   640.0);
+        // 拖宽到 380 后长积木（如串口初始化约 340）不再截断
+        assert!(!flyout_truncated(340.0, 380.0 - 32.0));
     }
 
     #[test]
@@ -437,6 +455,29 @@
         assert!(github_module_urls(
             "https://github.com/a/b/blob/main/readme.md").is_err());
         assert!(github_module_urls("https://github.com/onlyowner").is_err());
+        // 本地加号格导入：.json 文件走与 GitHub 同一校验，
+        // 非 json/坏 JSON/超限拒绝，空分类回填本地导入
+        let local_json = r#"{"id":"local_mod","name":"本地模块",
+            "description":"","category":"","icon":"","tags":"",
+            "available":true,"colour":[0,122,255],"sections":[
+            {"title":"示例","blocks":[{"kind":"ext_local_run",
+            "label":"本地运行","default_value":"","has_param":false,
+            "expr":false,"bool_expr":false,"code":"local.run()",
+            "sim":null,"param_text":false}]}]}"#;
+        let local_path = std::env::temp_dir().join(format!(
+            "robotblocks-local-module-{}.json", std::process::id()));
+        std::fs::write(&local_path, local_json).unwrap();
+        let local_ext = load_local_module(&local_path, &exts).unwrap();
+        assert_eq!(local_ext.id, "local_mod");
+        assert_eq!(local_ext.category, "本地导入");
+        assert_eq!(local_ext.icon, "本");
+        let _ = std::fs::remove_file(&local_path);
+        assert!(load_local_module(
+            std::path::Path::new("module.txt"), &exts).is_err());
+        assert!(parse_module_json("{bad", &exts, "本地导入",
+            "本地 自定义", "").is_err());
+        assert!(parse_module_json(&" ".repeat(512 * 1024 + 1),
+            &exts, "本地导入", "本地 自定义", "").is_err());
         let mut recent = vec!["servo".to_string()];
         push_recent(&mut recent, "led");
         push_recent(&mut recent, "servo");
@@ -540,34 +581,6 @@
         assert!(serial_read_is_timeout(std::io::ErrorKind::WouldBlock));
         assert!(!serial_read_is_timeout(std::io::ErrorKind::BrokenPipe));
         assert!(!serial_read_is_timeout(std::io::ErrorKind::NotFound));
-        // 波特率子菜单安全三角：斜向移往子菜单途中不收起，远离则不在
-        let submenu = egui::Rect::from_min_size(
-            egui::pos2(300.0, 100.0), egui::vec2(118.0, 160.0));
-        let apex = egui::pos2(220.0, 110.0); // 指针在波特率行上的位置
-        assert!(baud_safe_triangle_contains(
-            egui::pos2(270.0, 180.0), apex, submenu, false),
-            "斜向途中应在安全三角内");
-        assert!(!baud_safe_triangle_contains(
-            egui::pos2(270.0, 320.0), apex, submenu, false),
-            "远离下方不应在安全三角内");
-        assert!(!baud_safe_triangle_contains(
-            egui::pos2(180.0, 110.0), apex, submenu, false),
-            "反方向不应在安全三角内");
-        // 子菜单翻到左侧展开时底边取右边缘
-        let left_sub = egui::Rect::from_min_size(
-            egui::pos2(80.0, 100.0), egui::vec2(118.0, 160.0));
-        assert!(baud_safe_triangle_contains(
-            egui::pos2(210.0, 180.0), egui::pos2(240.0, 110.0),
-            left_sub, true));
-        // 波特率选项按下即选：父菜单按下时先关闭，clicked 到不了
-        assert!(baud_option_chosen(false, true, true),
-            "悬停选项上按下应选中");
-        assert!(baud_option_chosen(true, false, false),
-            "clicked 兜底应选中");
-        assert!(!baud_option_chosen(false, true, false),
-            "只是悬停不应选中");
-        assert!(!baud_option_chosen(false, false, true),
-            "在选项外按下不应选中");
     }
 
     #[test]
@@ -716,12 +729,30 @@
                    + MID_LABEL_GAP);
         assert!(pwm.width() - (pwm.second_slot_x() + pwm.slot_w())
                 >= BLOCK_TRAILING_PAD);
+        // 双槽后缀（初始化/Hz/毫秒）必须计入宽度，文字不出框
+        for kind in ["hw_serial_init", "hw_pwm_frequency",
+                     "hw_i2c_init", "hw_spi_init", "hw_timer_start"] {
+            let b = find(kind);
+            assert!(!b.suffix().is_empty(), "{kind} 应有后缀");
+            assert!(b.width() >= b.second_slot_x() + b.slot_w()
+                    + SUFFIX_GAP + Block::text_w(b.suffix())
+                    + BLOCK_TRAILING_PAD,
+                    "{kind} 后缀「{}」出框", b.suffix());
+        }
         // 形状：读数为表达式（数字读/中断为布尔六边形），其余为语句
         let mut read = Block::hw("hw_digital_read", "引脚",
                                  [10,132,255], "D13", "");
         assert_eq!(read.shape(), Shape::Expr);
         assert!(read.is_bool_expr() && read.is_unary_expr());
         assert_eq!(read.expr_code(), "hw.digital_read(13)");
+        // SPI 传输是双槽表达式 SPI【0】传输【255】，形状必须登记为 Expr，
+        // 否则按语句绘制只剩 SPI【255】+ 长空白尾巴
+        let spi = find("hw_spi_transfer");
+        assert_eq!(spi.shape(), Shape::Expr);
+        assert!(spi.is_binary_expr() && !spi.is_unary_expr());
+        assert_eq!(spi.op_display(), "传输");
+        assert!(spi.width() >= spi.cmp_right_rect(egui::Pos2::ZERO).right()
+                + spi.expr_pad());
         // 代码生成：hw.* 通用接口占位，模式/电平归一化
         let mode = Block::hw("hw_pin_mode", "将引脚",
                              [10,132,255], "D13", "输出");
@@ -777,12 +808,154 @@
         assert_eq!(pin_a.eval_expr(&mut HashMap::new(), &mut Vec::new(),
                                    &HashMap::new(), 0),
                    Ok(Value::Num(14.0)));
+        // 自定义引脚（其它主板）：下拉外可输入 GPIO21/PA5/38 等，
+        // 归一后代码/试运行同一标识；不合法名拒绝
+        assert!(find("hw_pin_mode").is_pin_field(EditField::Left));
+        assert!(find("hw_pin").is_pin_field(EditField::Value));
+        assert!(!find("hw_pin_mode").is_pin_field(EditField::Value));
+        assert!(!find("hw_serial_init").is_pin_field(EditField::Left));
+        assert_eq!(Block::hw_custom_pin(" gpio 21 ").as_deref(),
+                   Some("GPIO21"));
+        assert_eq!(Block::hw_custom_pin("pa5").as_deref(), Some("PA5"));
+        assert_eq!(Block::hw_custom_pin("038").as_deref(), Some("38"));
+        assert_eq!(Block::hw_custom_pin("P1_13").as_deref(),
+                   Some("P1_13"));
+        assert_eq!(Block::hw_custom_pin(""), None);
+        assert_eq!(Block::hw_custom_pin("GPIO+1"), None);
+        assert_eq!(Block::hw_custom_pin("21A"), None);
+        let custom_mode = Block::hw("hw_pin_mode", "将引脚",
+                                    [10,132,255], "GPIO21", "输出");
+        assert_eq!(custom_mode.code(0),
+                   "hw.pin_mode(GPIO21, \"output\")\n");
+        let custom_write = Block::hw("hw_digital_write", "引脚",
+                                     [10,132,255], "PA5", "高电平");
+        let mut custom_read = Block::hw("hw_digital_read", "引脚",
+                                        [10,132,255], "pa5", "");
+        let mut chain2 = custom_write.clone();
+        let mut print2 = Block::new("text_print", "输出",
+                                    [255,159,10], "");
+        print2.input = Some(Box::new(custom_read.clone()));
+        chain2.next = Some(Box::new(print2));
+        let (_, out) = run_block(&chain2);
+        assert_eq!(out, vec!["True".to_string()], "{out:?}");
+        custom_read.left_text = "38".into();
+        assert_eq!(custom_read.expr_code(), "hw.digital_read(38)");
+        let pin_custom = Block::new("hw_pin", "引脚",
+                                    [10,132,255], "GPIO21");
+        assert_eq!(pin_custom.expr_code(), "GPIO21");
+        assert_eq!(pin_custom.eval_expr(&mut HashMap::new(),
+                                        &mut Vec::new(),
+                                        &HashMap::new(), 0),
+                   Ok(Value::Str("GPIO21".into())));
+        // 混合大小写标识符仍是变量引用，不被当引脚字面量大写
+        assert_eq!(Block::hw_code_arg("my_pin", 'p'), "my_pin");
         // 旧存档逗号参数仍兼容
         let old = Block::new("hw_pin_mode", "将引脚",
                              [10,132,255], "13, 输出");
         assert_eq!(old.code(0), "hw.pin_mode(13, \"output\")\n");
         assert!(block_has_hw(&chain));
         assert!(block_matches_search("引脚 高电平", "硬件", "引脚", &write));
+    }
+
+    #[test]
+    fn hw_locked_dropdown_slots() {
+        let hw = |kind: &str, left: &str, value: &str|
+            Block::hw(kind, "硬件", [10,132,255], left, value);
+        // 枚举/资源编号槽锁定：模式/电平/波特率/触发/总线/定时器编号
+        for (kind, field) in [
+            ("hw_pin_mode", EditField::Value),
+            ("hw_digital_write", EditField::Value),
+            ("hw_serial_init", EditField::Value),
+            ("hw_interrupt_enable", EditField::Value),
+            ("hw_timer_stop", EditField::Value),
+            ("hw_serial_available", EditField::Left),
+            ("hw_serial_read", EditField::Left),
+            ("hw_i2c_scan", EditField::Left),
+            ("hw_spi_transfer", EditField::Left),
+            ("hw_timer_read", EditField::Left),
+        ] {
+            assert!(hw(kind, "0", "0").slot_locked(field),
+                    "{kind} 应锁定");
+        }
+        // 引脚与数值槽不锁：引脚可变量/引脚块，数值可表达式计算
+        for (kind, field) in [
+            ("hw_pin_toggle", EditField::Value),
+            ("hw_digital_read", EditField::Left),
+            ("hw_analog_read", EditField::Left),
+            ("hw_pwm_write", EditField::Value),
+            ("hw_pwm_frequency", EditField::Value),
+            ("hw_serial_write", EditField::Value),
+            ("hw_spi_transfer", EditField::Right),
+            ("hw_delay_ms", EditField::Value),
+        ] {
+            assert!(!hw(kind, "0", "0").slot_locked(field),
+                    "{kind} 不应锁定");
+        }
+        // 锁定槽不生成吸附目标，自由槽照常生成
+        let var = Block::var_block("var_get", "变量 A".into(),
+                                   [255,55,95], "", "A");
+        for kind in ["hw_pin_mode", "hw_serial_init",
+                     "hw_digital_write", "hw_interrupt_enable"] {
+            let host = hw(kind, "D13", "输出");
+            let mut ts = Vec::new();
+            collect_targets(&host, egui::Pos2::ZERO, 0,
+                            &mut Vec::new(), &mut ts);
+            assert!(!ts.iter().any(|t| matches!(t.kind,
+                SnapKind::Input | SnapKind::HeaderInput)),
+                "{kind} 锁定槽不应有吸附目标");
+            let slot = host.slot_rect(egui::Pos2::ZERO).center();
+            let pos = slot - egui::vec2(2.0, EXPR_H / 2.0);
+            assert!(find_snap(&ts, &var, pos).is_none(),
+                    "{kind} 变量不应吸入锁定槽");
+        }
+        let host = hw("hw_pwm_write", "D9", "128");
+        let mut ts = Vec::new();
+        collect_targets(&host, egui::Pos2::ZERO, 0,
+                        &mut Vec::new(), &mut ts);
+        let slot = host.slot_rect(egui::Pos2::ZERO).center();
+        let pos = slot - egui::vec2(2.0, EXPR_H / 2.0);
+        assert!(find_snap(&ts, &var, pos).is_some(),
+                "占空比数值槽应可嵌入变量");
+        // 收纳路径：锁定语句压到独立表达式上不收纳，自由语句可收纳
+        let mut ts = Vec::new();
+        collect_targets(&var, egui::pos2(200.0, 200.0), 0,
+                        &mut Vec::new(), &mut ts);
+        let locked = hw("hw_serial_init", "0", "115200");
+        assert!(find_snap(&ts, &locked,
+                          egui::pos2(120.0, 200.0 - BLOCK_H)).is_none(),
+                "波特率锁定不应收纳变量");
+        assert!(find_snap(&ts, &host,
+                          egui::pos2(120.0, 200.0 - BLOCK_H)).is_some(),
+                "占空比应可收纳变量");
+        // apply_snap 兜底：手工构造锁定目标也拒绝且不丢块
+        let mut canvas = vec![hw("hw_pin_mode", "D0", "输出"),
+                              var.clone()];
+        let target = SnapTarget { head: 0, path: vec![],
+            kind: SnapKind::Input,
+            rect: egui::Rect::from_min_size(egui::Pos2::ZERO,
+                                            egui::vec2(40.0, 28.0)),
+            bool_slot: false,
+            capture: egui::Rect::from_min_size(egui::Pos2::ZERO,
+                                               egui::Vec2::ZERO),
+            flex: false };
+        assert!(apply_snap(&mut canvas, 1, &target).is_none());
+        assert_eq!(canvas.len(), 2);
+        assert!(canvas[0].input.is_none());
+        // 旧存档/导入误嵌清理：弹出表达式、恢复下拉默认值
+        let mut mode = hw("hw_pin_mode", "D0", "");
+        mode.input = Some(Box::new(
+            Block::new("hw_pin", "引脚", [10,132,255], "D5")));
+        let mut serial = hw("hw_serial_init", "0", "");
+        serial.input = Some(Box::new(var.clone()));
+        let mut blocks = vec![mode, serial];
+        sanitize_locked_slots(&mut blocks);
+        assert_eq!(blocks.len(), 4, "弹出的两块应保留在画布");
+        assert!(blocks[0].input.is_none());
+        assert_eq!(blocks[0].value, "输出");
+        assert!(blocks[1].input.is_none());
+        assert_eq!(blocks[1].value, "115200");
+        assert_eq!(blocks[0].code(0), "hw.pin_mode(0, \"output\")\n");
+        assert_eq!(blocks[1].code(0), "hw.serial_init(0, 115200)\n");
     }
 
     #[test]
@@ -841,16 +1014,50 @@
         // 缩放带不抢拖动：左缘/顶缘按下是缩放不是拖动
         assert!(!ext_panel_drag_zone(egui::pos2(104.0, 115.0), rect, &blank));
         assert!(!ext_panel_drag_zone(egui::pos2(300.0, 104.0), rect, &blank));
-        // 三点拖动把手固定 84x20、始终居中于 24px 预留行：
-        // 面板变宽只改横向中心，尺寸和纵向位置不漂移
-        let narrow = ext_panel_grip_rect(egui::Rect::from_min_size(
-            egui::pos2(110.0, 140.0), egui::vec2(520.0, 24.0)));
-        let wide = ext_panel_grip_rect(egui::Rect::from_min_size(
-            egui::pos2(110.0, 140.0), egui::vec2(800.0, 24.0)));
+        // 三点独立排在三个子面板之上、与顶部标题一样按窗口
+        // 实际中心居中：锚点是整行实测中心，行宽随面板变宽时
+        // 三点中心恒等于行中心，尺寸和纵向位置不漂移；切换
+        // 子面板不改变行矩形，相对位置不偏移
+        let narrow_row = egui::Rect::from_min_size(
+            egui::pos2(118.0, 140.0), egui::vec2(504.0, 24.0));
+        let wide_row = egui::Rect::from_min_size(
+            egui::pos2(118.0, 140.0), egui::vec2(784.0, 24.0));
+        let narrow = ext_panel_tab_dots_rect(narrow_row);
+        let wide = ext_panel_tab_dots_rect(wide_row);
         assert_eq!(narrow.size(), egui::vec2(84.0, 20.0));
         assert_eq!(wide.size(), narrow.size());
-        assert_eq!(narrow.center(), egui::pos2(370.0, 152.0));
-        assert_eq!(wide.center(), egui::pos2(510.0, 152.0));
+        assert_eq!(narrow.center(), narrow_row.center());
+        assert_eq!(wide.center(), wide_row.center());
+        // 三点只有当前选中的子面板发光，未选中灯灭
+        for (tab, on_index) in [("modules", 0usize),
+                                ("ai_config", 1), ("code", 2)] {
+            for index in 0..3 {
+                assert_eq!(ext_panel_tab_dot_on(tab, index),
+                           index == on_index);
+            }
+        }
+        assert!(!ext_panel_tab_dot_on("unknown", 0));
+        // 字体抖动回归：面板几何量化整像素，分数位置/尺寸/chrome
+        // 实测回写后不再帧间来回跳；奇数栏宽把手左上也落整像素
+        assert_eq!(ext_panel_snap_pos(egui::pos2(100.4, 80.6)),
+                   egui::pos2(100.0, 81.0));
+        assert_eq!(ext_panel_snap_size(egui::vec2(820.4, 699.6)),
+                   egui::vec2(820.0, 700.0));
+        let frac_chrome = ext_panel_measure_chrome(
+            egui::vec2(836.4, 727.6), egui::vec2(820.0, 700.0));
+        assert_eq!(frac_chrome, egui::vec2(16.0, 28.0));
+        assert_eq!(ext_panel_fixed_size(
+            egui::vec2(820.4, 699.6), frac_chrome),
+            egui::vec2(804.0, 672.0));
+        let odd = ext_panel_tab_dots_rect(
+            egui::Rect::from_min_size(egui::pos2(118.0, 140.0),
+                                      egui::vec2(505.0, 24.0)));
+        assert_eq!(odd.min, egui::pos2(329.0, 142.0));
+        assert_eq!(clamp_ext_panel_pos(egui::pos2(100.4, 80.6),
+            egui::vec2(820.0, 700.0),
+            egui::Rect::from_min_size(egui::Pos2::ZERO,
+                                      egui::vec2(1600.0, 900.0))),
+            egui::pos2(100.0, 81.0));
     }
 
     #[test]
@@ -2214,12 +2421,25 @@
     }
 
     #[test]
-    fn update_tmp_in_temp_dir() {
+    fn update_cache_beside_exe() {
+        // 旧方式：更新缓存就在 exe 旁（同目录同盘），更新完清掉
         let tmp = update_tmp_path();
-        assert_eq!(tmp.parent(), Some(std::env::temp_dir().as_path()));
-        assert!(tmp.file_name().unwrap().to_string_lossy()
-            .starts_with("robot-blocks-update-"));
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(tmp.parent(), exe.parent());
         assert!(tmp.to_string_lossy().ends_with(".exe.new"));
+    }
+
+    #[test]
+    fn inline_dropdown_right_click_blank_cancel() {
+        // 右键任意位置取消（含框内右键）
+        assert!(inline_dropdown_cancel(false, true, false, true));
+        assert!(inline_dropdown_cancel(false, true, false, false));
+        // 左键点框外空白取消，框内左键（选选项）不取消
+        assert!(inline_dropdown_cancel(false, false, true, false));
+        assert!(!inline_dropdown_cancel(false, false, true, true));
+        // 无点击不取消；打开当帧不判定，防刚点开就被关掉
+        assert!(!inline_dropdown_cancel(false, false, false, false));
+        assert!(!inline_dropdown_cancel(true, true, true, false));
     }
 
     #[test]

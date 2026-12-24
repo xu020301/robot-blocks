@@ -93,14 +93,12 @@ pub(crate) fn check_latest_version() -> UpdateEvent {
     }
 }
 
-/// 更新包下载到系统临时目录，不落在 exe 旁（桌面不留 .new）。
+/// 更新包按旧方式下载到 exe 旁的 .exe.new 缓存文件，
+/// 与 exe 同目录同盘，安装时直接改名替换；更新完成后清掉缓存。
 pub(crate) fn update_tmp_path() -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos()).unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "robot-blocks-update-{}-{}.exe.new",
-        std::process::id(), nanos))
+    std::env::current_exe()
+        .map(|exe| exe.with_extension("exe.new"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("robot-blocks.exe.new"))
 }
 
 pub(crate) fn download_update(url: &str, size: u64,
@@ -120,8 +118,8 @@ pub(crate) fn download_update(url: &str, size: u64,
     let mut file = match std::fs::File::create(&tmp) {
         Ok(f) => f,
         Err(_) => { let _ = tx.send(UpdateEvent::Failed(
-            "下载更新失败：无法创建临时文件",
-            "Download failed: could not create a temporary file")); return; }
+            "下载更新失败：无法创建更新缓存文件",
+            "Download failed: could not create the update cache file")); return; }
     };
     let mut buf = [0u8; 65536];
     let mut done = 0u64;
@@ -133,8 +131,8 @@ pub(crate) fn download_update(url: &str, size: u64,
                 if file.write_all(&buf[..n]).is_err() {
                     let _ = std::fs::remove_file(&tmp);
                     let _ = tx.send(UpdateEvent::Failed(
-                        "下载更新失败：无法写入临时文件",
-                        "Download failed: could not write the temporary file"));
+                        "下载更新失败：无法写入更新缓存文件",
+                        "Download failed: could not write the update cache file"));
                     return;
                 }
                 done += n as u64;
@@ -159,8 +157,8 @@ pub(crate) fn download_update(url: &str, size: u64,
         drop(file);
         let _ = std::fs::remove_file(&tmp);
         let _ = tx.send(UpdateEvent::Failed(
-            "下载更新失败：无法写入临时文件",
-            "Download failed: could not write the temporary file")); return;
+            "下载更新失败：无法写入更新缓存文件",
+            "Download failed: could not write the update cache file")); return;
     }
     drop(file);
     if size > 0 && done != size {
@@ -191,10 +189,13 @@ pub(crate) fn install_update(tmp: &std::path::Path) -> Option<std::path::PathBuf
         let _ = std::fs::remove_file(tmp);
         return None;
     }
-    // 临时目录与 exe 可能不同盘，rename 失败时改复制再删临时文件
-    let moved = std::fs::rename(tmp, &exe).is_ok()
-        || std::fs::copy(tmp, &exe).is_ok();
+    // 缓存与 exe 同目录，直接改名替换；完成后清掉缓存文件，
+    // 旧版 .old 尽量当场删（被占用时新版启动再清）
+    let moved = std::fs::rename(tmp, &exe).is_ok();
     let _ = std::fs::remove_file(tmp);
+    if moved {
+        let _ = std::fs::remove_file(&old);
+    }
     if !moved {
         let _ = std::fs::remove_file(&exe);
         let _ = std::fs::rename(&old, &exe);
@@ -205,7 +206,7 @@ pub(crate) fn install_update(tmp: &std::path::Path) -> Option<std::path::PathBuf
 
 pub(crate) fn cleanup_old_exe() {
     if let Ok(exe) = std::env::current_exe() {
-        // 清理旧版留在 exe 旁（桌面）的 .old 与 .new 残留
+        // 更新完成后清缓存：删 exe 旁的 .old 与 .new 残留
         let _ = std::fs::remove_file(exe.with_extension("exe.old"));
         let _ = std::fs::remove_file(exe.with_extension("exe.new"));
     }

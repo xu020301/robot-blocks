@@ -2,7 +2,36 @@
 
 use crate::*;
 
-pub(crate) const VERSION: &str = "0.92";
+pub(crate) const VERSION: &str = "0.93";
+
+/// 绿色指示灯：已启用模块徽标与模块面板三点共用。
+/// 三点只让当前选中的子面板发光，未选中的灯灭（灰芯、无光晕）。
+pub(crate) fn module_light_color() -> egui::Color32 {
+    egui::Color32::from_rgb(48, 209, 88)
+}
+
+pub(crate) fn draw_module_light(painter: &egui::Painter,
+                                center: egui::Pos2, radius: f32,
+                                ring: egui::Color32) {
+    draw_module_light_state(painter, center, radius, ring, true, ring);
+}
+
+pub(crate) fn draw_module_light_state(painter: &egui::Painter,
+                                      center: egui::Pos2, radius: f32,
+                                      ring: egui::Color32, on: bool,
+                                      off: egui::Color32) {
+    if on {
+        // 柔和光晕 + 绿色灯芯 + 窗口色描边，和已启用模块的灯一致。
+        painter.circle_filled(center, radius + 2.0,
+            egui::Color32::from_rgba_unmultiplied(48, 209, 88, 42));
+        painter.circle_filled(center, radius, module_light_color());
+    } else {
+        // 未选中：灯灭，只留灰色灯芯，不发光。
+        painter.circle_filled(center, radius, off);
+    }
+    painter.circle_stroke(center, radius,
+        egui::Stroke::new(1.5_f32, ring));
+}
 
 /// 界面语言（中/英）：顶栏小地球图标切换，持久化 settings.json
 /// 的 ui_language；积木绘制层无 App 引用，用全局标志同步，
@@ -72,6 +101,50 @@ pub(crate) fn menu_options(ui: &mut egui::Ui, options: &[&str], cur: &str)
         }
     });
     (chosen, resp.response.rect)
+}
+
+/// 内联下拉取消判定（与属性框一致）：右键任意位置、或左键点
+/// 选择框外空白处 = 取消不写回；打开当帧的点击不算，防刚点开
+/// 就被同帧点击关掉；框内左键（选选项/填自定义引脚）不取消。
+pub(crate) fn inline_dropdown_cancel(just_opened: bool,
+    secondary_clicked: bool, primary_clicked: bool,
+    pointer_in_popup: bool) -> bool {
+    !just_opened && (secondary_clicked
+        || (primary_clicked && !pointer_in_popup))
+}
+
+/// 引脚下拉 + 自定义引脚输入框：下拉是 ATmega328P 编号，
+/// 自定义框适配其它主板（GPIO21/PA5/P1_13/38 等），
+/// 回车或点「确定」归一后确认；不合法时红字提示、不确认。
+/// 返回（下拉选中, 区域, 自定义已确认的归一值）
+pub(crate) fn pin_menu_options(ui: &mut egui::Ui, options: &[&str],
+    cur: &str, custom: &mut String, en: bool)
+    -> (Option<String>, egui::Rect, Option<String>) {
+    let (chosen, rect) = menu_options(ui, options, cur);
+    ui.separator();
+    ui.label(if en { "Custom pin:" } else { "自定义引脚:" });
+    let mut confirmed = None;
+    let mut invalid = false;
+    let row = ui.horizontal(|ui| {
+        let resp = ui.add(egui::TextEdit::singleline(custom)
+            .desired_width(150.0)
+            .hint_text("GPIO21 / PA5 / 38"));
+        let enter = resp.lost_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let btn = ui.button(if en { "OK" } else { "确定" });
+        if enter || btn.clicked() {
+            match Block::hw_custom_pin(custom) {
+                Some(pin) => confirmed = Some(pin),
+                None => invalid = true,
+            }
+        }
+    });
+    if invalid || (!custom.trim().is_empty()
+            && Block::hw_custom_pin(custom).is_none()) {
+        ui.colored_label(egui::Color32::from_rgb(255, 59, 48),
+            if en { "Invalid pin name" } else { "引脚名不合法" });
+    }
+    (chosen, rect.union(row.response.rect), confirmed)
 }
 
 /// 子功能面板分节标题 + 分割线
@@ -185,21 +258,27 @@ pub(crate) fn flyout_hover_preview(hovered: bool, truncated: bool, dragged: bool
     hovered && truncated && !dragged
 }
 
-/// 悬浮积木栏宽度（学 zmrobo Scratch 悬浮 flyout）：按栏内最长积木定宽，
-/// 积木完整显示不截断；下限保排版，上限不盖满画布（超长块才走截断+悬停预览）
-pub(crate) fn flyout_panel_width(max_block_w: f32, screen_w: f32, cat_w: f32) -> f32 {
-    // 内边距 12*2 + 常显滑动条预留 ~16 + 积木右端余量
-    let desired = max_block_w + 48.0;
-    let cap = (screen_w - cat_w - 120.0).clamp(280.0, 540.0);
-    desired.clamp(280.0, cap)
+/// 积木栏默认宽度：恢复占位侧栏，不按最长积木自动扩宽；
+/// 用户拖右边缘调整，宽度持久化到 settings.json。
+pub(crate) const FLYOUT_DEFAULT_WIDTH: f32 = 232.0;
+pub(crate) const FLYOUT_MIN_WIDTH: f32 = 200.0;
+pub(crate) const FLYOUT_MAX_WIDTH: f32 = 640.0;
+
+/// 积木栏宽度钳制：至少保留约 240px 画布，避免拖满窗口；
+/// 小窗口下上限随之收窄，恢复大窗口后保存的宽度仍可生效。
+pub(crate) fn flyout_width_clamp(width: f32, screen_w: f32,
+                                 cat_w: f32, right_w: f32) -> f32 {
+    let width = if width.is_finite() { width } else { FLYOUT_DEFAULT_WIDTH };
+    let cap = (screen_w - cat_w - right_w - 240.0)
+        .clamp(FLYOUT_MIN_WIDTH, FLYOUT_MAX_WIDTH);
+    width.clamp(FLYOUT_MIN_WIDTH, cap)
 }
 
-/// 悬浮积木栏矩形：贴分类栏右侧、覆盖画布（不推挤画布），
-/// 展开动画只变宽，高度与画布齐平
-pub(crate) fn flyout_overlay_rect(cat_w: f32, top: f32, bottom: f32,
-                                 panel_w: f32) -> egui::Rect {
-    egui::Rect::from_min_size(egui::pos2(cat_w, top),
-        egui::vec2(panel_w.max(0.0), (bottom - top).max(0.0)))
+/// 拖右边缘后的积木栏宽度（起始宽度 + 指针横向位移，再钳制）
+pub(crate) fn flyout_resized_width(start_width: f32, delta_x: f32,
+                                   screen_w: f32, cat_w: f32,
+                                   right_w: f32) -> f32 {
+    flyout_width_clamp(start_width + delta_x, screen_w, cat_w, right_w)
 }
 
 /// 右缘渐隐透明度：t=0 全透明 → t=1 全不透明，平滑曲线无色带
@@ -416,7 +495,7 @@ pub(crate) fn settings_path() -> std::path::PathBuf {
 }
 
 pub(crate) fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>,
-                        AiSettings, Vec<Extension>, bool) {
+                        AiSettings, Vec<Extension>, bool, f32) {
     let value = std::fs::read_to_string(settings_path()).ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     let auto = value.as_ref()
@@ -426,6 +505,13 @@ pub(crate) fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>,
     let lang_en = value.as_ref()
         .and_then(|v| v.get("ui_language").and_then(|t| t.as_str()))
         == Some("en");
+    // 积木栏宽度：旧设置没有此项时用默认 232，坏值回默认
+    let flyout_width = value.as_ref()
+        .and_then(|v| v.get("flyout_width").and_then(|n| n.as_f64()))
+        .map(|n| n as f32)
+        .filter(|n| n.is_finite())
+        .map(|n| n.clamp(FLYOUT_MIN_WIDTH, FLYOUT_MAX_WIDTH))
+        .unwrap_or(FLYOUT_DEFAULT_WIDTH);
     let list = |key: &str| value.as_ref()
         .and_then(|v| v.get(key).and_then(|a| a.as_array()))
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|t| t.to_string()))
@@ -517,18 +603,20 @@ pub(crate) fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>,
     // 配置不完整不影响启动开关：悬浮入口照常显示，发送时再校验模型，
     // 不会误发请求。
     (auto, list("enabled_extensions"), list("favorite_extensions"),
-     list("recent_extensions"), ai, custom_ext, lang_en)
+     list("recent_extensions"), ai, custom_ext, lang_en, flyout_width)
 }
 
 pub(crate) fn save_settings(auto_update: bool, enabled_extensions: &[String],
                  favorite_extensions: &[String], recent_extensions: &[String],
                  ai: &AiSettings, custom_extensions: &[Extension],
-                 lang_en: bool) {
+                 lang_en: bool, flyout_width: f32) {
     let path = settings_path();
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
     let _ = std::fs::write(&path, serde_json::json!({
         "auto_update": auto_update,
         "ui_language": if lang_en { "en" } else { "zh" },
+        "flyout_width": flyout_width.clamp(
+            FLYOUT_MIN_WIDTH, FLYOUT_MAX_WIDTH),
         "enabled_extensions": enabled_extensions,
         "favorite_extensions": favorite_extensions,
         "recent_extensions": recent_extensions,
@@ -633,7 +721,9 @@ pub(crate) struct App {
     pub(crate) flyout_cat: Option<usize>,
     pub(crate) flyout_jump: Option<usize>, // 一体化面板滚动跳转目标分类
     pub(crate) flyout_open_time: f64,
-    pub(crate) flyout_rect: Option<egui::Rect>, // 悬浮积木栏矩形（画布屏蔽/拖出落点判定）
+    pub(crate) flyout_rect: Option<egui::Rect>, // 积木栏矩形（拖出落点/删除区判定）
+    pub(crate) flyout_width: f32, // 用户拖右边缘设定的积木栏宽度（持久化）
+    pub(crate) flyout_resize_start: Option<(f32, f32)>, // 拖宽起点：指针 x / 起始宽度
     pub(crate) snap_scale: Spring,
     pub(crate) snap_chain: Option<usize>,
     pub(crate) snap_flash: f32,
@@ -674,7 +764,8 @@ pub(crate) struct App {
     pub(crate) drag_chain: Option<usize>, // 正在拖拽的链（松手判定删除/吸附，不依赖 drag_stopped）
     pub(crate) drag_grab: egui::Vec2, // 整链抓取偏移（画布坐标）：绝对定位防增量丢帧假连接
     pub(crate) drag_last_pos: Option<egui::Pos2>, // 拖拽速度跟踪：上一帧指针位置
-    pub(crate) drag_velocity: egui::Vec2, // 平滑后的拖拽速度向量（px/s），三角删除探测用
+    pub(crate) drag_velocity: egui::Vec2, // 平滑后的指针速度向量（px/s），垃圾桶三角探测用
+    pub(crate) trash_armed: bool, // 垃圾桶删除已触发（滞回状态，松手判定用）
     pub(crate) inline_edit: Option<InlineEdit>, // 点击参数槽的内联编辑
     pub(crate) project_path: Option<std::path::PathBuf>,
     pub(crate) dirty: bool,
@@ -685,16 +776,13 @@ pub(crate) struct App {
     pub(crate) pending_hash: u64,
     pub(crate) target_lang: TargetLang,
     pub(crate) rename_input: String,
+    /// 右键属性框自定义引脚输入缓冲（跨帧持久，目标变化时重置）
+    pub(crate) context_custom_pin: String,
+    pub(crate) context_custom_pin_key:
+        Option<(usize, Vec<u8>, EditField)>,
     pub(crate) serial_ports: Vec<String>,
     pub(crate) serial_selected: String,
     pub(crate) serial_baud: u32,
-    // 波特率悬浮子菜单：悬停展开，安全三角内移动不收起，
-    // 离开安全区后延迟收起（防斜向移动到子菜单时中途消失）
-    pub(crate) serial_baud_hover_open: bool,
-    pub(crate) serial_baud_close_at: f64, // 收起截止时间（ctx time），0=未计时
-    pub(crate) serial_baud_last_seen: f64, // 上次串口菜单绘制时间，菜单关过则重置
-    pub(crate) serial_baud_last_pointer: Option<egui::Pos2>, // 安全三角顶点
-    pub(crate) serial_baud_submenu_rect: Option<egui::Rect>,
     pub(crate) serial_conn: Option<Box<dyn serialport::SerialPort>>,
     pub(crate) serial_connected_port: String, // 实际连接的端口（断开后保留作状态显示）
     pub(crate) serial_last_check: f64, // 上次枚举端口查断开的时间（ctx time）
@@ -789,7 +877,11 @@ pub(crate) struct InlineEdit {
     pub(crate) path: Vec<u8>,
     pub(crate) field: EditField,
     pub(crate) text: String,
+    /// 引脚槽自定义输入缓冲（当前值非下拉选项时预填当前值）
+    pub(crate) custom: String,
     pub(crate) focused: bool,
+    /// 打开当帧跳过右键/空白取消判定，防同帧点击误关
+    pub(crate) just_opened: bool,
 }
 
 impl Default for App {
@@ -797,7 +889,7 @@ impl Default for App {
         // 启动恢复自动保存
         let restored = std::fs::read_to_string(autosave_path()).ok()
             .and_then(|t| serde_json::from_str::<Project>(&t).ok());
-        let (canvas0, variables0, modules0, project_ext0, restored_msg) =
+        let (mut canvas0, variables0, mut modules0, project_ext0, restored_msg) =
             match restored {
             Some(pr) => {
                 let n = pr.canvas.len();
@@ -808,8 +900,12 @@ impl Default for App {
             }
             _ => (vec![], vec!["A".into()], vec![], vec![], String::new()),
         };
+        // 旧自动保存里锁定下拉槽误嵌的表达式弹出、恢复下拉默认值
+        sanitize_locked_slots(&mut canvas0);
+        canvas0.extend(eject_locked_from(&mut modules0));
         let (auto_update0, mut enabled_ext0, favorite_ext0, recent_ext0,
-             ai_settings0, custom_ext0, lang_en0) = load_settings();
+             ai_settings0, custom_ext0, lang_en0, flyout_width0) =
+            load_settings();
         set_ui_en(lang_en0);
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
@@ -825,6 +921,7 @@ impl Default for App {
                flyout_spring: Spring::new(0.0), flyout_cat: None,
                flyout_jump: None,
                flyout_open_time: 0.0, flyout_rect: None,
+               flyout_width: flyout_width0, flyout_resize_start: None,
                snap_scale: Spring::new(1.0),
                snap_chain: None, snap_flash: 0.0, snap_flash_rect: None,
                snap_hint_spring: Spring::new(0.0),
@@ -842,15 +939,14 @@ impl Default for App {
                workspace_menu: None, workspace_menu_just_opened: false,
                confirm_delete_all: false,
                drag_chain: None, drag_grab: egui::Vec2::ZERO, drag_last_pos: None,
-               drag_velocity: egui::Vec2::ZERO, inline_edit: None,
+               drag_velocity: egui::Vec2::ZERO, trash_armed: false, inline_edit: None,
                project_path: None, dirty: false, last_hash: 0, last_autosave: 0.0,
                pending_new: false, pending_open: false, pending_hash: 0, target_lang: TargetLang::Python,
                rename_input: String::new(),
+               context_custom_pin: String::new(),
+               context_custom_pin_key: None,
                serial_ports: vec![], serial_selected: String::new(),
                serial_baud: 115200,
-               serial_baud_hover_open: false, serial_baud_close_at: 0.0,
-               serial_baud_last_seen: 0.0, serial_baud_last_pointer: None,
-               serial_baud_submenu_rect: None,
                serial_conn: None,
                serial_connected_port: String::new(), serial_last_check: 0.0,
                serial_missing_checks: 0, serial_log: vec![],
@@ -1079,22 +1175,7 @@ impl eframe::App for App {
         if let Some(rx) = &self.ext_import_rx {
             match rx.try_recv() {
                 Ok(Ok(ext)) => {
-                    let name = ext.name.clone();
-                    register_extension(&ext);
-                    self.custom_extensions.retain(|e| e.id != ext.id);
-                    self.custom_extensions.push(ext.clone());
-                    self.extensions.retain(|e| e.id != ext.id);
-                    self.extensions.push(ext.clone());
-                    if !self.enabled_extensions.contains(&ext.id) {
-                        self.enabled_extensions.push(ext.id.clone());
-                    }
-                    self.save_all_settings();
-                    self.rebuild_cats();
-                    self.ext_import_msg =
-                        format!("已导入「{name}」");
-                    self.output.push(format!(
-                        "已从 GitHub 导入模块「{name}」，功能列表新增对应分类")
-                        .into());
+                    self.install_imported_extension(ext, " GitHub ");
                     self.ext_import_rx = None;
                 }
                 Ok(Err(err)) => {
@@ -1448,98 +1529,34 @@ impl eframe::App for App {
                         }
                     }
                     ui.separator();
-                    // 波特率只占一行，悬停向侧边展开子菜单可选，
-                    // 不再把串口菜单拉成长列表。安全三角+延迟收起：
-                    // 斜向移往子菜单不中途消失，离开后 0.65 秒才收。
-                    if now - self.serial_baud_last_seen > 0.25 {
-                        self.serial_baud_hover_open = false;
-                        self.serial_baud_close_at = 0.0;
-                    }
-                    self.serial_baud_last_seen = now;
-                    let baud_row = ui.selectable_label(
-                        self.serial_baud_hover_open,
-                        format!("{} {}  >",
-                            if en { "Baud rate" } else { "波特率" },
-                            self.serial_baud));
-                    let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
+                    // 波特率用 egui 原生子菜单（菜单内 menu_button
+                    // 悬停展开）：此前自绘 Area 子菜单在父菜单外，
+                    // 按下选项时父菜单判定点在菜单外先关闭，
+                    // 点击永远到不了选项，选了没反应。
+                    // 原生子菜单由菜单系统统一处理悬停与点击。
                     if self.serial_conn.is_some() {
-                        self.serial_baud_hover_open = false;
-                        self.serial_baud_close_at = 0.0;
+                        // 连接期间不许改选，防显示与实际连接不一致
+                        ui.add_enabled(false, egui::SelectableLabel::new(
+                            false, format!("{} {}",
+                                if en { "Baud rate" } else { "波特率" },
+                                self.serial_baud)));
                     } else {
-                        if baud_row.hovered() {
-                            self.serial_baud_hover_open = true;
-                            self.serial_baud_close_at = 0.0;
-                            self.serial_baud_last_pointer = pointer;
-                        }
-                        if self.serial_baud_hover_open {
-                            let screen = ui.ctx().screen_rect();
-                            let sub_w = 118.0;
-                            let flipped = baud_row.rect.right() + 4.0 + sub_w
-                                > screen.right();
-                            let sub_pos = if flipped {
-                                egui::pos2(baud_row.rect.left() - 4.0 - sub_w,
-                                           baud_row.rect.top())
-                            } else {
-                                egui::pos2(baud_row.rect.right() + 4.0,
-                                           baud_row.rect.top())
-                            };
-                            let mut chosen_baud: Option<u32> = None;
-                            let current_baud = self.serial_baud;
-                            let area = egui::Area::new(
-                                egui::Id::new("serial_baud_submenu"))
-                                .order(egui::Order::Foreground)
-                                .interactable(true)
-                                .fixed_pos(sub_pos)
-                                .show(ui.ctx(), |ui| {
-                                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                        ui.set_min_width(sub_w - 16.0);
-                                        for baud in [9600u32, 57600, 115200,
-                                                     230400, 460800, 921600] {
-                                            let resp = ui.selectable_label(
-                                                current_baud == baud,
-                                                baud.to_string());
-                                            // 按下即选：子菜单在父菜单外，
-                                            // 按下时父菜单先关闭，
-                                            // 只认 clicked 会永远选不上
-                                            let pressed = ui.input(|i|
-                                                i.pointer.primary_pressed());
-                                            if baud_option_chosen(
-                                                resp.clicked(),
-                                                resp.hovered(), pressed) {
-                                                chosen_baud = Some(baud);
-                                            }
-                                        }
-                                    });
-                                });
-                            self.serial_baud_submenu_rect =
-                                Some(area.response.rect);
-                            if let Some(baud) = chosen_baud {
-                                self.serial_baud = baud;
-                                self.serial_baud_hover_open = false;
-                                self.serial_baud_close_at = 0.0;
-                            } else {
-                                // 安全区：行 / 子菜单 / 安全三角内不收起；
-                                // 离开后延迟 0.65 秒收起（延迟给大一点）
-                                let in_sub = pointer.map(|p|
-                                    area.response.rect.expand(4.0).contains(p))
-                                    .unwrap_or(false);
-                                let in_tri = match (pointer,
-                                    self.serial_baud_last_pointer) {
-                                    (Some(p), Some(apex)) =>
-                                        baud_safe_triangle_contains(p, apex,
-                                            area.response.rect, flipped),
-                                    _ => false,
-                                };
-                                if baud_row.hovered() || in_sub || in_tri {
-                                    self.serial_baud_close_at = 0.0;
-                                } else if self.serial_baud_close_at == 0.0 {
-                                    self.serial_baud_close_at = now + 0.65;
-                                } else if now >= self.serial_baud_close_at {
-                                    self.serial_baud_hover_open = false;
-                                    self.serial_baud_close_at = 0.0;
+                        let current_baud = self.serial_baud;
+                        let mut chosen_baud: Option<u32> = None;
+                        ui.menu_button(format!("{} {}",
+                            if en { "Baud rate" } else { "波特率" },
+                            current_baud), |ui| {
+                            for baud in [9600u32, 57600, 115200,
+                                         230400, 460800, 921600] {
+                                if ui.selectable_label(
+                                    current_baud == baud,
+                                    baud.to_string()).clicked() {
+                                    chosen_baud = Some(baud);
                                 }
-                                ui.ctx().request_repaint();
                             }
+                        });
+                        if let Some(baud) = chosen_baud {
+                            self.serial_baud = baud;
                         }
                     }
                     ui.separator();
@@ -2160,8 +2177,9 @@ impl eframe::App for App {
                     self.serial_monitor_drag = None;
                 }
             }
-            let panel_pos = self.serial_monitor_pos.unwrap();
-            let panel_size = self.serial_monitor_size;
+            // 几何量化整像素：分数位置/尺寸每帧回写会让标题文字抖
+            let panel_pos = ext_panel_snap_pos(self.serial_monitor_pos.unwrap());
+            let panel_size = ext_panel_snap_size(self.serial_monitor_size);
             let panel_fixed = ext_panel_fixed_size(
                 panel_size, self.serial_monitor_chrome);
             let mut blank_rects: Vec<egui::Rect> = Vec::new();
@@ -2272,7 +2290,7 @@ impl eframe::App for App {
                 self.serial_monitor_rect = Some(resp.response.rect);
                 if self.serial_monitor_drag.is_none()
                     && self.serial_monitor_resize.is_none() {
-                    self.serial_monitor_pos = Some(resp.response.rect.min);
+                    self.serial_monitor_pos = Some(ext_panel_snap_pos(resp.response.rect.min));
                 }
             }
             self.serial_monitor_blank = blank_rects;
@@ -2406,45 +2424,26 @@ impl eframe::App for App {
             let mut create_module = false;
             let mut delete_module: Option<String> = None;
             let flyout_ready = self.flyout_spring.value > 0.9;
-            // 悬浮积木栏（学 zmrobo）：贴分类栏右侧覆盖画布，宽度按
-            // 栏内最长积木自适应，积木完整显示；不再用固定窄侧栏推挤
-            // 画布并截断长积木。变量/模块块一并计入定宽。
-            let max_block_w = all_cats.iter()
-                .flat_map(|(_, _, sections)| sections.iter())
-                .flat_map(|(_, blocks)| blocks.iter())
-                .map(|b| b.width())
-                .chain(variables.iter()
-                    .flat_map(|n| variable_blocks(n))
-                    .map(|b| b.width()))
-                .chain(modules.iter()
-                    .flat_map(|n| module_blocks(n))
-                    .map(|b| b.width()))
-                .fold(0.0_f32, f32::max);
+            // 积木栏恢复占位侧栏：不覆盖画布、不按最长积木自动扩宽。
+            // 宽度由用户拖右边缘决定（默认 232，见下方拖宽把手），
+            // 长积木在窄栏里截断+悬停预览，拖宽后完整显示。
             let screen = ctx.screen_rect();
-            let target_w = flyout_panel_width(max_block_w,
-                screen.width(), cat_panel_w);
+            let target_w = flyout_width_clamp(self.flyout_width,
+                screen.width(), cat_panel_w, right_w);
             let panel_w = target_w
                 * self.flyout_spring.value.clamp(0.05, 1.05);
-            let (fly_top, fly_bottom) = self.canvas_rect
-                .map(|r| (r.top(), r.bottom()))
-                .unwrap_or((screen.top() + 52.0, screen.bottom()));
-            let fly_rect = flyout_overlay_rect(cat_panel_w,
-                fly_top, fly_bottom, panel_w);
-            self.flyout_rect = Some(fly_rect);
             let fly_fill = ctx.style().visuals.panel_fill;
             let fly_stroke = ctx.style().visuals.window_stroke;
-            egui::Area::new(egui::Id::new("flyout_overlay"))
-                .order(egui::Order::Middle)
-                .fixed_pos(fly_rect.min)
-                .interactable(flyout_ready)
-                .show(ctx, |ui| {
-                egui::Frame::default()
+            let flyout_response = egui::SidePanel::left("flyout")
+                .exact_width(panel_w)
+                .resizable(false)
+                .frame(egui::Frame::default()
                     .fill(fly_fill)
                     .stroke(fly_stroke)
-                    .inner_margin(egui::Margin::same(12.0))
-                    .show(ui, |ui| {
-                ui.set_width((panel_w - 24.0).max(40.0));
-                ui.set_height((fly_rect.height() - 24.0).max(60.0));
+                    // 右侧多留白给拖宽把手，滑动条不被把手压住
+                    .inner_margin(egui::Margin::symmetric(16.0, 12.0)))
+                .show(ctx, |ui| {
+                ui.set_width((panel_w - 32.0).max(40.0));
                 // 展开/收起动画期间面板不可交互，防截断积木误触生成
                 if !flyout_ready { ui.disable(); }
                 let scroll_h = ui.available_height().max(100.0);
@@ -2561,8 +2560,79 @@ impl eframe::App for App {
                     }
                     } // 全部大类依次衔接
                 });
-                    });
                 });
+            let fly_rect = flyout_response.response.rect;
+            self.flyout_rect = Some(fly_rect);
+            // 右边缘拖宽把手：占位侧栏的右界，拖动改宽度并在松手保存；
+            // 展开动画期间不响应，防动画宽度与拖宽互相打架。
+            if flyout_ready && self.flyout_spring.value >= 0.99 {
+                let handle_rect = egui::Rect::from_min_max(
+                    egui::pos2(fly_rect.right() - 10.0, fly_rect.top()),
+                    fly_rect.max);
+                let mut handle_resp = None;
+                egui::Area::new(egui::Id::new("flyout_resize_handle"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(handle_rect.min)
+                    .show(ctx, |ui| {
+                        let (rect, resp) = ui.allocate_exact_size(
+                            handle_rect.size(), egui::Sense::drag());
+                        let active = resp.hovered() || resp.dragged()
+                            || self.flyout_resize_start.is_some();
+                        let painter = ui.painter_at(rect);
+                        let line_col = if active {
+                            ui.visuals().selection.stroke.color
+                        } else {
+                            ui.visuals().widgets.inactive.bg_stroke.color
+                        };
+                        painter.line_segment([
+                            egui::pos2(rect.center().x, rect.top()),
+                            egui::pos2(rect.center().x, rect.bottom())],
+                            egui::Stroke::new(
+                                if active { 2.5_f32 } else { 1.5_f32 },
+                                line_col));
+                        for dy in [-18.0_f32, 0.0, 18.0] {
+                            painter.circle_filled(
+                                rect.center() + egui::vec2(0.0, dy),
+                                2.2, line_col);
+                        }
+                        handle_resp = Some(resp);
+                    });
+                if let Some(resp) = handle_resp {
+                    let resp = resp
+                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                        .on_hover_text(if en {
+                            "Drag to resize block panel"
+                        } else { "拖动调整积木栏宽度" });
+                    if resp.drag_started() {
+                        let press_x = ctx.pointer_latest_pos()
+                            .or_else(|| ctx.input(|i|
+                                i.pointer.press_origin()))
+                            .map(|p| p.x).unwrap_or(handle_rect.center().x);
+                        self.flyout_resize_start = Some((press_x, target_w));
+                    }
+                    if self.flyout_resize_start.is_some()
+                        && ctx.input(|i| i.pointer.primary_down()) {
+                        if let (Some((start_x, start_w)),
+                                Some(pointer)) = (
+                            self.flyout_resize_start,
+                            ctx.pointer_latest_pos()) {
+                            self.flyout_width = flyout_resized_width(
+                                start_w, pointer.x - start_x,
+                                screen.width(), cat_panel_w, right_w);
+                            ctx.request_repaint();
+                        }
+                    }
+                    if resp.drag_stopped()
+                        || (self.flyout_resize_start.is_some()
+                            && ctx.input(|i|
+                                i.pointer.primary_released())) {
+                        self.flyout_resize_start = None;
+                        self.save_all_settings();
+                    }
+                }
+            } else if self.flyout_resize_start.take().is_some() {
+                self.save_all_settings();
+            }
             if let Some(d) = drag_block {
                 self.flyout_drag = Some(d);
             }
@@ -2628,9 +2698,15 @@ impl eframe::App for App {
             }
           } else {
             self.flyout_rect = None;
+            if self.flyout_resize_start.take().is_some() {
+                self.save_all_settings();
+            }
           }
         } else {
             self.flyout_rect = None;
+            if self.flyout_resize_start.take().is_some() {
+                self.save_all_settings();
+            }
         }
 
         // 模块面板（模块列表 / AI 助手配置 / 代码反向生成三页签）
@@ -2641,6 +2717,7 @@ impl eframe::App for App {
             let mut open = self.show_extension_manager;
             let mut toggles: Vec<(String, bool)> = Vec::new();
             let mut import_request = false;
+            let mut local_import_request = false;
             let mut code_reverse_generate = false;
             let mut ai_generate_request = false;
             let mut hover_preview: Option<Extension> = None;
@@ -2713,8 +2790,9 @@ impl eframe::App for App {
                     self.ext_panel_drag = None;
                 }
             }
-            let panel_pos = self.ext_panel_pos.unwrap();
-            let panel_size = self.ext_panel_size;
+            // 几何量化整像素：分数位置/尺寸每帧回写会让标题文字抖
+            let panel_pos = ext_panel_snap_pos(self.ext_panel_pos.unwrap());
+            let panel_size = ext_panel_snap_size(self.ext_panel_size);
             let panel_fixed = ext_panel_fixed_size(
                 panel_size, self.ext_panel_chrome);
             let mut blank_rects: Vec<egui::Rect> = Vec::new();
@@ -2736,9 +2814,10 @@ impl eframe::App for App {
                         avail.x.clamp(200.0, panel_size.x),
                         avail.y.clamp(160.0, panel_size.y)));
                     ui.set_max_width(avail.x.clamp(200.0, panel_size.x));
-                    // 固定拖动把手：预留 24px 高整行，把手固定
-                    // 84x20 居中常显，不随页签/内容变化漂移；
-                    // 三点放大并配药丸底/描边，明确这是拖动入口。
+                    // 三点独立排在三个子面板页签之上：预留 24px
+                    // 高整行，整组与顶部标题一样按窗口实际中心
+                    // 居中常显，不随当前子面板内容变化漂移；
+                    // 同时是拖动入口。
                     let (bar_rect, bar_resp) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 24.0),
                         egui::Sense::click_and_drag());
@@ -2751,7 +2830,9 @@ impl eframe::App for App {
                             "Drag panel"
                         } else { "拖动面板" });
                     blank_rects.push(bar_rect);
-                    let grip = ext_panel_grip_rect(bar_rect);
+                    // 横向锚定整行实测中心：与顶部标题同中心，
+                    // 拖动/缩放/chrome 校准当帧也不偏离居中。
+                    let grip = ext_panel_tab_dots_rect(bar_rect);
                     let active = bar_resp.hovered() || dragging;
                     let grip_fill = if active {
                         ui.visuals().widgets.hovered.bg_fill
@@ -2765,18 +2846,24 @@ impl eframe::App for App {
                     };
                     ui.painter().rect_filled(grip, 10.0, grip_fill);
                     ui.painter().rect_stroke(grip, 10.0, grip_stroke);
-                    for k in -1..=1 {
-                        ui.painter().circle_filled(
-                            grip.center()
-                                + egui::vec2(k as f32 * 14.0, 0.0),
-                            3.0, ui.visuals().text_color());
+                    // 三点对应三个子面板：只有当前选中的发光，
+                    // 未选中的灯灭；位置固定不抖。
+                    for index in 0..3 {
+                        draw_module_light_state(ui.painter(),
+                            grip.center() + egui::vec2(
+                                (index as f32 - 1.0) * 16.0, 0.0),
+                            4.5, ui.visuals().window_fill,
+                            ext_panel_tab_dot_on(&self.ext_tab, index),
+                            ui.visuals().widgets.inactive
+                                .fg_stroke.color);
                     }
                     // 三页签固定等分整行：位置/高度不随内容变化，
                     // 面板缩到最小时也不会被裁掉或挤到一侧。
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let tab_w = ((ui.available_width() - 12.0)
-                            / 3.0).max(96.0);
+                        // 页签宽取整：分数宽让居中文字落在半像素抖动
+                        let tab_w = (((ui.available_width() - 12.0)
+                            / 3.0).floor()).max(96.0);
                         for (tab, label) in [("modules", if en { "Modules" } else { "模块面板" }),
                                              ("ai_config", if en { "AI settings" } else { "AI 助手配置" }),
                                              ("code", if en { "Code to blocks" } else { "代码反向生成" })] {
@@ -2928,7 +3015,8 @@ impl eframe::App for App {
                             });
                     } else {
                         // 应用面板：图标网格，一格一个模块，
-                        // 点格子导入/停用，悬停看积木预览
+                        // 点格子导入/停用，悬停看积木预览；
+                        // 末尾加号格本地导入 .json 模块文件
                         let fill_h = (ui.available_height() - 8.0).max(80.0);
                         egui::ScrollArea::vertical().id_salt("module_panel")
                             .auto_shrink([false, false])
@@ -2940,115 +3028,205 @@ impl eframe::App for App {
                                 as usize).max(1);
                             let tile_w = (avail_w
                                 - (cols - 1) as f32 * 12.0) / cols as f32;
-                            for row in ext_list.chunks(cols) {
+                            // 末尾 None 是加号格（本地导入），
+                            // 与模块格同尺寸排在网格最后
+                            let mut tiles: Vec<Option<Extension>> =
+                                ext_list.iter().cloned().map(Some).collect();
+                            tiles.push(None);
+                            for row in tiles.chunks(cols) {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 12.0;
-                                    for ext in row {
-                                        let colour =
-                                            egui::Color32::from_rgb(
-                                                ext.colour[0], ext.colour[1],
-                                                ext.colour[2]);
-                                        let on = ext.available
-                                            && enabled.contains(&ext.id);
+                                    for tile in row {
+                                        if let Some(ext) = tile {
+                                            let colour =
+                                                egui::Color32::from_rgb(
+                                                    ext.colour[0], ext.colour[1],
+                                                    ext.colour[2]);
+                                            let on = ext.available
+                                                && enabled.contains(&ext.id);
+                                            let (rect, resp) = ui
+                                                .allocate_exact_size(
+                                                    egui::vec2(tile_w, 148.0),
+                                                    egui::Sense::click());
+                                            let resp = if ext.available {
+                                                resp.on_hover_cursor(
+                                                    egui::CursorIcon::PointingHand)
+                                            } else { resp };
+                                            if resp.hovered() {
+                                                hover_preview =
+                                                    Some(ext.clone());
+                                            }
+                                            if resp.clicked() && ext.available {
+                                                toggles.push(
+                                                    (ext.id.clone(), !on));
+                                            }
+                                            let painter = ui.painter_at(rect);
+                                            painter.rect_filled(rect, 14.0,
+                                                if resp.hovered() {
+                                                    ui.visuals()
+                                                        .widgets.hovered.bg_fill
+                                                } else {
+                                                    ui.visuals().faint_bg_color
+                                                });
+                                            if on {
+                                                painter.rect_stroke(rect, 14.0,
+                                                    egui::Stroke::new(1.5, colour));
+                                            }
+                                            // 应用图标：圆角色块 + 单字
+                                            let icon = egui::Rect::from_center_size(
+                                                egui::pos2(rect.center().x,
+                                                           rect.top() + 44.0),
+                                                egui::vec2(64.0, 64.0));
+                                            painter.rect_filled(icon, 16.0,
+                                                if ext.available { colour }
+                                                else {
+                                                    colour.linear_multiply(0.45)
+                                                });
+                                            painter.text(icon.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                if ext.icon.is_empty() { "模" }
+                                                else { &ext.icon },
+                                                egui::FontId::proportional(28.0),
+                                                egui::Color32::WHITE);
+                                            if on {
+                                                draw_module_light(painter,
+                                                    egui::pos2(icon.right() - 2.0,
+                                                               icon.top() + 2.0),
+                                                    6.0,
+                                                    ui.visuals().window_fill);
+                                            }
+                                            // 名称居中，长名截断防溢出格子
+                                            let max_chars = ((tile_w - 12.0)
+                                                / 13.0).max(3.0) as usize;
+                                            let mut name: String = ext.name
+                                                .chars().take(max_chars).collect();
+                                            if ext.name.chars().count()
+                                                > max_chars {
+                                                name.push('…');
+                                            }
+                                            painter.text(
+                                                egui::pos2(rect.center().x,
+                                                           rect.top() + 92.0),
+                                                egui::Align2::CENTER_CENTER,
+                                                name,
+                                                egui::FontId::proportional(14.0),
+                                                if ext.available {
+                                                    ui.visuals().text_color()
+                                                } else {
+                                                    ui.visuals()
+                                                        .weak_text_color()
+                                                });
+                                            // 状态药丸：导入/停用/未开通
+                                            let (pill_text, pill_fill, pill_fg) =
+                                                if !ext.available {
+                                                    (if en { "Coming soon" }
+                                                     else { "未开通" },
+                                                     ui.visuals().faint_bg_color,
+                                                     ui.visuals()
+                                                         .weak_text_color())
+                                                } else if on {
+                                                    (if en { "Disable" }
+                                                     else { "停用" },
+                                                     ui.visuals().faint_bg_color,
+                                                     colour)
+                                                } else {
+                                                    (if en { "Import" }
+                                                     else { "导入" },
+                                                     colour,
+                                                     egui::Color32::WHITE)
+                                                };
+                                            let pill_w = pill_text.chars()
+                                                .map(|c| if (c as u32) > 127 {
+                                                    13.0 } else { 7.0 })
+                                                .sum::<f32>() + 24.0;
+                                            let pill = egui::Rect::from_center_size(
+                                                egui::pos2(rect.center().x,
+                                                           rect.top() + 122.0),
+                                                egui::vec2(pill_w, 24.0));
+                                            painter.rect_filled(pill, 12.0,
+                                                pill_fill);
+                                            painter.text(pill.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                pill_text,
+                                                egui::FontId::proportional(12.0),
+                                                pill_fg);
+                                        } else {
+                                        // 加号格：本地上传模块 .json，
+                                        // 与 GitHub 导入同一校验
+                                        let importing =
+                                            self.ext_import_rx.is_some();
                                         let (rect, resp) = ui
                                             .allocate_exact_size(
                                                 egui::vec2(tile_w, 148.0),
                                                 egui::Sense::click());
-                                        let resp = if ext.available {
-                                            resp.on_hover_cursor(
-                                                egui::CursorIcon::PointingHand)
-                                        } else { resp };
-                                        if resp.hovered() {
-                                            hover_preview =
-                                                Some(ext.clone());
-                                        }
-                                        if resp.clicked() && ext.available {
-                                            toggles.push(
-                                                (ext.id.clone(), !on));
+                                        let resp = if importing { resp }
+                                            else {
+                                                resp.on_hover_cursor(
+                                                    egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(if en {
+                                                        "Import a local module .json file"
+                                                    } else {
+                                                        "选择本地模块 .json 文件导入"
+                                                    })
+                                            };
+                                        if resp.clicked() && !importing {
+                                            local_import_request = true;
                                         }
                                         let painter = ui.painter_at(rect);
                                         painter.rect_filled(rect, 14.0,
-                                            if resp.hovered() {
+                                            if resp.hovered() && !importing {
                                                 ui.visuals()
                                                     .widgets.hovered.bg_fill
                                             } else {
                                                 ui.visuals().faint_bg_color
                                             });
-                                        if on {
-                                            painter.rect_stroke(rect, 14.0,
-                                                egui::Stroke::new(1.5, colour));
-                                        }
-                                        // 应用图标：圆角色块 + 单字
+                                        let accent = ui.visuals()
+                                            .selection.stroke.color;
+                                        painter.rect_stroke(rect, 14.0,
+                                            egui::Stroke::new(1.5,
+                                                if importing {
+                                                    ui.visuals()
+                                                        .weak_text_color()
+                                                } else { accent }));
                                         let icon = egui::Rect::from_center_size(
                                             egui::pos2(rect.center().x,
                                                        rect.top() + 44.0),
                                             egui::vec2(64.0, 64.0));
                                         painter.rect_filled(icon, 16.0,
-                                            if ext.available { colour }
-                                            else {
-                                                colour.linear_multiply(0.45)
-                                            });
-                                        painter.text(icon.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            if ext.icon.is_empty() { "模" }
-                                            else { &ext.icon },
-                                            egui::FontId::proportional(28.0),
-                                            egui::Color32::WHITE);
-                                        if on {
-                                            painter.circle_filled(
-                                                egui::pos2(icon.right() - 2.0,
-                                                           icon.top() + 2.0),
-                                                6.0,
-                                                egui::Color32::from_rgb(
-                                                    48, 209, 88));
-                                            painter.circle_stroke(
-                                                egui::pos2(icon.right() - 2.0,
-                                                           icon.top() + 2.0),
-                                                6.0,
-                                                egui::Stroke::new(2.0,
+                                            ui.visuals().faint_bg_color);
+                                        painter.rect_stroke(icon, 16.0,
+                                            egui::Stroke::new(1.5,
+                                                if importing {
                                                     ui.visuals()
-                                                        .window_fill));
-                                        }
-                                        // 名称居中，长名截断防溢出格子
-                                        let max_chars = ((tile_w - 12.0)
-                                            / 13.0).max(3.0) as usize;
-                                        let mut name: String = ext.name
-                                            .chars().take(max_chars).collect();
-                                        if ext.name.chars().count()
-                                            > max_chars {
-                                            name.push('…');
-                                        }
+                                                        .weak_text_color()
+                                                } else { accent }));
+                                        let plus_colour = if importing {
+                                            ui.visuals().weak_text_color()
+                                        } else { accent };
+                                        let c = icon.center();
+                                        painter.line_segment(
+                                            [egui::pos2(c.x - 14.0, c.y),
+                                             egui::pos2(c.x + 14.0, c.y)],
+                                            egui::Stroke::new(4.0,
+                                                plus_colour));
+                                        painter.line_segment(
+                                            [egui::pos2(c.x, c.y - 14.0),
+                                             egui::pos2(c.x, c.y + 14.0)],
+                                            egui::Stroke::new(4.0,
+                                                plus_colour));
                                         painter.text(
                                             egui::pos2(rect.center().x,
                                                        rect.top() + 92.0),
                                             egui::Align2::CENTER_CENTER,
-                                            name,
+                                            if en { "Local import" }
+                                            else { "本地导入" },
                                             egui::FontId::proportional(14.0),
-                                            if ext.available {
-                                                ui.visuals().text_color()
-                                            } else {
-                                                ui.visuals()
-                                                    .weak_text_color()
-                                            });
-                                        // 状态药丸：导入/停用/未开通
-                                        let (pill_text, pill_fill, pill_fg) =
-                                            if !ext.available {
-                                                (if en { "Coming soon" }
-                                                 else { "未开通" },
-                                                 ui.visuals().faint_bg_color,
-                                                 ui.visuals()
-                                                     .weak_text_color())
-                                            } else if on {
-                                                (if en { "Disable" }
-                                                 else { "停用" },
-                                                 ui.visuals().faint_bg_color,
-                                                 colour)
-                                            } else {
-                                                (if en { "Import" }
-                                                 else { "导入" },
-                                                 colour,
-                                                 egui::Color32::WHITE)
-                                            };
+                                            ui.visuals().text_color());
+                                        let pill_text = if importing {
+                                            if en { "Importing..." }
+                                            else { "导入中..." }
+                                        } else if en { "Choose file" }
+                                        else { "选择文件" };
                                         let pill_w = pill_text.chars()
                                             .map(|c| if (c as u32) > 127 {
                                                 13.0 } else { 7.0 })
@@ -3058,12 +3236,20 @@ impl eframe::App for App {
                                                        rect.top() + 122.0),
                                             egui::vec2(pill_w, 24.0));
                                         painter.rect_filled(pill, 12.0,
-                                            pill_fill);
+                                            if importing {
+                                                ui.visuals().faint_bg_color
+                                            } else { accent });
                                         painter.text(pill.center(),
                                             egui::Align2::CENTER_CENTER,
                                             pill_text,
                                             egui::FontId::proportional(12.0),
-                                            pill_fg);
+                                            if importing {
+                                                ui.visuals()
+                                                    .weak_text_color()
+                                            } else {
+                                                egui::Color32::WHITE
+                                            });
+                                        }
                                     }
                                 });
                                 ui.add_space(12.0);
@@ -3088,7 +3274,7 @@ impl eframe::App for App {
                 self.ext_panel_rect = Some(win.response.rect);
                 if self.ext_panel_drag.is_none()
                     && self.ext_panel_resize.is_none() {
-                    self.ext_panel_pos = Some(win.response.rect.min);
+                    self.ext_panel_pos = Some(ext_panel_snap_pos(win.response.rect.min));
                 }
             }
             self.ext_panel_blank = blank_rects;
@@ -3174,11 +3360,7 @@ impl eframe::App for App {
                 } else {
                     // 已导入的自定义模块可同 id 更新，其余（含内置）
                     // 撞 id 拒绝，校验在后台线程做不卡界面
-                    let custom_ids: Vec<String> = self.custom_extensions
-                        .iter().map(|e| e.id.clone()).collect();
-                    let existing: Vec<Extension> = self.extensions.iter()
-                        .filter(|e| !custom_ids.contains(&e.id))
-                        .cloned().collect();
+                    let existing = self.extensions_for_import();
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.ext_import_rx = Some(rx);
                     self.ext_import_msg = "导入中...".into();
@@ -3186,6 +3368,24 @@ impl eframe::App for App {
                         let _ = tx.send(
                             fetch_github_module(&url, &existing));
                     });
+                }
+            }
+            if local_import_request && self.ext_import_rx.is_none() {
+                // 加号格本地导入：选 .json 模块文件，与 GitHub
+                // 导入同一大小上限和校验；取消选择不报错
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter(if en { "Module JSON" }
+                                else { "模块 JSON" }, &["json"])
+                    .pick_file() {
+                    let existing = self.extensions_for_import();
+                    match load_local_module(&path, &existing) {
+                        Ok(ext) => self.install_imported_extension(
+                            ext, "本地"),
+                        Err(err) => {
+                            self.ext_import_msg =
+                                format!("错误：{err}");
+                        }
+                    }
                 }
             }
             for (id, on) in toggles {
@@ -3228,10 +3428,25 @@ impl eframe::App for App {
             let bg_pan = if bg_resp.dragged() && !pointer_over_panel {
                 bg_resp.drag_delta()
             } else { egui::Vec2::ZERO };
+            // 内联下拉打开时，空白左键/右键只取消选择框，
+            // 不同时取消选中或打开工作区菜单
+            let inline_dropdown_open = self.inline_edit.as_ref()
+                .map(|e| e.head < self.canvas.len()
+                    && self.canvas[e.head].get_path(&e.path)
+                        .map(|b| b.dropdown_options(e.field).is_some())
+                        .unwrap_or(false))
+                .unwrap_or(false);
             if bg_resp.clicked() && !pointer_over_panel {
-                self.selected = None;
+                if inline_dropdown_open {
+                    self.inline_edit = None;
+                } else {
+                    self.selected = None;
+                }
             }
-            if bg_resp.secondary_clicked() && !pointer_over_panel {
+            if bg_resp.secondary_clicked() && !pointer_over_panel
+                && inline_dropdown_open {
+                self.inline_edit = None;
+            } else if bg_resp.secondary_clicked() && !pointer_over_panel {
                 // 工作区空白右键菜单（点在积木上则走积木菜单，不开工作区菜单）
                 if let Some(press) = ctx.pointer_latest_pos() {
                     let point = ((press - canvas_rect.min - self.pan)
@@ -3293,10 +3508,10 @@ impl eframe::App for App {
                 egui::pos2(canvas_rect.right() - 68.0, canvas_rect.bottom() - 68.0),
                 egui::vec2(54.0, 54.0));
             let pointer_down = ctx.input(|i| i.pointer.primary_down());
-            // 删除显示固定 54x54；默认判定在 in_trash_zone 扩大为 72x72
+            // 删除显示固定 54x54；判定只看指针小半径+滞回（blocks.rs）
             let trash_rect = trash_base;
-            // 功能区 = 画布左侧分类栏+悬浮积木栏区域，拖链松手在此删除；
-            // 悬浮栏覆盖画布，功能区右界随栏右缘走（拖回栏上即删除）
+            // 功能区 = 画布左侧分类栏+积木栏区域，拖链松手在此删除；
+            // 积木栏是占位侧栏，功能区右界即画布左界（拖回栏上即删除）
             let func_rect = egui::Rect::from_min_max(
                 egui::pos2(self.flyout_rect.map(|r| r.right())
                     .unwrap_or(canvas_rect.min.x), canvas_rect.top()),
@@ -3309,8 +3524,8 @@ impl eframe::App for App {
                 .and_then(|i| self.canvas.get(i))
                 .map(|b| block_screen_rect(b, canvas_rect, self.pan, self.zoom));
             if pointer_down && dragging_now {
-                // 速度以积木中心为准，不看鼠标
-                if let Some(p) = drag_block_rect.map(|r| r.center()) {
+                // 速度以指针为准：长积木包围盒不参与垃圾桶判定
+                if let Some(p) = ctx.pointer_latest_pos() {
                     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
                     if let Some(last) = self.drag_last_pos {
                         let inst = (p - last) / dt;
@@ -3326,15 +3541,13 @@ impl eframe::App for App {
                 self.drag_last_pos = None;
                 self.drag_velocity = egui::Vec2::ZERO;
             }
-            // 三角扩展区（快速拖向垃圾桶时）；慢速为 None
-            let trash_tri = if dragging_now {
-                drag_block_rect
-                    .and_then(|r| trash_triangle(r.center(), trash_rect,
-                                                 self.drag_velocity))
-            } else { None };
-            let near_trash = pointer_down && drag_block_rect
-                .map(|r| block_in_trash_zone(r, trash_rect, self.drag_velocity))
+            // 垃圾桶滞回状态每帧更新（松手帧 dragging 仍在，
+            // 判定在下方松手分支读 trash_armed）；不拖拽即清零
+            self.trash_armed = dragging_now && ctx.pointer_latest_pos()
+                .map(|p| trash_delete_armed(self.trash_armed, p,
+                                             trash_rect, self.drag_velocity))
                 .unwrap_or(false);
+            let near_trash = self.trash_armed;
             if pointer_down && (self.drag_chain.is_some()
                 || self.detach_drag.is_some()) {
                 if let Some(r) = drag_block_rect {
@@ -3356,7 +3569,6 @@ impl eframe::App for App {
                     }
                 }
             }
-            let _ = trash_tri; // 三角探测隐形，不绘制
             if near_trash {
                 painter.circle_filled(trash_rect.center(), 44.0,
                     egui::Color32::from_rgba_unmultiplied(255, 59, 48, 36));
@@ -3475,10 +3687,16 @@ impl eframe::App for App {
                                     .map(|e| e.head == i && e.path == path
                                          && e.field == field)
                                     .unwrap_or(false);
+                                let custom = match b.dropdown_options(field) {
+                                    Some(opts) if b.is_pin_field(field)
+                                        && !opts.contains(&text.as_str()) =>
+                                        text.clone(),
+                                    _ => String::new(),
+                                };
                                 self.inline_edit = if same { None } else {
                                     Some(InlineEdit {
-                                        head: i, path, field, text,
-                                        focused: false })
+                                        head: i, path, field, text, custom,
+                                        focused: false, just_opened: true })
                                 };
                                 self.context_menu = None;
                             }
@@ -3559,7 +3777,10 @@ impl eframe::App for App {
                     }
                 }
                 if resp.secondary_clicked() && self.detach_drag.is_none() {
-                    if self.context_menu.is_some() {
+                    if inline_dropdown_open {
+                        // 下拉打开时右键只取消选择框，不开属性框
+                        self.inline_edit = None;
+                    } else if self.context_menu.is_some() {
                         // 菜单已打开时再右键 = 取消关闭，不切换目标
                         self.context_menu = None;
                     } else if let Some(press) = ctx.pointer_latest_pos() {
@@ -3586,7 +3807,7 @@ impl eframe::App for App {
                     {
                         let br = block_screen_rect(&self.canvas[i],
                             canvas_rect, pan, zoom);
-                        if block_in_trash_zone(br, trash_rect, self.drag_velocity)
+                        if self.trash_armed
                             || block_over_function_area(br, func_rect) {
                             action = Some(Action::Delete(i));
                         } else {
@@ -3618,7 +3839,7 @@ impl eframe::App for App {
                         {
                             let br = block_screen_rect(&self.canvas[i],
                                 canvas_rect, pan, zoom);
-                            if block_in_trash_zone(br, trash_rect, self.drag_velocity)
+                            if self.trash_armed
                                 || block_over_function_area(br, func_rect) {
                                 action = Some(Action::Delete(i));
                             } else {
@@ -3688,7 +3909,7 @@ impl eframe::App for App {
                         {
                             let br = block_screen_rect(&self.canvas[idx],
                                 canvas_rect, pan, zoom);
-                            if block_in_trash_zone(br, trash_rect, self.drag_velocity)
+                            if self.trash_armed
                                 || block_over_function_area(br, func_rect) {
                                 action = Some(Action::Delete(idx));
                             } else {
@@ -3905,11 +4126,12 @@ impl eframe::App for App {
                     slot0.size() * self.zoom);
                 let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
                 let mut confirm = false;
-                let cancel = esc;
+                let mut cancel = esc;
                 // 下拉槽（引脚/模式/电平/波特率等）点开选项列表选，
                 // 不用手打；其余槽仍是文本内联编辑。
                 let dropdown = b.dropdown_options(edit.field);
-                egui::Area::new(egui::Id::new("inline_edit"))
+                let pin_field = b.is_pin_field(edit.field);
+                let inline_area = egui::Area::new(egui::Id::new("inline_edit"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(screen.min)
                     .show(ctx, |ui| {
@@ -3918,11 +4140,25 @@ impl eframe::App for App {
                                 .inner_margin(egui::Margin::same(6.0))
                                 .show(ui, |ui| {
                                     ui.set_max_width(280.0);
-                                    let (chosen, _) = menu_options(
-                                        ui, options, &edit.text);
-                                    if let Some(op) = chosen {
-                                        edit.text = op;
-                                        confirm = true;
+                                    if pin_field {
+                                        let cur = edit.text.clone();
+                                        let (chosen, _, custom_ok) =
+                                            pin_menu_options(ui, options,
+                                                &cur, &mut edit.custom, en);
+                                        if let Some(op) = chosen {
+                                            edit.text = op;
+                                            confirm = true;
+                                        } else if let Some(pin) = custom_ok {
+                                            edit.text = pin;
+                                            confirm = true;
+                                        }
+                                    } else {
+                                        let (chosen, _) = menu_options(
+                                            ui, options, &edit.text);
+                                        if let Some(op) = chosen {
+                                            edit.text = op;
+                                            confirm = true;
+                                        }
                                     }
                                 });
                         } else {
@@ -3945,8 +4181,23 @@ impl eframe::App for App {
                             }
                         }
                     });
+                // 下拉选择框：右键任意位置或左键点框外空白取消
+                // （与属性框一致），不写回；文本内联编辑保持失焦确认
+                if dropdown.is_some() && !confirm {
+                    let pointer_in_popup = ctx.pointer_latest_pos()
+                        .map(|pointer| inline_area.response.rect
+                            .contains(pointer))
+                        .unwrap_or(false);
+                    if inline_dropdown_cancel(edit.just_opened,
+                        ctx.input(|i| i.pointer.secondary_clicked()),
+                        ctx.input(|i| i.pointer.primary_clicked()),
+                        pointer_in_popup) {
+                        cancel = true;
+                    }
+                }
+                edit.just_opened = false;
                 if cancel {
-                    // Esc 取消，不写回
+                    // Esc/右键/空白点击取消，不写回
                 } else if confirm {
                     // 无变化不入撤销栈、不清重做栈
                     let new_text = edit.text.trim().to_string();
@@ -4114,11 +4365,27 @@ impl eframe::App for App {
                                         } else if let Some(options) =
                                             b.dropdown_options(EditField::Left) {
                                             let cur = b.left_text.clone();
-                                            let (chosen, rect) = menu_options(
-                                                ui, options, &cur);
-                                            interactive.push(rect);
-                                            if let Some(op) = chosen {
-                                                b.left_text = op;
+                                            if b.is_pin_field(EditField::Left) {
+                                                let key = (head, path.clone(), EditField::Left);
+                                                if self.context_custom_pin_key.as_ref() != Some(&key) {
+                                                    self.context_custom_pin =
+                                                        if options.contains(&cur.as_str())
+                                                            { String::new() } else { cur.clone() };
+                                                    self.context_custom_pin_key = Some(key);
+                                                }
+                                                let (chosen, rect, custom_ok) = pin_menu_options(
+                                                    ui, options, &cur,
+                                                    &mut self.context_custom_pin, en);
+                                                interactive.push(rect);
+                                                if let Some(op) = chosen { b.left_text = op; }
+                                                else if let Some(pin) = custom_ok {
+                                                    b.left_text = pin;
+                                                }
+                                            } else {
+                                                let (chosen, rect) = menu_options(
+                                                    ui, options, &cur);
+                                                interactive.push(rect);
+                                                if let Some(op) = chosen { b.left_text = op; }
                                             }
                                         } else {
                                             let te = ui.add(egui::TextEdit::singleline(
@@ -4195,11 +4462,27 @@ impl eframe::App for App {
                                         } else if let Some(options) =
                                             b.dropdown_options(EditField::Left) {
                                             let cur = b.left_text.clone();
-                                            let (chosen, rect) = menu_options(
-                                                ui, options, &cur);
-                                            interactive.push(rect);
-                                            if let Some(op) = chosen {
-                                                b.left_text = op;
+                                            if b.is_pin_field(EditField::Left) {
+                                                let key = (head, path.clone(), EditField::Left);
+                                                if self.context_custom_pin_key.as_ref() != Some(&key) {
+                                                    self.context_custom_pin =
+                                                        if options.contains(&cur.as_str())
+                                                            { String::new() } else { cur.clone() };
+                                                    self.context_custom_pin_key = Some(key);
+                                                }
+                                                let (chosen, rect, custom_ok) = pin_menu_options(
+                                                    ui, options, &cur,
+                                                    &mut self.context_custom_pin, en);
+                                                interactive.push(rect);
+                                                if let Some(op) = chosen { b.left_text = op; }
+                                                else if let Some(pin) = custom_ok {
+                                                    b.left_text = pin;
+                                                }
+                                            } else {
+                                                let (chosen, rect) = menu_options(
+                                                    ui, options, &cur);
+                                                interactive.push(rect);
+                                                if let Some(op) = chosen { b.left_text = op; }
                                             }
                                         } else {
                                             let te = ui.add(egui::TextEdit::singleline(
@@ -4224,11 +4507,27 @@ impl eframe::App for App {
                                         if let Some(options) =
                                             b.dropdown_options(EditField::Left) {
                                             let cur = b.left_text.clone();
-                                            let (chosen, rect) = menu_options(
-                                                ui, options, &cur);
-                                            interactive.push(rect);
-                                            if let Some(op) = chosen {
-                                                b.left_text = op;
+                                            if b.is_pin_field(EditField::Left) {
+                                                let key = (head, path.clone(), EditField::Left);
+                                                if self.context_custom_pin_key.as_ref() != Some(&key) {
+                                                    self.context_custom_pin =
+                                                        if options.contains(&cur.as_str())
+                                                            { String::new() } else { cur.clone() };
+                                                    self.context_custom_pin_key = Some(key);
+                                                }
+                                                let (chosen, rect, custom_ok) = pin_menu_options(
+                                                    ui, options, &cur,
+                                                    &mut self.context_custom_pin, en);
+                                                interactive.push(rect);
+                                                if let Some(op) = chosen { b.left_text = op; }
+                                                else if let Some(pin) = custom_ok {
+                                                    b.left_text = pin;
+                                                }
+                                            } else {
+                                                let (chosen, rect) = menu_options(
+                                                    ui, options, &cur);
+                                                interactive.push(rect);
+                                                if let Some(op) = chosen { b.left_text = op; }
                                             }
                                         } else {
                                             let te = ui.add(
@@ -4250,11 +4549,27 @@ impl eframe::App for App {
                                         } else if let Some(options) =
                                             b.dropdown_options(EditField::Value) {
                                             let cur = b.value.clone();
-                                            let (chosen, rect) = menu_options(
-                                                ui, options, &cur);
-                                            interactive.push(rect);
-                                            if let Some(op) = chosen {
-                                                b.value = op;
+                                            if b.is_pin_field(EditField::Value) {
+                                                let key = (head, path.clone(), EditField::Value);
+                                                if self.context_custom_pin_key.as_ref() != Some(&key) {
+                                                    self.context_custom_pin =
+                                                        if options.contains(&cur.as_str())
+                                                            { String::new() } else { cur.clone() };
+                                                    self.context_custom_pin_key = Some(key);
+                                                }
+                                                let (chosen, rect, custom_ok) = pin_menu_options(
+                                                    ui, options, &cur,
+                                                    &mut self.context_custom_pin, en);
+                                                interactive.push(rect);
+                                                if let Some(op) = chosen { b.value = op; }
+                                                else if let Some(pin) = custom_ok {
+                                                    b.value = pin;
+                                                }
+                                            } else {
+                                                let (chosen, rect) = menu_options(
+                                                    ui, options, &cur);
+                                                interactive.push(rect);
+                                                if let Some(op) = chosen { b.value = op; }
                                             }
                                         } else {
                                             let te = ui.add(
@@ -4276,11 +4591,27 @@ impl eframe::App for App {
                                     } else if let Some(options) =
                                         b.dropdown_options(EditField::Value) {
                                         let cur = b.value.clone();
-                                        let (chosen, rect) = menu_options(
-                                            ui, options, &cur);
-                                        interactive.push(rect);
-                                        if let Some(op) = chosen {
-                                            b.value = op;
+                                        if b.is_pin_field(EditField::Value) {
+                                            let key = (head, path.clone(), EditField::Value);
+                                            if self.context_custom_pin_key.as_ref() != Some(&key) {
+                                                self.context_custom_pin =
+                                                    if options.contains(&cur.as_str())
+                                                        { String::new() } else { cur.clone() };
+                                                self.context_custom_pin_key = Some(key);
+                                            }
+                                            let (chosen, rect, custom_ok) = pin_menu_options(
+                                                ui, options, &cur,
+                                                &mut self.context_custom_pin, en);
+                                            interactive.push(rect);
+                                            if let Some(op) = chosen { b.value = op; }
+                                            else if let Some(pin) = custom_ok {
+                                                b.value = pin;
+                                            }
+                                        } else {
+                                            let (chosen, rect) = menu_options(
+                                                ui, options, &cur);
+                                            interactive.push(rect);
+                                            if let Some(op) = chosen { b.value = op; }
                                         }
                                     } else {
                                         let te = ui.add(egui::TextEdit::singleline(
@@ -4990,15 +5321,11 @@ impl App {
     pub(crate) fn spawn_pos(&self) -> (f32, f32) {
         let cascade = (self.canvas.len() % 8) as f32 * 28.0;
         match self.canvas_rect {
-            Some(rect) => {
-                // 悬浮积木栏覆盖画布左侧，生成点让到栏右侧不被遮挡
-                let fly_w = self.flyout_rect
-                    .map(|r| (r.right() - rect.left()).max(0.0))
-                    .unwrap_or(0.0);
-                let pos = (egui::vec2(fly_w + 70.0 + cascade,
-                                      70.0 + cascade)
+            Some(_rect) => {
+                // 积木栏占位推挤画布，canvas_rect 已是栏右侧的画布区，
+                // 生成点从画布左上级联即可，不再额外让出栏宽
+                let pos = (egui::vec2(70.0 + cascade, 70.0 + cascade)
                            - self.pan) / self.zoom;
-                let _ = rect;
                 (pos.x, pos.y)
             }
             None => (60.0 + cascade, 60.0 + cascade),
@@ -5047,7 +5374,35 @@ impl App {
         save_settings(self.auto_update, &self.enabled_extensions,
                       &self.favorite_extensions, &self.recent_extensions,
                       &self.ai_settings, &self.custom_extensions,
-                      self.lang_en);
+                      self.lang_en, self.flyout_width);
+    }
+    /// 导入校验用的已有模块：剔除已导入自定义模块，
+    /// 重复导入同 id 视为更新；内置模块撞 id 仍拒绝。
+    pub(crate) fn extensions_for_import(&self) -> Vec<Extension> {
+        let custom_ids: Vec<String> = self.custom_extensions
+            .iter().map(|e| e.id.clone()).collect();
+        self.extensions.iter()
+            .filter(|e| !custom_ids.contains(&e.id))
+            .cloned().collect()
+    }
+    /// 注册并启用一个已校验的导入模块（GitHub/本地共用）。
+    pub(crate) fn install_imported_extension(&mut self, ext: Extension,
+                                             source: &str) {
+        let name = ext.name.clone();
+        register_extension(&ext);
+        self.custom_extensions.retain(|e| e.id != ext.id);
+        self.custom_extensions.push(ext.clone());
+        self.extensions.retain(|e| e.id != ext.id);
+        self.extensions.push(ext.clone());
+        if !self.enabled_extensions.contains(&ext.id) {
+            self.enabled_extensions.push(ext.id.clone());
+        }
+        self.save_all_settings();
+        self.rebuild_cats();
+        self.ext_import_msg = format!("已导入「{name}」");
+        self.output.push(format!(
+            "已从{source}导入模块「{name}」，功能列表新增对应分类")
+            .into());
     }
     pub(crate) fn set_extension_enabled(&mut self, id: &str, on: bool) {
         // 未开通开发板：拒绝启用（将来 available=true 后自动放行）
@@ -5084,8 +5439,12 @@ impl App {
     }
     pub(crate) fn apply_project(&mut self, pr: Project) {
         self.canvas = pr.canvas;
+        // 导入/打开的项目里锁定下拉槽误嵌的表达式弹出、恢复默认值
+        sanitize_locked_slots(&mut self.canvas);
         self.variables = if pr.variables.is_empty() { vec!["A".into()] } else { pr.variables };
         self.modules = pr.modules;
+        let ejected = eject_locked_from(&mut self.modules);
+        self.canvas.extend(ejected);
         for id in pr.extensions {
             if !self.enabled_extensions.contains(&id) {
                 self.enabled_extensions.push(id);

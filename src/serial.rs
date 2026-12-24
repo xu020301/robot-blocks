@@ -1,4 +1,4 @@
-//! 串口：端口枚举/连接/断开检测、监视日志拼接、波特率菜单三角。
+//! 串口：端口枚举/连接/断开检测、监视日志拼接。
 
 use crate::*;
 
@@ -78,25 +78,6 @@ pub(crate) fn serial_log_text(log: &[String], partial: &str) -> String {
         text.push_str(partial);
     }
     text
-}
-
-/// 波特率子菜单安全三角：顶点为指针最后停留在波特率行上的位置，
-/// 底边为子菜单朝向行的一侧（右侧展开取左边缘，左侧展开取右边缘），
-/// 底边上下各外扩 8px。指针斜向移往子菜单时只要还在三角内就不收起。
-pub(crate) fn baud_safe_triangle_contains(pointer: egui::Pos2, apex: egui::Pos2,
-                               submenu: egui::Rect, flipped: bool) -> bool {
-    let edge_x = if flipped { submenu.right() } else { submenu.left() };
-    point_in_triangle(pointer, [apex,
-        egui::pos2(edge_x, submenu.top() - 8.0),
-        egui::pos2(edge_x, submenu.bottom() + 8.0)])
-}
-
-/// 波特率选项是否被选中：子菜单是串口菜单外的独立 Area，按下鼠标时
-/// 父菜单判定点在菜单外先关闭，松开时的 clicked 永远到不了选项，
-/// 所以悬停在选项上按下即选（clicked 保留作兜底）。
-pub(crate) fn baud_option_chosen(clicked: bool, hovered: bool,
-                                 primary_pressed: bool) -> bool {
-    clicked || (hovered && primary_pressed)
 }
 
 impl App {
