@@ -2400,13 +2400,14 @@ impl eframe::App for App {
             let panel_w = target_w
                 * self.flyout_spring.value.clamp(0.05, 1.05);
             let fly_fill = ctx.style().visuals.panel_fill;
-            let fly_stroke = ctx.style().visuals.window_stroke;
             let flyout_response = egui::SidePanel::left("flyout")
                 .exact_width(panel_w)
                 .resizable(false)
                 .frame(egui::Frame::default()
                     .fill(fly_fill)
-                    .stroke(fly_stroke)
+                    // 无边框线：面板描边与拖宽把手线叠加会形成黑白粗线，
+                    // 且拖动时把手线变粗，看起来像线被一起放大
+                    .stroke(egui::Stroke::NONE)
                     // 右侧多留白给拖宽把手，滑动条不被把手压住
                     .inner_margin(egui::Margin::symmetric(16.0, 12.0)))
                 .show(ctx, |ui| {
@@ -2541,27 +2542,10 @@ impl eframe::App for App {
                     .order(egui::Order::Foreground)
                     .fixed_pos(handle_rect.min)
                     .show(ctx, |ui| {
-                        let (rect, resp) = ui.allocate_exact_size(
+                        let (_rect, resp) = ui.allocate_exact_size(
                             handle_rect.size(), egui::Sense::drag());
-                        let active = resp.hovered() || resp.dragged()
-                            || self.flyout_resize_start.is_some();
-                        let painter = ui.painter_at(rect);
-                        let line_col = if active {
-                            ui.visuals().selection.stroke.color
-                        } else {
-                            ui.visuals().widgets.inactive.bg_stroke.color
-                        };
-                        painter.line_segment([
-                            egui::pos2(rect.center().x, rect.top()),
-                            egui::pos2(rect.center().x, rect.bottom())],
-                            egui::Stroke::new(
-                                if active { 2.5_f32 } else { 1.5_f32 },
-                                line_col));
-                        for dy in [-18.0_f32, 0.0, 18.0] {
-                            painter.circle_filled(
-                                rect.center() + egui::vec2(0.0, dy),
-                                2.2, line_col);
-                        }
+                        // 把手不可见：不画竖线/三点，只靠悬停光标与提示，
+                        // 避免拖动时线条变粗、与画布边缘叠成黑白粗线
                         handle_resp = Some(resp);
                     });
                 if let Some(resp) = handle_resp {
