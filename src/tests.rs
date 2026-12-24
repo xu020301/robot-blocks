@@ -379,6 +379,19 @@
             .map(|i| flyout_fade_alpha(i as f32 / 16.0)).collect();
         assert!(alphas.windows(2).all(|w| w[1] >= w[0]));
         assert!(alphas.windows(2).all(|w| w[1] - w[0] <= 32));
+        // 悬浮积木栏按最长积木定宽：完整显示不截断，下限/上限钳制
+        assert_eq!(flyout_panel_width(200.0, 1400.0, 100.0), 280.0);
+        assert_eq!(flyout_panel_width(320.0, 1400.0, 100.0), 368.0);
+        assert!(!flyout_truncated(320.0,
+            flyout_panel_width(320.0, 1400.0, 100.0) - 40.0));
+        assert_eq!(flyout_panel_width(900.0, 1400.0, 100.0), 540.0);
+        assert_eq!(flyout_panel_width(900.0, 700.0, 100.0), 480.0);
+        // 悬浮矩形贴分类栏右侧、与画布同高（覆盖画布不推挤）
+        let r = flyout_overlay_rect(100.0, 52.0, 800.0, 368.0);
+        assert_eq!(r.left(), 100.0);
+        assert_eq!(r.right(), 468.0);
+        assert_eq!(r.top(), 52.0);
+        assert_eq!(r.bottom(), 800.0);
     }
 
     #[test]
@@ -402,23 +415,28 @@
                 assert!(ext.available, "示例 {} 应已开通", ext.id);
             }
         }
-        let openmv = exts.iter().find(|e| e.id == "board_openmv").unwrap();
-        assert!(extension_matches(openmv, "OpenMV", "未开通", &[], &[], &[]));
-        assert!(extension_matches(openmv, "视觉", "全部", &[], &[], &[]));
-        assert!(!extension_matches(openmv, "", "已启用", &[], &[],
-                                   &["board_openmv".into()]));
         for ext in &exts {
             assert!(!ext.category.is_empty() && !ext.icon.is_empty(),
                     "扩展 {} 缺分类/图标", ext.id);
         }
-        // 扩展库搜索/筛选/收藏/最近
-        let led = exts.iter().find(|e| e.id == "led").unwrap();
-        assert!(extension_matches(led, "灯", "全部", &[], &[], &[]));
-        assert!(extension_matches(led, "闪烁", "声光显示", &[], &[], &[]));
-        assert!(!extension_matches(led, "音乐", "全部", &[], &[], &[]));
-        assert!(extension_matches(led, "", "收藏",
-                                  &["led".into()], &[], &[]));
-        assert!(!extension_matches(led, "", "收藏", &[], &[], &[]));
+        // GitHub 导入链接换算：仓库主页读根目录模块文件，
+        // blob/raw 直达 .json，非 GitHub/非 json 拒绝
+        assert_eq!(github_module_urls("https://github.com/xu020301/my-mod")
+            .unwrap(),
+            vec!["https://api.github.com/repos/xu020301/my-mod/contents/robotblocks-extension.json".to_string(),
+                 "https://api.github.com/repos/xu020301/my-mod/contents/extension.json".to_string()]);
+        assert_eq!(github_module_urls(
+            "https://github.com/xu020301/my-mod.git/").unwrap().len(), 2);
+        assert_eq!(github_module_urls(
+            "github.com/xu020301/my-mod/blob/main/mod.json").unwrap(),
+            vec!["https://raw.githubusercontent.com/xu020301/my-mod/main/mod.json".to_string()]);
+        assert_eq!(github_module_urls(
+            "git@github.com:xu020301/my-mod.git").unwrap().len(), 2);
+        assert!(github_module_urls("https://example.com/a/b").is_err());
+        assert!(github_module_urls("http://github.com/a/b").is_err());
+        assert!(github_module_urls(
+            "https://github.com/a/b/blob/main/readme.md").is_err());
+        assert!(github_module_urls("https://github.com/onlyowner").is_err());
         let mut recent = vec!["servo".to_string()];
         push_recent(&mut recent, "led");
         push_recent(&mut recent, "servo");
@@ -541,6 +559,15 @@
         assert!(baud_safe_triangle_contains(
             egui::pos2(210.0, 180.0), egui::pos2(240.0, 110.0),
             left_sub, true));
+        // 波特率选项按下即选：父菜单按下时先关闭，clicked 到不了
+        assert!(baud_option_chosen(false, true, true),
+            "悬停选项上按下应选中");
+        assert!(baud_option_chosen(true, false, false),
+            "clicked 兜底应选中");
+        assert!(!baud_option_chosen(false, true, false),
+            "只是悬停不应选中");
+        assert!(!baud_option_chosen(false, false, true),
+            "在选项外按下不应选中");
     }
 
     #[test]
@@ -680,6 +707,15 @@
         assert_eq!(find("hw_pin_mode").prefix_label(), "将引脚");
         assert_eq!(find("hw_pin_mode").two_slot_mid(), "设为");
         assert_eq!(find("hw_digital_write").two_slot_mid(), "输出");
+        // 文字间距：标签/中间词与槽之间留足空隙，右端不贴边
+        let pwm = find("hw_pwm_write");
+        assert!(pwm.slot_x() - Block::text_w(&pwm.prefix_label())
+                >= BLOCK_LABEL_X + LABEL_SLOT_GAP);
+        assert!(pwm.second_slot_x() - (pwm.slot_x() + pwm.first_slot_w())
+                >= MID_LABEL_GAP + Block::text_w(pwm.two_slot_mid())
+                   + MID_LABEL_GAP);
+        assert!(pwm.width() - (pwm.second_slot_x() + pwm.slot_w())
+                >= BLOCK_TRAILING_PAD);
         // 形状：读数为表达式（数字读/中断为布尔六边形），其余为语句
         let mut read = Block::hw("hw_digital_read", "引脚",
                                  [10,132,255], "D13", "");
@@ -805,6 +841,16 @@
         // 缩放带不抢拖动：左缘/顶缘按下是缩放不是拖动
         assert!(!ext_panel_drag_zone(egui::pos2(104.0, 115.0), rect, &blank));
         assert!(!ext_panel_drag_zone(egui::pos2(300.0, 104.0), rect, &blank));
+        // 三点拖动把手固定 84x20、始终居中于 24px 预留行：
+        // 面板变宽只改横向中心，尺寸和纵向位置不漂移
+        let narrow = ext_panel_grip_rect(egui::Rect::from_min_size(
+            egui::pos2(110.0, 140.0), egui::vec2(520.0, 24.0)));
+        let wide = ext_panel_grip_rect(egui::Rect::from_min_size(
+            egui::pos2(110.0, 140.0), egui::vec2(800.0, 24.0)));
+        assert_eq!(narrow.size(), egui::vec2(84.0, 20.0));
+        assert_eq!(wide.size(), narrow.size());
+        assert_eq!(narrow.center(), egui::pos2(370.0, 152.0));
+        assert_eq!(wide.center(), egui::pos2(510.0, 152.0));
     }
 
     #[test]
@@ -1405,6 +1451,86 @@
             let pt = rect_perimeter_point(r, f);
             assert!(r.expand(0.01).contains(pt));
         }
+    }
+
+    #[test]
+    fn snap_dwell_strength_and_hysteresis() {
+        // 停留强度：动态框出现时为 0，约 0.45 秒 smoothstep 爬满；
+        // 换目标重新计时，框消失清零
+        let host = Block::new("text_print", "输出", [255,159,10], "");
+        let mut targets = Vec::new();
+        collect_targets(&host, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut targets);
+        let num = Block::new("math_number", "数字", [48,209,88], "50");
+        let slot = host.slot_rect(egui::pos2(0.0, 0.0));
+        let on_slot = slot.center() - egui::vec2(2.0, EXPR_H / 2.0);
+        // 提示圈内、基础容差外：不停留松手不吸
+        let near = on_slot + egui::vec2(0.0, 16.0);
+        let hint = snap_candidate(&targets, &num, near, 1.0, 1.6)
+            .expect("提示圈内应有动态框");
+        let mut dwell = SnapDwell::new();
+        assert_eq!(dwell.observe(Some(&hint), 10.0), 0.0);
+        assert_eq!(dwell.release_radius(10.0), 1.0);
+        assert!(find_snap_dwell(&targets, &num, near, 1.0,
+                                &dwell, 10.0).is_none(),
+                "刚出现就松手不应加成");
+        let half = dwell.strength(10.0 + SNAP_DWELL_FULL_SECS / 2.0);
+        assert!((half - 0.5).abs() < 0.01, "半程强度应约 0.5，实际 {half}");
+        assert!(dwell.strength(10.2) > dwell.strength(10.1));
+        // 停满后同一位置松手必吸（容差扩大到提示圈）
+        let full = 10.0 + SNAP_DWELL_FULL_SECS;
+        assert_eq!(dwell.strength(full), 1.0);
+        assert_eq!(dwell.release_radius(full), SNAP_DWELL_MAX_RADIUS);
+        let t = find_snap_dwell(&targets, &num, near, 1.0, &dwell, full)
+            .expect("停满后提示圈内松手应吸附");
+        assert!(t.kind == SnapKind::Input);
+        // 换目标重新计时、框消失清零
+        let mut other = hint.clone();
+        other.target.head = 9;
+        assert_eq!(dwell.observe(Some(&other), full), 0.0);
+        dwell.observe(Some(&hint), full);
+        assert_eq!(dwell.observe(None, full + 1.0), 0.0);
+        assert!(dwell.target.is_none());
+
+        // 滞回：两个相邻链尾，动态框在左目标停满后，锚点略偏向
+        // 右目标（更近但优势不大）仍保左目标，不跳来跳去；
+        // 明显移到右目标理想位才切换
+        let h1 = Block::new("text_print", "输出", [255,159,10], "");
+        let h2 = Block::new("text_print", "输出", [255,159,10], "");
+        let mut ts = Vec::new();
+        collect_targets(&h1, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut ts);
+        collect_targets(&h2, egui::pos2(60.0, 0.0), 1,
+                        &mut Vec::new(), &mut ts);
+        let stmt = Block::new("text_print", "输出", [255,159,10], "");
+        // 左链尾理想位：锚点（顶边中点）在 (w/2, BLOCK_H)
+        let left_pos = egui::pos2(0.0, BLOCK_H);
+        let hint = snap_candidate(&ts, &stmt, left_pos, 1.0, 1.6)
+            .expect("左链尾应有动态框");
+        assert_eq!(hint.target.head, 0);
+        let mut dwell = SnapDwell::new();
+        dwell.observe(Some(&hint), 0.0);
+        let later = SNAP_DWELL_FULL_SECS + 0.1;
+        // 锚点移到两理想位中点再偏右 4px：右目标更近 8px，
+        // 小于满格滞回优势（约 24px），动态框应留在左目标
+        let mid_pos = egui::pos2(30.0 + 4.0, BLOCK_H);
+        let kept = snap_candidate_dwell(&ts, &stmt, mid_pos, 1.0, 1.6,
+                                        &dwell, later)
+            .expect("中点附近仍应有动态框");
+        assert_eq!(kept.target.head, 0,
+                   "停满后相邻目标不应轻易抢走动态框");
+        assert_eq!(kept.strength, 1.0, "停满动态框强度应满格");
+        // 松手同样保左目标（与动态框一致，不吸到右边）
+        let t = find_snap_dwell(&ts, &stmt, mid_pos, 1.0, &dwell, later)
+            .expect("停满后中点松手应吸附");
+        assert_eq!(t.head, 0);
+        // 明显移到右链尾理想位：切换到右目标
+        let right_pos = egui::pos2(60.0, BLOCK_H);
+        let switched = snap_candidate_dwell(&ts, &stmt, right_pos, 1.0,
+                                            1.6, &dwell, later)
+            .expect("右链尾应有动态框");
+        assert_eq!(switched.target.head, 1,
+                   "明显移过去应切换目标");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use crate::*;
 
-pub(crate) const VERSION: &str = "0.91";
+pub(crate) const VERSION: &str = "0.92";
 
 /// 界面语言（中/英）：顶栏小地球图标切换，持久化 settings.json
 /// 的 ui_language；积木绘制层无 App 引用，用全局标志同步，
@@ -183,6 +183,23 @@ pub(crate) fn flyout_truncated(block_w: f32, avail_w: f32) -> bool { block_w > a
 /// 截断积木悬停时是否弹出顶层完整预览（拖动中不弹，拖影本身完整）
 pub(crate) fn flyout_hover_preview(hovered: bool, truncated: bool, dragged: bool) -> bool {
     hovered && truncated && !dragged
+}
+
+/// 悬浮积木栏宽度（学 zmrobo Scratch 悬浮 flyout）：按栏内最长积木定宽，
+/// 积木完整显示不截断；下限保排版，上限不盖满画布（超长块才走截断+悬停预览）
+pub(crate) fn flyout_panel_width(max_block_w: f32, screen_w: f32, cat_w: f32) -> f32 {
+    // 内边距 12*2 + 常显滑动条预留 ~16 + 积木右端余量
+    let desired = max_block_w + 48.0;
+    let cap = (screen_w - cat_w - 120.0).clamp(280.0, 540.0);
+    desired.clamp(280.0, cap)
+}
+
+/// 悬浮积木栏矩形：贴分类栏右侧、覆盖画布（不推挤画布），
+/// 展开动画只变宽，高度与画布齐平
+pub(crate) fn flyout_overlay_rect(cat_w: f32, top: f32, bottom: f32,
+                                 panel_w: f32) -> egui::Rect {
+    egui::Rect::from_min_size(egui::pos2(cat_w, top),
+        egui::vec2(panel_w.max(0.0), (bottom - top).max(0.0)))
 }
 
 /// 右缘渐隐透明度：t=0 全透明 → t=1 全不透明，平滑曲线无色带
@@ -616,11 +633,13 @@ pub(crate) struct App {
     pub(crate) flyout_cat: Option<usize>,
     pub(crate) flyout_jump: Option<usize>, // 一体化面板滚动跳转目标分类
     pub(crate) flyout_open_time: f64,
+    pub(crate) flyout_rect: Option<egui::Rect>, // 悬浮积木栏矩形（画布屏蔽/拖出落点判定）
     pub(crate) snap_scale: Spring,
     pub(crate) snap_chain: Option<usize>,
     pub(crate) snap_flash: f32,
     pub(crate) snap_flash_rect: Option<egui::Rect>, // 吸附成功闪光的槽位（画布坐标）
     pub(crate) snap_hint_spring: Spring, // 接近槽位时高亮放大弹簧（0 静止）
+    pub(crate) snap_dwell: SnapDwell, // 动态框停留计时：停得越久吸附强度越大（滞回保目标）
     pub(crate) press_springs: HashMap<String, Spring>,
     pub(crate) trash_spring: Spring,
     pub(crate) variables: Vec<String>,
@@ -709,8 +728,10 @@ pub(crate) struct App {
     pub(crate) ext_panel_resize: Option<(u8, egui::Pos2, egui::Rect)>, // 缩放：方向/起始指针/起始矩形
     pub(crate) ext_panel_rect: Option<egui::Rect>,      // 上帧面板矩形（空白区判定/画布屏蔽）
     pub(crate) ext_panel_blank: Vec<egui::Rect>,        // 上帧空白拖动区（拖动条/说明/分隔）
-    pub(crate) ext_search: String,
-    pub(crate) ext_filter: String,
+    pub(crate) ext_import_url: String, // 模块面板导入框：GitHub 链接
+    pub(crate) ext_import_msg: String,
+    pub(crate) ext_import_rx: Option<std::sync::mpsc::Receiver<
+        Result<Extension, String>>>,
     pub(crate) favorite_extensions: Vec<String>,
     pub(crate) recent_extensions: Vec<String>,
     pub(crate) ext_tab: String,              // modules 模块面板 / ai_config AI配置 / code 代码反向
@@ -803,9 +824,11 @@ impl Default for App {
                cat_springs: vec![Spring::new(1.0); 5],
                flyout_spring: Spring::new(0.0), flyout_cat: None,
                flyout_jump: None,
-               flyout_open_time: 0.0, snap_scale: Spring::new(1.0),
+               flyout_open_time: 0.0, flyout_rect: None,
+               snap_scale: Spring::new(1.0),
                snap_chain: None, snap_flash: 0.0, snap_flash_rect: None,
                snap_hint_spring: Spring::new(0.0),
+               snap_dwell: SnapDwell::new(),
                press_springs: HashMap::new(), trash_spring: Spring::new(1.0),
                variables: variables0, new_var_input: String::new(),
                var_msg: String::new(), theme_manual: false, copy_msg: String::new(),
@@ -850,7 +873,8 @@ impl Default for App {
                ext_panel_chrome: egui::vec2(16.0, 16.0),
                ext_panel_resize: None,
                ext_panel_rect: None, ext_panel_blank: Vec::new(),
-               ext_search: String::new(), ext_filter: "全部".into(),
+               ext_import_url: String::new(), ext_import_msg: String::new(),
+               ext_import_rx: None,
                favorite_extensions: favorite_ext0,
                recent_extensions: recent_ext0,
                ext_tab: "modules".into(),
@@ -1048,6 +1072,44 @@ impl eframe::App for App {
                         "Check failed: update task interrupted"));
                 }
                 self.update_manual = false;
+            }
+        }
+        // GitHub 模块导入结果回 UI（后台线程拉取，不卡界面）：
+        // 校验通过才注册/启用/持久化，失败只报原因不留半截模块
+        if let Some(rx) = &self.ext_import_rx {
+            match rx.try_recv() {
+                Ok(Ok(ext)) => {
+                    let name = ext.name.clone();
+                    register_extension(&ext);
+                    self.custom_extensions.retain(|e| e.id != ext.id);
+                    self.custom_extensions.push(ext.clone());
+                    self.extensions.retain(|e| e.id != ext.id);
+                    self.extensions.push(ext.clone());
+                    if !self.enabled_extensions.contains(&ext.id) {
+                        self.enabled_extensions.push(ext.id.clone());
+                    }
+                    self.save_all_settings();
+                    self.rebuild_cats();
+                    self.ext_import_msg =
+                        format!("已导入「{name}」");
+                    self.output.push(format!(
+                        "已从 GitHub 导入模块「{name}」，功能列表新增对应分类")
+                        .into());
+                    self.ext_import_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.ext_import_msg = format!("错误：{err}");
+                    self.ext_import_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ext_import_msg =
+                        "错误：导入线程异常结束，请重试".into();
+                    self.ext_import_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(
+                        std::time::Duration::from_millis(200));
+                }
             }
         }
         // AI 助手结果回 UI（后台线程请求，不卡界面）
@@ -1426,15 +1488,24 @@ impl eframe::App for App {
                             let area = egui::Area::new(
                                 egui::Id::new("serial_baud_submenu"))
                                 .order(egui::Order::Foreground)
+                                .interactable(true)
                                 .fixed_pos(sub_pos)
                                 .show(ui.ctx(), |ui| {
                                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                                         ui.set_min_width(sub_w - 16.0);
                                         for baud in [9600u32, 57600, 115200,
                                                      230400, 460800, 921600] {
-                                            if ui.selectable_label(
+                                            let resp = ui.selectable_label(
                                                 current_baud == baud,
-                                                baud.to_string()).clicked() {
+                                                baud.to_string());
+                                            // 按下即选：子菜单在父菜单外，
+                                            // 按下时父菜单先关闭，
+                                            // 只认 clicked 会永远选不上
+                                            let pressed = ui.input(|i|
+                                                i.pointer.primary_pressed());
+                                            if baud_option_chosen(
+                                                resp.clicked(),
+                                                resp.hovered(), pressed) {
                                                 chosen_baud = Some(baud);
                                             }
                                         }
@@ -1871,10 +1942,6 @@ impl eframe::App for App {
                 .min_size([420.0, 320.0])
                 .resizable(true).movable(true)
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new(
-                        if en { "Paste Python code to parse into blocks." }
-                        else { "粘贴 Python 代码，真解析生成积木链（全有或全无，超出范围报行号）。" })
-                        .size(12.0).color(ui.visuals().weak_text_color()));
                     // 按钮顶部常驻：代码再长也顶不走「解析并生成积木」，
                     // 代码框只占剩余高度并在框内滚动。
                     ui.horizontal(|ui| {
@@ -2323,7 +2390,6 @@ impl eframe::App for App {
         // 点左侧分类滚动跳转定位，可上下连续滚动到其他大类功能
         if self.flyout_cat.is_some() {
           if self.flyout_spring.value > 0.02 {
-            let panel_w = 232.0 * self.flyout_spring.value.clamp(0.05, 1.05);
             // 先克隆要渲染的数据，避免借用冲突；动作收集后统一执行
             let all_cats: Vec<(String, [u8; 3],
                 Vec<(String, Vec<Block>)>)> = self.cats.iter()
@@ -2340,7 +2406,45 @@ impl eframe::App for App {
             let mut create_module = false;
             let mut delete_module: Option<String> = None;
             let flyout_ready = self.flyout_spring.value > 0.9;
-            egui::SidePanel::left("flyout").exact_width(panel_w).resizable(false).show(ctx, |ui| {
+            // 悬浮积木栏（学 zmrobo）：贴分类栏右侧覆盖画布，宽度按
+            // 栏内最长积木自适应，积木完整显示；不再用固定窄侧栏推挤
+            // 画布并截断长积木。变量/模块块一并计入定宽。
+            let max_block_w = all_cats.iter()
+                .flat_map(|(_, _, sections)| sections.iter())
+                .flat_map(|(_, blocks)| blocks.iter())
+                .map(|b| b.width())
+                .chain(variables.iter()
+                    .flat_map(|n| variable_blocks(n))
+                    .map(|b| b.width()))
+                .chain(modules.iter()
+                    .flat_map(|n| module_blocks(n))
+                    .map(|b| b.width()))
+                .fold(0.0_f32, f32::max);
+            let screen = ctx.screen_rect();
+            let target_w = flyout_panel_width(max_block_w,
+                screen.width(), cat_panel_w);
+            let panel_w = target_w
+                * self.flyout_spring.value.clamp(0.05, 1.05);
+            let (fly_top, fly_bottom) = self.canvas_rect
+                .map(|r| (r.top(), r.bottom()))
+                .unwrap_or((screen.top() + 52.0, screen.bottom()));
+            let fly_rect = flyout_overlay_rect(cat_panel_w,
+                fly_top, fly_bottom, panel_w);
+            self.flyout_rect = Some(fly_rect);
+            let fly_fill = ctx.style().visuals.panel_fill;
+            let fly_stroke = ctx.style().visuals.window_stroke;
+            egui::Area::new(egui::Id::new("flyout_overlay"))
+                .order(egui::Order::Middle)
+                .fixed_pos(fly_rect.min)
+                .interactable(flyout_ready)
+                .show(ctx, |ui| {
+                egui::Frame::default()
+                    .fill(fly_fill)
+                    .stroke(fly_stroke)
+                    .inner_margin(egui::Margin::same(12.0))
+                    .show(ui, |ui| {
+                ui.set_width((panel_w - 24.0).max(40.0));
+                ui.set_height((fly_rect.height() - 24.0).max(60.0));
                 // 展开/收起动画期间面板不可交互，防截断积木误触生成
                 if !flyout_ready { ui.disable(); }
                 let scroll_h = ui.available_height().max(100.0);
@@ -2457,7 +2561,8 @@ impl eframe::App for App {
                     }
                     } // 全部大类依次衔接
                 });
-            });
+                    });
+                });
             if let Some(d) = drag_block {
                 self.flyout_drag = Some(d);
             }
@@ -2521,7 +2626,11 @@ impl eframe::App for App {
                     self.var_msg = format!("已删除变量 {name}（画布上引用它的积木试运行会报空值）");
                 }
             }
+          } else {
+            self.flyout_rect = None;
           }
+        } else {
+            self.flyout_rect = None;
         }
 
         // 模块面板（模块列表 / AI 助手配置 / 代码反向生成三页签）
@@ -2529,31 +2638,12 @@ impl eframe::App for App {
         if self.show_extension_manager {
             let ext_list = self.extensions.clone();
             let enabled = self.enabled_extensions.clone();
-            let favorites = self.favorite_extensions.clone();
-            let recent = self.recent_extensions.clone();
             let mut open = self.show_extension_manager;
             let mut toggles: Vec<(String, bool)> = Vec::new();
-            let mut fav_toggles: Vec<String> = Vec::new();
+            let mut import_request = false;
             let mut code_reverse_generate = false;
             let mut ai_generate_request = false;
             let mut hover_preview: Option<Extension> = None;
-            // 筛选选项：全部/收藏/最近/已启用 + 各扩展分类
-            let mut filters: Vec<String> = vec!["全部".into(), "收藏".into(),
-                "最近使用".into(), "已启用".into(), "未开通".into()];
-            for ext in &ext_list {
-                if !ext.category.is_empty() && !filters.contains(&ext.category) {
-                    filters.push(ext.category.clone());
-                }
-            }
-            // 最近使用排序靠前，其余保持原序
-            let mut shown: Vec<Extension> = ext_list.iter()
-                .filter(|e| extension_matches(e, &self.ext_search,
-                    &self.ext_filter, &favorites, &recent, &enabled))
-                .cloned().collect();
-            if self.ext_filter == "最近使用" {
-                shown.sort_by_key(|e| recent.iter().position(|id| id == &e.id)
-                    .unwrap_or(usize::MAX));
-            }
             // 面板拖动自管：原生 Window 标题拖动会被后绘制的中央画布
             // click_and_drag 抢走（面板不跟鼠标、画布反而平移）。
             // 改 movable(false)+current_pos，抓取偏移绝对定位 1:1 跟随，
@@ -2646,29 +2736,55 @@ impl eframe::App for App {
                         avail.x.clamp(200.0, panel_size.x),
                         avail.y.clamp(160.0, panel_size.y)));
                     ui.set_max_width(avail.x.clamp(200.0, panel_size.x));
-                    // 拖动条：空白区拖动入口（标题栏同样可拖）
+                    // 固定拖动把手：预留 24px 高整行，把手固定
+                    // 84x20 居中常显，不随页签/内容变化漂移；
+                    // 三点放大并配药丸底/描边，明确这是拖动入口。
                     let (bar_rect, bar_resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 18.0),
+                        egui::vec2(ui.available_width(), 24.0),
                         egui::Sense::click_and_drag());
+                    let dragging = self.ext_panel_drag.is_some();
                     let bar_resp = bar_resp
-                        .on_hover_cursor(egui::CursorIcon::Grab);
+                        .on_hover_cursor(if dragging {
+                            egui::CursorIcon::Grabbing
+                        } else { egui::CursorIcon::Grab })
+                        .on_hover_text(if en {
+                            "Drag panel"
+                        } else { "拖动面板" });
                     blank_rects.push(bar_rect);
-                    let bar_colour = if bar_resp.hovered()
-                        || self.ext_panel_drag.is_some() {
-                        ui.visuals().text_color()
-                    } else { ui.visuals().weak_text_color() };
+                    let grip = ext_panel_grip_rect(bar_rect);
+                    let active = bar_resp.hovered() || dragging;
+                    let grip_fill = if active {
+                        ui.visuals().widgets.hovered.bg_fill
+                    } else {
+                        ui.visuals().widgets.inactive.bg_fill
+                    };
+                    let grip_stroke = if active {
+                        ui.visuals().selection.stroke
+                    } else {
+                        ui.visuals().widgets.inactive.bg_stroke
+                    };
+                    ui.painter().rect_filled(grip, 10.0, grip_fill);
+                    ui.painter().rect_stroke(grip, 10.0, grip_stroke);
                     for k in -1..=1 {
                         ui.painter().circle_filled(
-                            bar_rect.center() + egui::vec2(k as f32 * 12.0, 0.0),
-                            2.2, bar_colour);
+                            grip.center()
+                                + egui::vec2(k as f32 * 14.0, 0.0),
+                            3.0, ui.visuals().text_color());
                     }
+                    // 三页签固定等分整行：位置/高度不随内容变化，
+                    // 面板缩到最小时也不会被裁掉或挤到一侧。
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let tab_w = ((ui.available_width() - 12.0)
+                            / 3.0).max(96.0);
                         for (tab, label) in [("modules", if en { "Modules" } else { "模块面板" }),
                                              ("ai_config", if en { "AI settings" } else { "AI 助手配置" }),
                                              ("code", if en { "Code to blocks" } else { "代码反向生成" })] {
                             let selected = self.ext_tab == tab;
-                            if ui.add_sized([132.0, 30.0],
-                                egui::Button::new(label)
+                            if ui.add_sized([tab_w, 34.0],
+                                egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .strong())
                                     .selected(selected)).clicked() {
                                 self.ext_tab = tab.into();
                             }
@@ -2676,35 +2792,39 @@ impl eframe::App for App {
                     });
                     blank_rects.push(ui.separator().rect);
                     if self.ext_tab == "modules" {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(if en { "Search" } else { "搜索" });
-                        ui.add(egui::TextEdit::singleline(&mut self.ext_search)
-                            .hint_text("开发板/积木名，如 OpenMV、K230、ESP32、灯")
-                            .desired_width((ui.available_width() - 330.0).clamp(140.0, 320.0)));
-                        if ui.button(if en { "Clear" } else { "清空" }).clicked() {
-                            self.ext_search.clear();
+                    ui.horizontal(|ui| {
+                        ui.label(if en { "Import" } else { "导入" });
+                        let importing = self.ext_import_rx.is_some();
+                        let resp = ui.add_enabled(!importing,
+                            egui::TextEdit::singleline(
+                                &mut self.ext_import_url)
+                            .hint_text("GitHub 链接，如 https://github.com/作者/仓库")
+                            .desired_width(
+                                (ui.available_width() - 110.0)
+                                    .clamp(160.0, 560.0)));
+                        if resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            import_request = true;
                         }
-                        ui.label(egui::RichText::new(format!(
-                            "共 {} 个（已开通 {} · 未开通 {}），已启用 {} 个",
-                            ext_list.len(),
-                            ext_list.iter().filter(|e| e.available).count(),
-                            ext_list.iter().filter(|e| !e.available).count(),
-                            enabled.iter().filter(|id| ext_list.iter()
-                                .any(|e| &e.id == *id && e.available))
-                                .count()))
-                            .size(12.0).color(ui.visuals().weak_text_color()));
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        for f in &filters {
-                            let selected = &self.ext_filter == f;
-                            if ui.selectable_label(selected, f).clicked() {
-                                self.ext_filter = f.clone();
-                            }
+                        if ui.add_enabled(!importing,
+                            egui::Button::new(if importing {
+                                if en { "Importing..." } else { "导入中..." }
+                            } else if en { "Import" } else { "导入" }))
+                            .clicked() {
+                            import_request = true;
                         }
                     });
-                    blank_rects.push(ui.label(egui::RichText::new(
-                        "开发板/模块列表：未开通的敬请期待、暂不可导入（可收藏）；已开通示例导入后功能列表新增分类，试运行模拟值非真机数据。")
-                        .size(12.0).color(ui.visuals().weak_text_color())).rect);
+                    if !self.ext_import_msg.is_empty() {
+                        let is_err = self.ext_import_msg
+                            .starts_with("错误");
+                        ui.label(egui::RichText::new(&self.ext_import_msg)
+                            .size(12.0)
+                            .color(if is_err {
+                                egui::Color32::from_rgb(255, 59, 48)
+                            } else {
+                                ui.visuals().weak_text_color()
+                            }));
+                    }
                     }
                     blank_rects.push(ui.separator().rect);
                     if self.ext_tab == "ai_config" {
@@ -2755,9 +2875,6 @@ impl eframe::App for App {
                             });
                     } else if self.ext_tab == "code" {
                         ui.label(egui::RichText::new(if en { "Code to blocks" } else { "代码反向生成积木" }).strong().size(16.0));
-                        ui.label(egui::RichText::new(
-                            "粘贴 Python 代码。真解析生成积木链（全有或全无）。支持 print 多参数/赋值与下标切片赋值/解包交换/if-elif-else/for/while/def+return/列表推导/enumerate/zip/切片/幂整除/字典/字符串方法/try 等常见写法；超出范围报行号且不生成半截链。")
-                            .size(12.0).color(ui.visuals().weak_text_color()));
                         // 按钮顶部常驻：长代码只在下方框内滚动，
                         // 顶不走「解析并生成积木」。
                         ui.horizontal(|ui| {
@@ -2809,86 +2926,147 @@ impl eframe::App for App {
                                     .desired_rows(rows)
                                     .desired_width(code_w));
                             });
-                    } else if shown.is_empty() {
-                        ui.label("没有符合的开发板/模块，换个关键词或筛选试试");
                     } else {
-                        // 模块面板：简约列表，一行一个开发板/模块
+                        // 应用面板：图标网格，一格一个模块，
+                        // 点格子导入/停用，悬停看积木预览
                         let fill_h = (ui.available_height() - 8.0).max(80.0);
                         egui::ScrollArea::vertical().id_salt("module_panel")
                             .auto_shrink([false, false])
                             .min_scrolled_height(fill_h)
                             .max_height(fill_h)
                             .show(ui, |ui| {
-                            for ext in &shown {
-                                let colour = egui::Color32::from_rgb(
-                                    ext.colour[0], ext.colour[1], ext.colour[2]);
-                                let on = ext.available && enabled.contains(&ext.id);
-                                let fav = favorites.contains(&ext.id);
-                                let frame = egui::Frame::none()
-                                    .fill(ui.visuals().faint_bg_color)
-                                    .rounding(10.0)
-                                    .inner_margin(egui::Margin::same(10.0));
-                                let resp = frame.show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        // 图标色块（单字，中性克制）
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(40.0, 40.0),
-                                            egui::Sense::hover());
+                            let avail_w = ui.available_width();
+                            let cols = (((avail_w + 12.0) / 132.0).floor()
+                                as usize).max(1);
+                            let tile_w = (avail_w
+                                - (cols - 1) as f32 * 12.0) / cols as f32;
+                            for row in ext_list.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                    for ext in row {
+                                        let colour =
+                                            egui::Color32::from_rgb(
+                                                ext.colour[0], ext.colour[1],
+                                                ext.colour[2]);
+                                        let on = ext.available
+                                            && enabled.contains(&ext.id);
+                                        let (rect, resp) = ui
+                                            .allocate_exact_size(
+                                                egui::vec2(tile_w, 148.0),
+                                                egui::Sense::click());
+                                        let resp = if ext.available {
+                                            resp.on_hover_cursor(
+                                                egui::CursorIcon::PointingHand)
+                                        } else { resp };
+                                        if resp.hovered() {
+                                            hover_preview =
+                                                Some(ext.clone());
+                                        }
+                                        if resp.clicked() && ext.available {
+                                            toggles.push(
+                                                (ext.id.clone(), !on));
+                                        }
                                         let painter = ui.painter_at(rect);
-                                        painter.rect_filled(rect, 10.0,
+                                        painter.rect_filled(rect, 14.0,
+                                            if resp.hovered() {
+                                                ui.visuals()
+                                                    .widgets.hovered.bg_fill
+                                            } else {
+                                                ui.visuals().faint_bg_color
+                                            });
+                                        if on {
+                                            painter.rect_stroke(rect, 14.0,
+                                                egui::Stroke::new(1.5, colour));
+                                        }
+                                        // 应用图标：圆角色块 + 单字
+                                        let icon = egui::Rect::from_center_size(
+                                            egui::pos2(rect.center().x,
+                                                       rect.top() + 44.0),
+                                            egui::vec2(64.0, 64.0));
+                                        painter.rect_filled(icon, 16.0,
                                             if ext.available { colour }
-                                            else { colour.linear_multiply(0.45) });
-                                        painter.text(rect.center(),
+                                            else {
+                                                colour.linear_multiply(0.45)
+                                            });
+                                        painter.text(icon.center(),
                                             egui::Align2::CENTER_CENTER,
                                             if ext.icon.is_empty() { "模" }
                                             else { &ext.icon },
-                                            egui::FontId::proportional(18.0),
+                                            egui::FontId::proportional(28.0),
                                             egui::Color32::WHITE);
-                                        ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new(&ext.name)
-                                                    .strong().size(15.0));
-                                                ui.label(egui::RichText::new(
-                                                    if ext.available {
-                                                        format!("{} · {} 个积木",
-                                                            ext.category, ext.block_count())
-                                                    } else {
-                                                        format!("{} · 未开通", ext.category)
-                                                    }).size(11.0)
-                                                    .color(ui.visuals().weak_text_color()));
-                                                if on {
-                                                    ui.label(egui::RichText::new("已启用")
-                                                        .size(11.0).color(colour));
-                                                }
-                                            });
-                                            ui.label(egui::RichText::new(&ext.description)
-                                                .size(12.0)
-                                                .color(ui.visuals().weak_text_color()));
-                                        });
-                                        ui.with_layout(egui::Layout::right_to_left(
-                                            egui::Align::Center), |ui| {
+                                        if on {
+                                            painter.circle_filled(
+                                                egui::pos2(icon.right() - 2.0,
+                                                           icon.top() + 2.0),
+                                                6.0,
+                                                egui::Color32::from_rgb(
+                                                    48, 209, 88));
+                                            painter.circle_stroke(
+                                                egui::pos2(icon.right() - 2.0,
+                                                           icon.top() + 2.0),
+                                                6.0,
+                                                egui::Stroke::new(2.0,
+                                                    ui.visuals()
+                                                        .window_fill));
+                                        }
+                                        // 名称居中，长名截断防溢出格子
+                                        let max_chars = ((tile_w - 12.0)
+                                            / 13.0).max(3.0) as usize;
+                                        let mut name: String = ext.name
+                                            .chars().take(max_chars).collect();
+                                        if ext.name.chars().count()
+                                            > max_chars {
+                                            name.push('…');
+                                        }
+                                        painter.text(
+                                            egui::pos2(rect.center().x,
+                                                       rect.top() + 92.0),
+                                            egui::Align2::CENTER_CENTER,
+                                            name,
+                                            egui::FontId::proportional(14.0),
                                             if ext.available {
-                                                if ui.button(if on { "停用" }
-                                                             else { "导入" }).clicked() {
-                                                    toggles.push((ext.id.clone(), !on));
-                                                }
+                                                ui.visuals().text_color()
                                             } else {
-                                                ui.add_enabled(false,
-                                                    egui::Button::new("未开通"))
-                                                    .on_disabled_hover_text(
-                                                        "敬请期待：积木与驱动尚未接入");
-                                            }
-                                            if ui.button(if fav { "已收藏" }
-                                                         else { "收藏" }).clicked() {
-                                                fav_toggles.push(ext.id.clone());
-                                            }
-                                        });
-                                    });
-                                }).response;
-                                if resp.hovered() {
-                                    hover_preview = Some(ext.clone());
-                                }
-                                ui.add_space(6.0);
+                                                ui.visuals()
+                                                    .weak_text_color()
+                                            });
+                                        // 状态药丸：导入/停用/未开通
+                                        let (pill_text, pill_fill, pill_fg) =
+                                            if !ext.available {
+                                                (if en { "Coming soon" }
+                                                 else { "未开通" },
+                                                 ui.visuals().faint_bg_color,
+                                                 ui.visuals()
+                                                     .weak_text_color())
+                                            } else if on {
+                                                (if en { "Disable" }
+                                                 else { "停用" },
+                                                 ui.visuals().faint_bg_color,
+                                                 colour)
+                                            } else {
+                                                (if en { "Import" }
+                                                 else { "导入" },
+                                                 colour,
+                                                 egui::Color32::WHITE)
+                                            };
+                                        let pill_w = pill_text.chars()
+                                            .map(|c| if (c as u32) > 127 {
+                                                13.0 } else { 7.0 })
+                                            .sum::<f32>() + 24.0;
+                                        let pill = egui::Rect::from_center_size(
+                                            egui::pos2(rect.center().x,
+                                                       rect.top() + 122.0),
+                                            egui::vec2(pill_w, 24.0));
+                                        painter.rect_filled(pill, 12.0,
+                                            pill_fill);
+                                        painter.text(pill.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            pill_text,
+                                            egui::FontId::proportional(12.0),
+                                            pill_fg);
+                                    }
+                                });
+                                ui.add_space(12.0);
                             }
                         });
                     }
@@ -2940,10 +3118,6 @@ impl eframe::App for App {
                                     }).strong().color(colour));
                                 if !ext.available {
                                     ui.label(&ext.description);
-                                    ui.label(egui::RichText::new(
-                                        "敬请期待：积木与驱动尚未接入，暂不可启用，可先收藏。")
-                                        .size(12.0)
-                                        .color(ui.visuals().weak_text_color()));
                                 }
                                 for sec in &ext.sections {
                                     ui.label(egui::RichText::new(&sec.title)
@@ -2992,13 +3166,27 @@ impl eframe::App for App {
                 let prompt = self.ai_blocks_prompt.clone();
                 self.start_ai_blocks_generation(prompt);
             }
-            for id in fav_toggles {
-                if self.favorite_extensions.contains(&id) {
-                    self.favorite_extensions.retain(|x| x != &id);
+            if import_request && self.ext_import_rx.is_none() {
+                let url = self.ext_import_url.trim().to_string();
+                if url.is_empty() {
+                    self.ext_import_msg =
+                        "错误：先粘贴 GitHub 链接".into();
                 } else {
-                    self.favorite_extensions.push(id);
+                    // 已导入的自定义模块可同 id 更新，其余（含内置）
+                    // 撞 id 拒绝，校验在后台线程做不卡界面
+                    let custom_ids: Vec<String> = self.custom_extensions
+                        .iter().map(|e| e.id.clone()).collect();
+                    let existing: Vec<Extension> = self.extensions.iter()
+                        .filter(|e| !custom_ids.contains(&e.id))
+                        .cloned().collect();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.ext_import_rx = Some(rx);
+                    self.ext_import_msg = "导入中...".into();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(
+                            fetch_github_module(&url, &existing));
+                    });
                 }
-                self.save_all_settings();
             }
             for (id, on) in toggles {
                 self.set_extension_enabled(&id, on);
@@ -3034,12 +3222,16 @@ impl eframe::App for App {
                     || self.reverse_panel_rect.map(|r| r.contains(pointer))
                         .unwrap_or(false)
                     || self.output_panel_rect.map(|r| r.contains(pointer))
+                        .unwrap_or(false)
+                    || self.flyout_rect.map(|r| r.contains(pointer))
                         .unwrap_or(false)).unwrap_or(false);
             let bg_pan = if bg_resp.dragged() && !pointer_over_panel {
                 bg_resp.drag_delta()
             } else { egui::Vec2::ZERO };
-            if bg_resp.clicked() { self.selected = None; }
-            if bg_resp.secondary_clicked() {
+            if bg_resp.clicked() && !pointer_over_panel {
+                self.selected = None;
+            }
+            if bg_resp.secondary_clicked() && !pointer_over_panel {
                 // 工作区空白右键菜单（点在积木上则走积木菜单，不开工作区菜单）
                 if let Some(press) = ctx.pointer_latest_pos() {
                     let point = ((press - canvas_rect.min - self.pan)
@@ -3103,7 +3295,12 @@ impl eframe::App for App {
             let pointer_down = ctx.input(|i| i.pointer.primary_down());
             // 删除显示固定 54x54；默认判定在 in_trash_zone 扩大为 72x72
             let trash_rect = trash_base;
-            // 功能区 = 画布左侧分类栏+子功能面板区域，拖链松手在此删除
+            // 功能区 = 画布左侧分类栏+悬浮积木栏区域，拖链松手在此删除；
+            // 悬浮栏覆盖画布，功能区右界随栏右缘走（拖回栏上即删除）
+            let func_rect = egui::Rect::from_min_max(
+                egui::pos2(self.flyout_rect.map(|r| r.right())
+                    .unwrap_or(canvas_rect.min.x), canvas_rect.top()),
+                canvas_rect.max);
             // 拖拽速度跟踪（指数平滑，停住时快速衰减防误判）
             let dragging_now = self.drag_chain.is_some()
                 || self.detach_drag.is_some();
@@ -3141,17 +3338,17 @@ impl eframe::App for App {
             if pointer_down && (self.drag_chain.is_some()
                 || self.detach_drag.is_some()) {
                 if let Some(r) = drag_block_rect {
-                    if block_over_function_area(r, canvas_rect) {
+                    if block_over_function_area(r, func_rect) {
                         // 功能区删除提示：左侧区域红色罩（顶层绘制）
                         let fg = ctx.layer_painter(egui::LayerId::new(
                             egui::Order::Foreground,
                             egui::Id::new("function_delete_hint")));
                         fg.rect_filled(egui::Rect::from_min_max(
                             egui::pos2(0.0, canvas_rect.top()),
-                            egui::pos2(canvas_rect.min.x, canvas_rect.bottom())),
+                            egui::pos2(func_rect.min.x, canvas_rect.bottom())),
                             0.0, egui::Color32::from_rgba_unmultiplied(
                                 255, 59, 48, 46));
-                        fg.text(egui::pos2(canvas_rect.min.x / 2.0,
+                        fg.text(egui::pos2(func_rect.min.x / 2.0,
                                 canvas_rect.center().y),
                             egui::Align2::CENTER_CENTER, if en { "Release to delete" } else { "松手删除" },
                             egui::FontId::proportional(20.0),
@@ -3390,7 +3587,7 @@ impl eframe::App for App {
                         let br = block_screen_rect(&self.canvas[i],
                             canvas_rect, pan, zoom);
                         if block_in_trash_zone(br, trash_rect, self.drag_velocity)
-                            || block_over_function_area(br, canvas_rect) {
+                            || block_over_function_area(br, func_rect) {
                             action = Some(Action::Delete(i));
                         } else {
                             // 吸附判定（画布坐标）
@@ -3401,8 +3598,10 @@ impl eframe::App for App {
                                 collect_targets(head, egui::pos2(head.x, head.y),
                                                 j, &mut Vec::new(), &mut targets);
                             }
-                            if let Some(t) = find_snap_zoom(&targets,
-                                &self.canvas[i], drag_pos, zoom) {
+                            if let Some(t) = find_snap_dwell(&targets,
+                                &self.canvas[i], drag_pos, zoom,
+                                &self.snap_dwell,
+                                ctx.input(|inp| inp.time)) {
                                 action = Some(Action::Snap(i, t));
                             }
                         }
@@ -3420,7 +3619,7 @@ impl eframe::App for App {
                             let br = block_screen_rect(&self.canvas[i],
                                 canvas_rect, pan, zoom);
                             if block_in_trash_zone(br, trash_rect, self.drag_velocity)
-                                || block_over_function_area(br, canvas_rect) {
+                                || block_over_function_area(br, func_rect) {
                                 action = Some(Action::Delete(i));
                             } else {
                                 let drag_pos = egui::pos2(
@@ -3432,14 +3631,22 @@ impl eframe::App for App {
                                         egui::pos2(head.x, head.y),
                                         j, &mut Vec::new(), &mut targets);
                                 }
-                                if let Some(t) = find_snap_zoom(&targets,
-                                    &self.canvas[i], drag_pos, zoom) {
+                                if let Some(t) = find_snap_dwell(&targets,
+                                    &self.canvas[i], drag_pos, zoom,
+                                    &self.snap_dwell,
+                                    ctx.input(|inp| inp.time)) {
                                     action = Some(Action::Snap(i, t));
                                 }
                             }
                         }
                     }
                 }
+            }
+            if ctx.input(|inp| inp.pointer.primary_released())
+                && self.detach_drag.is_none() && self.flyout_drag.is_none() {
+                // 本次拖拽结束（逐块/兜底松手判定已完成）：停留清零，
+                // 下次拖拽重新计；拆卸/面板拖出在各自分支清，不误清
+                self.snap_dwell.clear();
             }
             // 执行拆卸：子积木及后续链脱离父链，成为独立链手动跟随鼠标
             if let Some((head, path, sub, grab)) = detach_req.take() {
@@ -3482,7 +3689,7 @@ impl eframe::App for App {
                             let br = block_screen_rect(&self.canvas[idx],
                                 canvas_rect, pan, zoom);
                             if block_in_trash_zone(br, trash_rect, self.drag_velocity)
-                                || block_over_function_area(br, canvas_rect) {
+                                || block_over_function_area(br, func_rect) {
                                 action = Some(Action::Delete(idx));
                             } else {
                                 let drag_pos = egui::pos2(
@@ -3493,8 +3700,10 @@ impl eframe::App for App {
                                     collect_targets(head, egui::pos2(head.x, head.y),
                                                     j, &mut Vec::new(), &mut targets);
                                 }
-                                if let Some(t) = find_snap_zoom(&targets,
-                                    &self.canvas[idx], drag_pos, zoom) {
+                                if let Some(t) = find_snap_dwell(&targets,
+                                    &self.canvas[idx], drag_pos, zoom,
+                                    &self.snap_dwell,
+                                    ctx.input(|inp| inp.time)) {
                                     action = Some(Action::Snap(idx, t));
                                 }
                             }
@@ -3503,6 +3712,11 @@ impl eframe::App for App {
                 } else {
                     self.detach_drag = None;
                 }
+            }
+            if action.is_some() && self.detach_drag.is_none()
+                && ctx.input(|inp| inp.pointer.primary_released()) {
+                // 拆卸松手判定已用完停留加成
+                self.snap_dwell.clear();
             }
             // 绘制顺序：拖拽中的链最后画，置于顶层不被遮挡
             let mut order: Vec<usize> = (0..self.canvas.len()).collect();
@@ -3543,7 +3757,7 @@ impl eframe::App for App {
             if pointer_down && action.is_none() && !near_trash {
                 if let Some(d) = dragging {
                     let over_fn = drag_block_rect
-                        .map(|r| block_over_function_area(r, canvas_rect))
+                        .map(|r| block_over_function_area(r, func_rect))
                         .unwrap_or(false);
                     if d < self.canvas.len() && !over_fn {
                         let mut targets = Vec::new();
@@ -3554,14 +3768,20 @@ impl eframe::App for App {
                         }
                         let drag_pos = egui::pos2(
                             self.canvas[d].x, self.canvas[d].y);
-                        if let Some(hint) = snap_candidate(&targets,
-                                &self.canvas[d], drag_pos, zoom, 1.6) {
+                        let now = ctx.input(|i| i.time);
+                        if let Some(mut hint) = snap_candidate_dwell(
+                                &targets, &self.canvas[d], drag_pos, zoom,
+                                1.6, &self.snap_dwell, now) {
+                            // 动态框停留计时：同目标续计、强度随时间涨，
+                            // 框越停越实，松手容差同步扩大
+                            let dwell = self.snap_dwell
+                                .observe(Some(&hint), now);
+                            hint.strength = hint.strength.max(dwell);
                             self.snap_hint_spring.target = 1.0;
                             let drag_clone = self.canvas[d].clone();
                             draw_snap_hint(&painter, &hint, &drag_clone,
                                 drag_pos, canvas_rect.min + pan, zoom,
-                                self.snap_hint_spring.value,
-                                ctx.input(|i| i.time));
+                                self.snap_hint_spring.value, now);
                             hint_shown = true;
                             ctx.request_repaint();
                         }
@@ -3570,6 +3790,9 @@ impl eframe::App for App {
             }
             if !hint_shown && self.flyout_drag.is_none() {
                 self.snap_hint_spring.target = 0.0;
+                // 动态框消失（移开/近垃圾桶/未拖拽）：停留清零，
+                // 扫过目标不停留不攒强度
+                self.snap_dwell.clear();
             }
             // 吸附成功闪光：槽位处金框扩散淡出（弹性回弹见 snap_scale）
             if self.snap_flash > 0.0 {
@@ -4490,7 +4713,11 @@ impl eframe::App for App {
                     let trash = egui::Rect::from_min_size(
                         egui::pos2(rect.right() - 77.0, rect.bottom() - 77.0),
                         egui::vec2(72.0, 72.0));
-                    if rect.contains(p) && !trash.contains(p) {
+                    // 松手判定在下方用停留加成，判定后清零（见 snap_t 后）
+                    let over_flyout = self.flyout_rect
+                        .map(|r| r.contains(p)).unwrap_or(false);
+                    if rect.contains(p) && !trash.contains(p)
+                        && !over_flyout {
                         let ghost_origin = p - grab * self.zoom;
                         let pos = (ghost_origin - rect.min - self.pan) / self.zoom;
                         self.snapshot();
@@ -4508,8 +4735,11 @@ impl eframe::App for App {
                         }
                         let drag_pos = egui::pos2(
                             self.canvas[idx].x, self.canvas[idx].y);
-                        let snap_t = find_snap_zoom(&targets,
-                            &self.canvas[idx], drag_pos, self.zoom);
+                        let snap_t = find_snap_dwell(&targets,
+                            &self.canvas[idx], drag_pos, self.zoom,
+                            &self.snap_dwell,
+                            ctx.input(|inp| inp.time));
+                        self.snap_dwell.clear();
                         let flash_rect = snap_t.as_ref().map(|t|
                             snap_landing_rect_target(t, &self.canvas[idx],
                                 drag_pos));
@@ -4527,9 +4757,12 @@ impl eframe::App for App {
                             }
                             None => self.selected = Some(idx),
                         }
+                    } else {
+                        self.snap_dwell.clear();
                     }
                 } else {
                     self.flyout_drag = None;
+                    self.snap_dwell.clear();
                 }
             } else if let (Some((block, grab)), Some(p)) = (&self.flyout_drag, pointer) {
                 // 拖影置顶层跟随鼠标
@@ -4540,7 +4773,9 @@ impl eframe::App for App {
                 // 面板拖出接近槽位同样提示：影子/高亮在拖影之下
                 let mut hint_shown = false;
                 if let Some(rect) = self.canvas_rect {
-                    if rect.contains(p) {
+                    let over_flyout = self.flyout_rect
+                        .map(|r| r.contains(p)).unwrap_or(false);
+                    if rect.contains(p) && !over_flyout {
                         let ghost_origin = p - grab * self.zoom;
                         let pos = (ghost_origin - rect.min - self.pan)
                             / self.zoom;
@@ -4549,18 +4784,25 @@ impl eframe::App for App {
                             collect_targets(head, egui::pos2(head.x, head.y),
                                             j, &mut Vec::new(), &mut targets);
                         }
-                        if let Some(hint) = snap_candidate(&targets, &block,
-                                pos.to_pos2(), self.zoom, 1.6) {
+                        let now = ctx.input(|i| i.time);
+                        if let Some(mut hint) = snap_candidate_dwell(
+                                &targets, &block, pos.to_pos2(), self.zoom,
+                                1.6, &self.snap_dwell, now) {
+                            let dwell = self.snap_dwell
+                                .observe(Some(&hint), now);
+                            hint.strength = hint.strength.max(dwell);
                             self.snap_hint_spring.target = 1.0;
                             draw_snap_hint(&painter, &hint, &block,
                                 pos.to_pos2(), rect.min + self.pan, self.zoom,
-                                self.snap_hint_spring.value,
-                                ctx.input(|i| i.time));
+                                self.snap_hint_spring.value, now);
                             hint_shown = true;
                         }
                     }
                 }
-                if !hint_shown { self.snap_hint_spring.target = 0.0; }
+                if !hint_shown {
+                    self.snap_hint_spring.target = 0.0;
+                    self.snap_dwell.clear();
+                }
                 draw_block(ctx, &mut self.tex_cache, &painter, &block,
                     p - grab * self.zoom, self.zoom);
                 ctx.request_repaint();
@@ -4749,7 +4991,12 @@ impl App {
         let cascade = (self.canvas.len() % 8) as f32 * 28.0;
         match self.canvas_rect {
             Some(rect) => {
-                let pos = (egui::vec2(70.0 + cascade, 70.0 + cascade)
+                // 悬浮积木栏覆盖画布左侧，生成点让到栏右侧不被遮挡
+                let fly_w = self.flyout_rect
+                    .map(|r| (r.right() - rect.left()).max(0.0))
+                    .unwrap_or(0.0);
+                let pos = (egui::vec2(fly_w + 70.0 + cascade,
+                                      70.0 + cascade)
                            - self.pan) / self.zoom;
                 let _ = rect;
                 (pos.x, pos.y)

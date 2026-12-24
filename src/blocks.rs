@@ -22,6 +22,13 @@ pub(crate) const ELSE_BAR: f32 = 40.0; // 否则横栏接近头部高 // if-else
 
 pub(crate) const OP_W: f32 = 34.0; // 双槽表达式中间运算符区宽（中文运算符时按文字加宽）
 
+// 积木文字间距（几何与绘制共用，避免文字贴槽/贴边显得挤）
+pub(crate) const BLOCK_LABEL_X: f32 = 15.0; // 前缀标签左内边距
+pub(crate) const LABEL_SLOT_GAP: f32 = 10.0; // 前缀标签与参数槽间距
+pub(crate) const MID_LABEL_GAP: f32 = 9.0; // 双槽中间词两侧间距
+pub(crate) const SUFFIX_GAP: f32 = 9.0; // 参数槽与后缀间距
+pub(crate) const BLOCK_TRAILING_PAD: f32 = 14.0; // 积木右端留白
+
 /// 数学函数下拉（适合学生的 Scratch Operators 子集；三角函数用角度制）
 pub(crate) const MATH_FUNCS: &[&str] = &["绝对值", "向下取整", "向上取整", "四舍五入",
     "平方根", "正弦", "余弦", "正切", "自然对数", "常用对数"];
@@ -569,24 +576,141 @@ pub(crate) fn extension_name(id: &str) -> String {
         .map(|e| e.name).unwrap_or_else(|| id.to_string())
 }
 
-/// 扩展库筛选：搜索（名称/介绍/分类/标签/积木名）+ 分类/收藏/最近/已启用
-pub(crate) fn extension_matches(ext: &Extension, query: &str, filter: &str,
-                     favorites: &[String], recent: &[String],
-                     enabled: &[String]) -> bool {
-    let filter_ok = match filter {
-        "全部" => true,
-        "收藏" => favorites.contains(&ext.id),
-        "最近使用" => recent.contains(&ext.id),
-        "已启用" => ext.available && enabled.contains(&ext.id),
-        "未开通" => !ext.available,
-        cat => ext.category == cat,
-    };
-    if !filter_ok { return false; }
-    let blocks: Vec<&str> = ext.sections.iter()
-        .flat_map(|sec| sec.blocks.iter().map(|b| b.label.as_str())).collect();
-    let hay = format!("{} {} {} {} {}", ext.name, ext.description,
-                      ext.category, ext.tags, blocks.join(" ")).to_lowercase();
-    query.to_lowercase().split_whitespace().all(|w| hay.contains(w))
+/// GitHub 模块导入：把用户粘贴的链接换算成可直接拉取的模块
+/// JSON 地址。独立模块仓库在根目录放 robotblocks-extension.json
+/// （或 extension.json），内容就是 Extension 结构；也可以直接贴
+/// 仓库里某个 .json 文件的 blob/raw 链接。只认 github.com /
+/// raw.githubusercontent.com / api.github.com 的 https 链接，
+/// 不跟任意站点走，防把导入框变成任意地址请求器。
+pub(crate) fn github_module_urls(input: &str)
+    -> Result<Vec<String>, String> {
+    let mut url = input.trim().to_string();
+    if let Some(rest) = url.strip_prefix("git@github.com:") {
+        url = format!("https://github.com/{rest}");
+    } else if url.starts_with("github.com/")
+        || url.starts_with("www.github.com/") {
+        url = format!("https://{url}");
+    }
+    // 查询串/锚点与模块文件无关，截掉
+    if let Some(i) = url.find(|c| c == '?' || c == '#') { url.truncate(i); }
+    while url.ends_with('/') { url.pop(); }
+    let rest = url.strip_prefix("https://").ok_or_else(||
+        "导入链接须是 https 的 GitHub 链接，如 https://github.com/作者/仓库"
+            .to_string())?;
+    let (host, path) = rest.split_once('/').ok_or_else(||
+        "链接里缺少仓库路径，如 https://github.com/作者/仓库".to_string())?;
+    let segs: Vec<&str> = path.split('/').filter(|x| !x.is_empty()).collect();
+    let seg_ok = |x: &str| !x.is_empty() && x != "." && x != ".."
+        && x.chars().all(|c| c.is_ascii_alphanumeric()
+            || matches!(c, '-' | '_' | '.'));
+    match host {
+        "raw.githubusercontent.com" => {
+            if segs.len() >= 4 && segs[0..2].iter().all(|x| seg_ok(x))
+                && path.ends_with(".json") {
+                Ok(vec![url])
+            } else {
+                Err("raw 链接须指向仓库里的 .json 模块文件".into())
+            }
+        }
+        "api.github.com" => {
+            if segs.len() >= 5 && segs[0] == "repos"
+                && segs[3] == "contents" && path.ends_with(".json") {
+                Ok(vec![url])
+            } else {
+                Err("api 链接须指向仓库 contents 里的 .json 模块文件".into())
+            }
+        }
+        "github.com" | "www.github.com" => {
+            if segs.len() < 2 || !seg_ok(segs[0]) {
+                return Err("链接里缺少作者/仓库，如 https://github.com/作者/仓库"
+                    .into());
+            }
+            let owner = segs[0];
+            let repo = segs[1].strip_suffix(".git").unwrap_or(segs[1]);
+            if !seg_ok(repo) {
+                return Err("仓库名不合法".into());
+            }
+            if segs.len() == 2 {
+                // 仓库主页：读根目录模块文件（contents 接口免猜分支名）
+                return Ok(["robotblocks-extension.json", "extension.json"]
+                    .iter().map(|f| format!(
+                        "https://api.github.com/repos/{owner}/{repo}/contents/{f}"))
+                    .collect());
+            }
+            match segs[2] {
+                "blob" | "raw" if segs.len() >= 5
+                    && path.ends_with(".json") => Ok(vec![format!(
+                    "https://raw.githubusercontent.com/{owner}/{repo}/{}",
+                    segs[3..].join("/"))]),
+                "tree" if segs.len() >= 4 => Ok(
+                    ["robotblocks-extension.json", "extension.json"]
+                    .iter().map(|f| format!(
+                        "https://raw.githubusercontent.com/{owner}/{repo}/{}/{f}",
+                        segs[3..].join("/"))).collect()),
+                _ => Err("只支持仓库主页链接，或仓库里 .json 模块文件的链接"
+                    .into()),
+            }
+        }
+        _ => Err("只支持 GitHub 链接（github.com），如 https://github.com/作者/仓库"
+            .into()),
+    }
+}
+
+/// 从 GitHub 拉取并校验一个独立模块：大小封顶、JSON 须为
+/// Extension 结构、积木定义走与 AI/外部导入同一套校验
+/// （id/kind 唯一、ext_ 前缀、模板占位、模拟值），不合格整段
+/// 拒绝不注册。existing 由调用方剔除可替换的已导入自定义模块，
+/// 故重复导入同 id 是更新；与内置模块撞 id 仍拒绝。
+/// 模块只是积木定义数据，不下载/执行仓库里的任何代码。
+pub(crate) fn fetch_github_module(input: &str, existing: &[Extension])
+    -> Result<Extension, String> {
+    use std::io::Read;
+    let urls = github_module_urls(input)?;
+    let mut last_err = String::new();
+    for url in &urls {
+        let resp = ureq::get(url)
+            .set("User-Agent", "RobotBlocks")
+            .set("Accept", "application/vnd.github.raw+json")
+            .timeout(std::time::Duration::from_secs(15))
+            .call();
+        match resp {
+            Ok(resp) => {
+                let mut text = String::new();
+                resp.into_reader().take(512 * 1024 + 1)
+                    .read_to_string(&mut text)
+                    .map_err(|e| format!("读取模块文件失败：{e}"))?;
+                if text.len() > 512 * 1024 {
+                    return Err("模块文件超过 512KB，已拒绝导入".into());
+                }
+                let mut ext: Extension = serde_json::from_str(&text)
+                    .map_err(|e| format!(
+                        "模块 JSON 解析失败：{e}（仓库根目录须放                          robotblocks-extension.json，内容为模块定义）"))?;
+                if ext.category.trim().is_empty() {
+                    ext.category = "GitHub导入".into();
+                }
+                if ext.icon.trim().is_empty() {
+                    ext.icon = ext.name.trim().chars().next()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "模".into());
+                }
+                if ext.tags.trim().is_empty() {
+                    ext.tags = "GitHub 自定义".into();
+                }
+                return validate_ai_extension(ext, existing);
+            }
+            Err(ureq::Error::Status(404, _)) => {
+                last_err = "仓库里没找到模块文件：根目录须放                     robotblocks-extension.json（或 extension.json），                    也可以直接贴模块 .json 文件的链接".into();
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(format!(
+                    "GitHub 返回 {code}，检查链接是否正确、仓库是否公开"));
+            }
+            Err(e) => {
+                return Err(format!("连接 GitHub 失败：{e}"));
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// 最近使用：置顶去重，最多保留 5 个
@@ -635,6 +759,13 @@ pub(crate) fn ext_panel_drag_zone(pointer: egui::Pos2, rect: egui::Rect,
         && pointer.x > rect.left() + 8.0
         && pointer.x <= rect.right() - 36.0;
     title || blank.iter().any(|r| r.contains(pointer))
+}
+
+/// 模块面板顶部拖动把手：固定 84x20 药丸，始终居中于预留的
+/// 24px 高拖动行。面板宽度、当前页签和下方内容变化都不改变
+/// 把手尺寸与纵向位置，避免三点看起来漂移或忽明忽暗。
+pub(crate) fn ext_panel_grip_rect(bar: egui::Rect) -> egui::Rect {
+    egui::Rect::from_center_size(bar.center(), egui::vec2(84.0, 20.0))
 }
 
 /// 面板缩放方向位：左1 右2 上4 下8。指针落在边缘 8px 带内（含外侧 4px，
@@ -703,7 +834,7 @@ pub(crate) fn clamp_ext_panel_pos(pos: egui::Pos2, size: egui::Vec2,
 }
 
 // ---------- 模块面板 / AI 扩展接口 / 代码反向生成 ----------
-// 模块面板：开发板/模块列表，搜索/筛选/收藏，未开通禁用启用。
+// 模块面板：GitHub 链接导入 + 应用面板式模块网格，未开通禁用启用。
 
 /// 积木链总块数（含嵌套腔与嵌入表达式），预览确认时报给用户
 pub(crate) fn count_blocks_recursive(block: &Block) -> usize {
@@ -719,6 +850,15 @@ pub(crate) enum SnapKind { Next, Body, Body2, Input, Input2, Before, HeaderInput
 
 #[derive(Clone)]
 pub(crate) struct SnapTarget { pub(crate) head: usize, pub(crate) path: Vec<u8>, pub(crate) kind: SnapKind, pub(crate) rect: egui::Rect, pub(crate) bool_slot: bool, pub(crate) capture: egui::Rect, pub(crate) flex: bool }
+
+impl SnapTarget {
+    /// 同一吸附目标的身份（链下标 + 子积木路径 + 种类）：停留计时与
+    /// 滞回只认身份，rect 随收集重算不参与比较
+    pub(crate) fn same_identity(&self, other: &SnapTarget) -> bool {
+        self.head == other.head && self.path == other.path
+            && self.kind == other.kind
+    }
+}
 
 /// 收集一个链上所有可吸附位置（画布坐标，未缩放）
 pub(crate) fn collect_targets(block: &Block, origin: egui::Pos2, head: usize,
@@ -941,20 +1081,77 @@ pub(crate) fn find_snap_zoom(targets: &[SnapTarget], drag: &Block,
 }
 
 /// 接近中的吸附候选（动感反馈用）：radius_factor > 1 时在真正吸附
-/// 容差外就提前给出候选，strength 随距离 0→1，松手判定仍只认
-/// find_snap_zoom 的 1.0 倍容差，提示不改变吸附结果。
+/// 容差外就提前给出候选，strength 随距离 0→1。动态框停留越久
+/// 强度越大、松手容差越大（见 SnapDwell / find_snap_dwell）。
+#[derive(Clone)]
 pub(crate) struct SnapHint {
     pub(crate) target: SnapTarget,
     pub(crate) strength: f32, // 0 刚进入提示圈，1 已在吸附容差内
+    pub(crate) score: f32,    // 锚点到理想落点的真实距离 + 种类 tie-break
+    pub(crate) gate: f32,     // 资格距离（宽捕获区内为 0，其余切比雪夫）
+    pub(crate) limit: f32,    // 本目标基础吸附容差（画布坐标）
+}
+
+/// 吸附停留（dwell）状态：动态框在同一目标上出现得越久，吸附强度
+/// 越大。强度 0→1 用 smoothstep 在约 0.45 秒内爬满：刚扫过目标时
+/// 几乎不加成（防误吸），停住确认后松手容差扩大、目标不易被抢。
+pub(crate) struct SnapDwell {
+    pub(crate) target: Option<SnapTarget>,
+    pub(crate) since: f64, // 动态框首次出现在该目标上的时刻（ctx time）
+}
+
+pub(crate) const SNAP_DWELL_FULL_SECS: f64 = 0.45;
+/// 停留满格时松手容差倍率上限（与提示圈 1.6 倍一致，不吸到框外）
+pub(crate) const SNAP_DWELL_MAX_RADIUS: f32 = 1.6;
+
+impl SnapDwell {
+    pub(crate) fn new() -> Self { Self { target: None, since: 0.0 } }
+    pub(crate) fn clear(&mut self) { self.target = None; }
+    /// 当前停留强度 0..1（无目标为 0）
+    pub(crate) fn strength(&self, now: f64) -> f32 {
+        if self.target.is_none() { return 0.0; }
+        let t = ((now - self.since) / SNAP_DWELL_FULL_SECS)
+            .clamp(0.0, 1.0) as f32;
+        t * t * (3.0 - 2.0 * t) // smoothstep：起步慢、中间快、满格稳
+    }
+    /// 每帧喂入当前动态框目标：同一目标续计，换目标重新计时，
+    /// 无框清零。返回更新后的强度（供动态框视觉加粗/增亮）。
+    pub(crate) fn observe(&mut self, hint: Option<&SnapHint>,
+                          now: f64) -> f32 {
+        match hint {
+            Some(h) => {
+                let same = self.target.as_ref()
+                    .map(|t| t.same_identity(&h.target)).unwrap_or(false);
+                if !same {
+                    self.target = Some(h.target.clone());
+                    self.since = now;
+                }
+            }
+            None => self.clear(),
+        }
+        self.strength(now)
+    }
+    /// 松手容差倍率：1.0 起步，停留越久越大，满格 1.6（提示圈边缘）
+    pub(crate) fn release_radius(&self, now: f64) -> f32 {
+        1.0 + (SNAP_DWELL_MAX_RADIUS - 1.0) * self.strength(now)
+    }
 }
 
 pub(crate) fn snap_candidate(targets: &[SnapTarget], drag: &Block,
              drag_pos: egui::Pos2, zoom: f32,
              radius_factor: f32) -> Option<SnapHint> {
+    snap_candidates(targets, drag, drag_pos, zoom, radius_factor)
+        .into_iter().next()
+}
+
+/// 全部候选按就近 score 升序（停留滞回要在候选间比较新旧目标）
+pub(crate) fn snap_candidates(targets: &[SnapTarget], drag: &Block,
+             drag_pos: egui::Pos2, zoom: f32,
+             radius_factor: f32) -> Vec<SnapHint> {
     // 模块定义与「程序开始」同属帽子类型，独立成链、不参与普通吸附：
     // 拖定义到帽子下方/链头/中间/链尾/C腔都不吸附（腔内装积木是
     // 别人吸进定义 body，不受此限）；定义上方/下方目标 collect 已不生成。
-    if drag.is_hat_shape() && !drag.is_hat() { return None; }
+    if drag.is_hat_shape() && !drag.is_hat() { return Vec::new(); }
     // 帽子块此前被整体排除：拖「程序开始」到链上方永远不建链，
     // 视觉堆叠成假连接。帽子只允许插入链头上方（其底边接链头），
     // 不进 C腔/链尾/链中间。
@@ -976,7 +1173,7 @@ pub(crate) fn snap_candidate(targets: &[SnapTarget], drag: &Block,
             .map(|t| (anchor - t.rect.center()).length())
             .fold(f32::INFINITY, f32::min)
     } else { f32::INFINITY };
-    let mut best: Option<(f32, SnapTarget, f32, f32)> = None;
+    let mut out: Vec<SnapHint> = Vec::new();
     for t in targets {
         // 锚点随吸附方向取对应边中点（左/上/下居中）
         let anchor = snap_anchor_for(t.kind, drag, drag_pos);
@@ -1108,15 +1305,86 @@ pub(crate) fn snap_candidate(targets: &[SnapTarget], drag: &Block,
         // 缩小到 1/4，不再压过几 px 的真实距离差。
         let dist = (d.x * d.x + d.y * d.y).sqrt();
         let score = dist + penalty * 0.25;
-        if best.as_ref().map(|(bs, _, _, _)| score < *bs).unwrap_or(true) {
-            best = Some((score, t.clone(), gate, limit));
-        }
+        out.push(SnapHint {
+            target: t.clone(),
+            strength: (1.0 - (gate - limit).max(0.0)
+                / (limit * (radius_factor - 1.0)).max(1.0))
+                .clamp(0.0, 1.0),
+            score, gate, limit,
+        });
     }
-    best.map(|(_, target, dist, limit)| SnapHint {
-        target,
-        strength: (1.0 - (dist - limit).max(0.0)
-            / (limit * (radius_factor - 1.0)).max(1.0)).clamp(0.0, 1.0),
-    })
+    out.sort_by(|a, b| a.score.partial_cmp(&b.score)
+        .unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+/// 停留滞回选目标：动态框已在某目标上停留时，新候选必须明显更近
+/// 才抢走动态框，所需优势随停留强度增大（满格约 24 屏幕像素）。
+/// 嵌套槽位相邻时动态框不再在外层/内层之间跳来跳去；但若新候选
+/// 已在基础容差内、旧目标连扩大容差都够不着，立即切换（真移过去了）。
+fn snap_choose_dwell(cands: Vec<SnapHint>, dwell: &SnapDwell,
+                     now: f64, zoom: f32) -> Option<SnapHint> {
+    let strength = dwell.strength(now);
+    let incumbent_id = dwell.target.as_ref()?;
+    let pos = cands.iter()
+        .position(|h| h.target.same_identity(incumbent_id))?;
+    if pos == 0 || strength <= 0.0 {
+        return cands.into_iter().next();
+    }
+    let challenger = &cands[0];
+    let incumbent = &cands[pos];
+    let margin = (4.0 + 20.0 * strength) / zoom.max(0.1);
+    let decisively_nearer = challenger.score + margin < incumbent.score;
+    let challenger_inside = challenger.gate <= challenger.limit;
+    let incumbent_outside = incumbent.gate
+        > incumbent.limit * dwell.release_radius(now);
+    if decisively_nearer || (challenger_inside && incumbent_outside) {
+        return cands.into_iter().next();
+    }
+    let mut kept = cands.into_iter().nth(pos).unwrap();
+    // 停留越久动态框越实：强度取距离强度与停留强度的较大者
+    kept.strength = kept.strength.max(strength);
+    Some(kept)
+}
+
+/// 带停留滞回的动态框候选（拖动中每帧调用，之后 observe 续计）
+pub(crate) fn snap_candidate_dwell(targets: &[SnapTarget], drag: &Block,
+             drag_pos: egui::Pos2, zoom: f32, radius_factor: f32,
+             dwell: &SnapDwell, now: f64) -> Option<SnapHint> {
+    let cands = snap_candidates(targets, drag, drag_pos, zoom,
+                                radius_factor);
+    if dwell.target.is_none() {
+        return cands.into_iter().next();
+    }
+    snap_choose_dwell(cands, dwell, now, zoom)
+        .or_else(|| snap_candidate(targets, drag, drag_pos, zoom,
+                                   radius_factor))
+}
+
+/// 松手吸附判定（带停留加成）：无停留与 find_snap_zoom 完全一致；
+/// 动态框在目标上停留越久，该目标的松手容差越大（满格 1.6 倍，
+/// 即提示圈内松手必吸），且滞回保住停留目标不被相邻槽抢走。
+/// 非停留目标仍只认基础容差，扫过不停不加成。
+pub(crate) fn find_snap_dwell(targets: &[SnapTarget], drag: &Block,
+             drag_pos: egui::Pos2, zoom: f32,
+             dwell: &SnapDwell, now: f64) -> Option<SnapTarget> {
+    let radius = dwell.release_radius(now);
+    let cands: Vec<SnapHint> =
+        snap_candidates(targets, drag, drag_pos, zoom,
+                        SNAP_DWELL_MAX_RADIUS)
+            .into_iter()
+            .filter(|h| {
+                let is_dwell = dwell.target.as_ref()
+                    .map(|t| h.target.same_identity(t)).unwrap_or(false);
+                h.gate <= h.limit * if is_dwell { radius } else { 1.0 }
+            })
+            .collect();
+    if dwell.target.is_none() {
+        return cands.into_iter().next().map(|h| h.target);
+    }
+    snap_choose_dwell(cands.clone(), dwell, now, zoom)
+        .or_else(|| cands.into_iter().next())
+        .map(|h| h.target)
 }
 
 /// 落点预览矩形（画布坐标）：与 apply_snap 后拖拽块实际占据位置一致，
@@ -1194,12 +1462,14 @@ pub(crate) fn draw_snap_hint(painter: &egui::Painter, hint: &SnapHint, drag: &Bl
         255, 214, 100, (90.0 + 140.0 * strength * glow) as u8);
     if drag.is_bool_expr() {
         painter.add(egui::Shape::convex_polygon(
-            hexagon_points(land), fill, egui::Stroke::new(1.6_f32, edge)));
+            hexagon_points(land), fill,
+            egui::Stroke::new(1.6 + 1.2 * strength, edge)));
     } else {
         let radius = if drag.shape() == Shape::Expr {
             land.height() / 2.0 } else { 9.0 * zoom };
         painter.rect_filled(land, radius, fill);
-        painter.rect_stroke(land, radius, egui::Stroke::new(1.6_f32, edge));
+        painter.rect_stroke(land, radius,
+            egui::Stroke::new(1.6 + 1.2 * strength, edge));
     }
     // 动态光圈：紧贴落点影子外扩呼吸，与吸附后实际贴合位置重合；
     // 不再描判定区（捕获带与落点错位，光圈看起来没贴上）
@@ -1207,7 +1477,7 @@ pub(crate) fn draw_snap_hint(painter: &egui::Painter, hint: &SnapHint, drag: &Bl
     let hl = land.expand(expand);
     let hl_a = ((70.0 + 110.0 * breathe) * glow) as u8;
     let radius = (hl.height() / 2.0).min(14.0 * zoom + expand);
-    painter.rect_stroke(hl, radius, egui::Stroke::new(2.0_f32,
+    painter.rect_stroke(hl, radius, egui::Stroke::new(2.0 + 1.4 * strength,
         egui::Color32::from_rgba_unmultiplied(255, 214, 100, hl_a)));
     // 边框流光：一段亮弧沿高亮框周长缓慢行走（约 3 秒一圈）
     if glow > 0.15 {
@@ -1881,7 +2151,7 @@ pub(crate) fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painte
                 }
                 if !block.unary_suffix().is_empty() {
                     bold_text(painter, origin + egui::vec2(
-                        (block.unary_slot_x() + block.not_slot_w() + 6.0)*zoom,
+                        (block.unary_slot_x() + block.not_slot_w() + SUFFIX_GAP)*zoom,
                         EXPR_H*zoom/2.0),
                         egui::Align2::LEFT_CENTER, block.unary_suffix(),
                         14.5, zoom);
@@ -1899,7 +2169,7 @@ pub(crate) fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painte
         Shape::Statement | Shape::CBlock => {
             let label_y = if block.is_hat_shape() { BLOCK_H*zoom/2.0 + 4.0*zoom }
                 else { BLOCK_H*zoom/2.0 };
-            bold_text(painter, origin + egui::vec2(14.0*zoom, label_y),
+            bold_text(painter, origin + egui::vec2(BLOCK_LABEL_X*zoom, label_y),
                 egui::Align2::LEFT_CENTER, &block.prefix_label(), 15.5, zoom);
             if block.is_two_slot() {
                 let first0 = block.first_slot_rect(egui::Pos2::ZERO);
@@ -1910,7 +2180,7 @@ pub(crate) fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painte
                 if block.dropdown_options(EditField::Left).is_some() {
                     draw_dropdown_arrow(painter, first, zoom);
                 }
-                let mid_x = block.slot_x() + block.first_slot_w() + 6.0;
+                let mid_x = block.slot_x() + block.first_slot_w() + MID_LABEL_GAP;
                 bold_text(painter, origin + egui::vec2(mid_x*zoom, BLOCK_H*zoom/2.0),
                     egui::Align2::LEFT_CENTER, block.two_slot_mid(), 15.5, zoom);
             }
@@ -1927,8 +2197,8 @@ pub(crate) fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painte
             }
             if !block.suffix().is_empty() && block.has_param() {
                 let sx = if block.is_two_slot() {
-                    block.second_slot_x() + block.slot_w() + 7.0
-                } else { block.slot_x() + block.slot_w() + 7.0 };
+                    block.second_slot_x() + block.slot_w() + SUFFIX_GAP
+                } else { block.slot_x() + block.slot_w() + SUFFIX_GAP };
                 bold_text(painter, origin + egui::vec2(sx*zoom, BLOCK_H*zoom/2.0),
                     egui::Align2::LEFT_CENTER, block.suffix(), 15.5, zoom);
             }
@@ -2632,7 +2902,7 @@ impl Block {
             // 嵌入块按 EMBED_SCALE 完整绘制，槽宽随缩放后块宽自适应
             Some(e) => (e.width() * EMBED_SCALE).max(SLOT_W),
             // 空输入统一宽；条件槽为六边形略宽，内容超出才随内容变宽
-            None => (Self::text_w(&self.value) + 28.0
+            None => (Self::text_w(&self.value) + 34.0
                 + if self.dropdown_options(EditField::Value).is_some()
                   { 14.0 } else { 0.0 })
                 .clamp(if self.is_condition_slot() { 52.0 } else { SLOT_W }, 190.0),
@@ -2692,23 +2962,23 @@ impl Block {
             _ => self.label.clone(),
         }
     }
-    pub(crate) fn slot_x(&self) -> f32 { 14.0 + Self::text_w(&self.prefix_label()) + 8.0 }
+    pub(crate) fn slot_x(&self) -> f32 { BLOCK_LABEL_X + Self::text_w(&self.prefix_label()) + LABEL_SLOT_GAP }
     pub(crate) fn second_slot_x(&self) -> f32 {
-        self.slot_x() + self.first_slot_w() + 6.0
-            + Self::text_w(self.two_slot_mid()) + 6.0
+        self.slot_x() + self.first_slot_w() + MID_LABEL_GAP
+            + Self::text_w(self.two_slot_mid()) + MID_LABEL_GAP
     }
     pub(crate) fn header_w(&self) -> f32 {
         if self.is_two_slot() {
-            self.second_slot_x() + self.slot_w() + 8.0
+            self.second_slot_x() + self.slot_w() + BLOCK_TRAILING_PAD
         } else if self.has_param() {
             let slot_end = if self.is_two_slot() {
                 self.second_slot_x() + self.slot_w()
             } else { self.slot_x() + self.slot_w() };
             slot_end + 12.0
                 + if self.suffix().is_empty() { 0.0 }
-                  else { Self::text_w(self.suffix()) + 7.0 }
+                  else { Self::text_w(self.suffix()) + SUFFIX_GAP }
         }
-        else { Self::text_w(&self.prefix_label()) + 22.0 }
+        else { BLOCK_LABEL_X + Self::text_w(&self.prefix_label()) + BLOCK_TRAILING_PAD }
     }
     pub(crate) fn cmp_op(&self) -> &str {
         if self.value.trim().is_empty() { "<" } else { self.value.trim() }
@@ -2717,7 +2987,7 @@ impl Block {
         match input {
             Some(e) => (e.width() * EMBED_SCALE).max(SLOT_W),
             // 比较左右框空时与普通参数槽同为 40x26
-            None => (Self::text_w(text) + 20.0).clamp(SLOT_W, 120.0),
+            None => (Self::text_w(text) + 26.0).clamp(SLOT_W, 120.0),
         }
     }
     pub(crate) fn cmp_left_w(&self) -> f32 { Self::cmp_slot_w(&self.left_text, &self.input) }
@@ -2759,14 +3029,14 @@ impl Block {
                 && self.dropdown_options(EditField::Left).is_some()
               { 14.0 } else { 0.0 }
     }
-    pub(crate) fn unary_slot_x(&self) -> f32 { (if self.is_bool_expr() { 18.0 } else { 14.0 }) + Self::text_w(&self.unary_label()) + 8.0 }
+    pub(crate) fn unary_slot_x(&self) -> f32 { (if self.is_bool_expr() { 18.0 } else { 14.0 }) + Self::text_w(&self.unary_label()) + LABEL_SLOT_GAP }
     pub(crate) fn not_slot_rect(&self, origin: egui::Pos2) -> egui::Rect {
         egui::Rect::from_min_size(origin + egui::vec2(self.unary_slot_x(), 3.0),
             egui::vec2(self.not_slot_w(), EXPR_H - 6.0))
     }
     /// 双槽语句前槽（遍历变量名 / 列表名，纯文本）
     pub(crate) fn first_slot_w(&self) -> f32 {
-        (Self::text_w(&self.left_text) + 20.0
+        (Self::text_w(&self.left_text) + 26.0
             + if self.dropdown_options(EditField::Left).is_some()
               { 14.0 } else { 0.0 }).clamp(SLOT_W, 140.0)
     }
@@ -2818,7 +3088,7 @@ impl Block {
             let suffix = self.unary_suffix();
             return self.unary_slot_x() + self.not_slot_w() + self.expr_pad()
                 + if suffix.is_empty() { 0.0 }
-                  else { Self::text_w(suffix) + 8.0 };
+                  else { Self::text_w(suffix) + SUFFIX_GAP };
         }
         match self.shape() {
             Shape::Expr => (Self::text_w(&self.expr_text()) + if self.is_bool_expr() { 40.0 } else { 28.0 }).max(EXPR_MIN_W),

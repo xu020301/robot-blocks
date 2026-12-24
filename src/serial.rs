@@ -91,6 +91,14 @@ pub(crate) fn baud_safe_triangle_contains(pointer: egui::Pos2, apex: egui::Pos2,
         egui::pos2(edge_x, submenu.bottom() + 8.0)])
 }
 
+/// 波特率选项是否被选中：子菜单是串口菜单外的独立 Area，按下鼠标时
+/// 父菜单判定点在菜单外先关闭，松开时的 clicked 永远到不了选项，
+/// 所以悬停在选项上按下即选（clicked 保留作兜底）。
+pub(crate) fn baud_option_chosen(clicked: bool, hovered: bool,
+                                 primary_pressed: bool) -> bool {
+    clicked || (hovered && primary_pressed)
+}
+
 impl App {
     /// 断开串口并把状态写到菜单/监视窗口：此前 serial_conn 只在手动
     /// 点「断开」时清除，设备拔掉后读错误被忽略、界面仍显示已连接。

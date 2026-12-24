@@ -7,7 +7,7 @@
 - 界面：egui（纯 Rust GUI），积木编辑器自研绘制
 - 核心：Rust（代码生成 / 试运行 / 串口 / 下载 / 模块系统）
 - 许可证：Apache-2.0
-- 当前版本：v0.91
+- 当前版本：v0.92
 
 ## 运行
 
@@ -61,9 +61,9 @@ target/release/robot-blocks.exe
   并写入产品名/描述版本信息；非 Windows 构建为空操作。更换图标只需替换
   `assets/icon.ico`。
 - 版本号目前有三处、尚未统一，发布前请同步：
-  - 界面显示：`src/app.rs` 的 `VERSION` 常量（当前 `0.91`）；
-  - `Cargo.toml` 的 `version = "0.91.0"`（决定 exe 的包版本信息）；
-  - Git 标签（如 `v0.91`，决定 GitHub Release 的名称）。
+  - 界面显示：`src/app.rs` 的 `VERSION` 常量（当前 `0.92`）；
+  - `Cargo.toml` 的 `version = "0.92.0"`（决定 exe 的包版本信息）；
+  - Git 标签（如 `v0.92`，决定 GitHub Release 的名称）。
   建议发版时三处改成同一个版本号再打标签。
 
 ### CI 与自动发布（GitHub Actions）
@@ -84,7 +84,7 @@ target/release/robot-blocks.exe
 
 ```
 git add -A
-git commit -m "release v0.91"
+git commit -m "release v0.92"
 git push
 git tag v0.30
 git push origin v0.30
@@ -111,7 +111,12 @@ git push origin v0.30
 - MicroPython 方言深化、模块多参数槽
 
 
-## 进度更新（2026-12-25，v0.91）
+## 进度更新（2026-12-25，v0.92）
+- 积木栏改为悬浮式（学 zmrobo Scratch）：贴分类栏右侧覆盖画布不推挤，宽度按栏内最长积木自适应（280-540px），积木完整显示不再截断；拖回悬浮栏松手删除，点击生成落在栏右侧不被遮挡
+- 模块面板顶部三点改为固定 84x20 居中常显拖动把手（药丸底+描边+放大三点，悬停提示“拖动面板”），三页签固定等分整行，不随内容/面板宽度漂移或被裁切
+- 模块面板改为应用面板式图标网格（点格子导入/停用，悬停预览积木），去掉全部/收藏等筛选标签与说明注释；顶部搜索框改为 GitHub 导入框，粘贴仓库链接直接导入独立模块（仓库根目录放 robotblocks-extension.json，校验通过才注册启用，模板见 docs/robotblocks-extension.example.json）
+- 吸附停留强度（dwell + 滞回）：动态框在同一目标停留越久强度越大（约 0.45 秒满格，框增亮加粗），松手容差随停留扩大（满格 1.6 倍，提示圈内松手必吸）；相邻目标须明显更近才抢走动态框，嵌套槽位不跳层；扫过不停不加成
+- v0.91：硬件句式排版与引脚下拉（见下）
 - 硬件积木句式排版（将引脚【D13】设为【输出】），新增引脚块，引脚/模式/电平/波特率下拉选，引脚按 ATmega328P 编号（数字 D0-D13/A0-A5、模拟 A0-A5、PWM D3/D5/D6/D9/D10/D11、中断 D2/D3），默认值填好
 - 代码反向生成全面扩容：复杂算法（素数筛/冒泡/快排/二分/Dijkstra/深拷贝/class）可解析试运行
 - AI 功能保留在模块面板，默认关闭

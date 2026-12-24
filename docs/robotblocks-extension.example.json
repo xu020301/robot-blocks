@@ -1,0 +1,39 @@
+{
+  "id": "example_module",
+  "name": "示例模块",
+  "description": "独立模块示例：复制到自己仓库根目录，改名为 robotblocks-extension.json 后改内容",
+  "category": "GitHub导入",
+  "icon": "例",
+  "tags": "示例 example",
+  "available": true,
+  "colour": [0, 122, 255],
+  "sections": [
+    {
+      "title": "示例",
+      "blocks": [
+        {
+          "kind": "ext_example_run",
+          "label": "示例运行 速度",
+          "default_value": "50",
+          "has_param": true,
+          "expr": false,
+          "bool_expr": false,
+          "code": "example.run({param})",
+          "sim": null,
+          "param_text": false
+        },
+        {
+          "kind": "ext_example_value",
+          "label": "示例读数",
+          "default_value": "",
+          "has_param": false,
+          "expr": true,
+          "bool_expr": false,
+          "code": "example.read()",
+          "sim": 0.0,
+          "param_text": false
+        }
+      ]
+    }
+  ]
+}
