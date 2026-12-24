@@ -1008,19 +1008,24 @@
         assert!(!ext_panel_drag_zone(egui::pos2(104.0, 115.0), rect, &blank));
         assert!(!ext_panel_drag_zone(egui::pos2(300.0, 104.0), rect, &blank));
         // 三点独立排在三个子面板之上、与顶部标题一样按窗口
-        // 实际中心居中：锚点是整行实测中心，行宽随面板变宽时
-        // 三点中心恒等于行中心，尺寸和纵向位置不漂移；切换
-        // 子面板不改变行矩形，相对位置不偏移
-        let narrow_row = egui::Rect::from_min_size(
-            egui::pos2(118.0, 140.0), egui::vec2(504.0, 24.0));
+        // 外框中心居中：横向锚点是外框中心，不是内容行中心。
+        // 内容行随子面板变窄（右缘缩进）时行中心左移，三点
+        // 中心仍恒等于外框中心，切换子面板不偏移；纵向取行
+        // 中心，尺寸固定不漂移
+        let frame_center_x = 510.0; // 外框 100..920 的中心
         let wide_row = egui::Rect::from_min_size(
             egui::pos2(118.0, 140.0), egui::vec2(784.0, 24.0));
-        let narrow = ext_panel_tab_dots_rect(narrow_row);
-        let wide = ext_panel_tab_dots_rect(wide_row);
-        assert_eq!(narrow.size(), egui::vec2(84.0, 20.0));
-        assert_eq!(wide.size(), narrow.size());
-        assert_eq!(narrow.center(), narrow_row.center());
-        assert_eq!(wide.center(), wide_row.center());
+        let narrow_row = egui::Rect::from_min_size(
+            egui::pos2(118.0, 140.0), egui::vec2(757.0, 24.0));
+        let wide = ext_panel_tab_dots_rect(wide_row, frame_center_x);
+        let narrow = ext_panel_tab_dots_rect(narrow_row,
+                                             frame_center_x);
+        assert_eq!(wide.size(), egui::vec2(84.0, 20.0));
+        assert_eq!(narrow.size(), wide.size());
+        assert_eq!(wide.center().x, frame_center_x);
+        assert_eq!(narrow.center().x, frame_center_x);
+        assert_ne!(narrow.center().x, narrow_row.center().x);
+        assert_eq!(narrow.center().y, narrow_row.center().y);
         // 三点只有当前选中的子面板发光，未选中灯灭
         for (tab, on_index) in [("modules", 0usize),
                                 ("ai_config", 1), ("code", 2)] {
@@ -1044,7 +1049,8 @@
             egui::vec2(804.0, 672.0));
         let odd = ext_panel_tab_dots_rect(
             egui::Rect::from_min_size(egui::pos2(118.0, 140.0),
-                                      egui::vec2(505.0, 24.0)));
+                                      egui::vec2(505.0, 24.0)),
+            370.5);
         assert_eq!(odd.min, egui::pos2(329.0, 142.0));
         assert_eq!(clamp_ext_panel_pos(egui::pos2(100.4, 80.6),
             egui::vec2(820.0, 700.0),
