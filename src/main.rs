@@ -2307,7 +2307,7 @@ impl Block {
                     return call_module(&fname, call_args, vars, out,
                                        modules, depth);
                 }
-                let mut eval_arg = |i: usize,
+                let eval_arg = |i: usize,
                                     vars: &mut HashMap<String, Value>,
                                     out: &mut Vec<String>|
                     -> Result<Value, String> {
@@ -12322,29 +12322,15 @@ fn serial_log_text(log: &[String], partial: &str) -> String {
     text
 }
 
-/// 点是否在三角形内（含边）
-fn point_in_triangle(p: egui::Pos2, a: egui::Pos2,
-                     b: egui::Pos2, c: egui::Pos2) -> bool {
-    let sign = |p1: egui::Pos2, p2: egui::Pos2, p3: egui::Pos2| {
-        (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y)
-    };
-    let d1 = sign(p, a, b);
-    let d2 = sign(p, b, c);
-    let d3 = sign(p, c, a);
-    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(neg && pos)
-}
-
 /// 波特率子菜单安全三角：顶点为指针最后停留在波特率行上的位置，
 /// 底边为子菜单朝向行的一侧（右侧展开取左边缘，左侧展开取右边缘），
 /// 底边上下各外扩 8px。指针斜向移往子菜单时只要还在三角内就不收起。
 fn baud_safe_triangle_contains(pointer: egui::Pos2, apex: egui::Pos2,
                                submenu: egui::Rect, flipped: bool) -> bool {
     let edge_x = if flipped { submenu.right() } else { submenu.left() };
-    point_in_triangle(pointer, apex,
+    point_in_triangle(pointer, [apex,
         egui::pos2(edge_x, submenu.top() - 8.0),
-        egui::pos2(edge_x, submenu.bottom() + 8.0))
+        egui::pos2(edge_x, submenu.bottom() + 8.0)])
 }
 
 impl Default for App {
@@ -12480,9 +12466,9 @@ impl App {
         set_ui_en(self.lang_en);
         self.rebuild_cats();
         self.save_all_settings();
-        self.output.push(if self.lang_en {
-            "Language: English".into()
-        } else { "界面语言：中文".into() }.into());
+        self.output.push(OutputLine::new(if self.lang_en {
+            "Language: English".to_string()
+        } else { "界面语言：中文".to_string() }));
     }
     fn start_update_check(&mut self, manual: bool) {
         if self.update_rx.is_some() { return; }
@@ -13393,7 +13379,7 @@ impl App {
             col_w = col_w.max(w);
         }
         self.selected = None;
-        self.output.push("已整理积木".into().into());
+        self.output.push("已整理积木".to_string().into());
     }
     /// 重建分类列表：基础大类 + 已启用扩展以新分类注入一体化列表
     fn rebuild_cats(&mut self) {
@@ -13626,7 +13612,7 @@ impl App {
     fn trial_run(&mut self) {
         if self.trial_rx.is_some() { return; } // 已在试运行（含等输入）
         if self.canvas.is_empty() {
-            self.output.push("提示：画布上还没有积木，先拖一块进来再试运行".into().into());
+            self.output.push("提示：画布上还没有积木，先拖一块进来再试运行".to_string().into());
             return;
         }
         let blocks = self.canvas.clone();
@@ -13738,7 +13724,7 @@ impl App {
             self.trial_rx = None;
             self.trial_reply_tx = None;
             self.trial_prompt = None;
-            self.output.push("错误：试运行已中断".into().into());
+            self.output.push("错误：试运行已中断".to_string().into());
         }
         if self.trial_rx.is_some() {
             ctx.request_repaint_after(
@@ -14115,7 +14101,7 @@ impl eframe::App for App {
                     self.snapshot();
                     self.canvas.remove(i);
                     self.selected = None;
-                    self.output.push("已删除选中积木（Delete）".into().into());
+                    self.output.push("已删除选中积木（Delete）".to_string().into());
                 }
             }
         }
@@ -14136,7 +14122,7 @@ impl eframe::App for App {
                         if self.dirty && !self.pending_new {
                             self.pending_new = true;
                             self.pending_hash = self.state_hash();
-                            self.output.push("有未保存修改，再点一次新建将清空（自动保存仍保留）".into().into());
+                            self.output.push("有未保存修改，再点一次新建将清空（自动保存仍保留）".to_string().into());
                         } else {
                             self.snapshot();
                             self.canvas.clear();
@@ -14145,7 +14131,7 @@ impl eframe::App for App {
                             self.project_path = None;
                             self.pending_new = false;
                             self.write_autosave();
-                            self.output.push("已新建空白项目".into().into());
+                            self.output.push("已新建空白项目".to_string().into());
                         }
                         ui.close_menu();
                     }
@@ -14153,7 +14139,7 @@ impl eframe::App for App {
                         if self.dirty && !self.pending_open {
                             self.pending_open = true;
                             self.pending_hash = self.state_hash();
-                            self.output.push("有未保存修改，再点一次打开将覆盖当前项目".into().into());
+                            self.output.push("有未保存修改，再点一次打开将覆盖当前项目".to_string().into());
                         } else if let Some(path) = rfd::FileDialog::new()
                             .add_filter("RobotBlocks 项目", &["rblocks", "json"])
                             .pick_file() {
@@ -14624,9 +14610,9 @@ impl eframe::App for App {
                 if ui.button(if en { "Serial ports" } else { "串口列表" }).clicked() {
                     self.refresh_serial_ports();
                     if self.serial_ports.is_empty() {
-                        self.output.push(if en {
-                            "No serial device".into()
-                        } else { "未检测到串口设备".into() }.into());
+                        self.output.push(OutputLine::new(if en {
+                            "No serial device".to_string()
+                        } else { "未检测到串口设备".to_string() }));
                     } else {
                         let ports = self.serial_ports.join(", ");
                         self.output.push(if en {
