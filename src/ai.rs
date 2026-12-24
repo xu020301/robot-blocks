@@ -161,7 +161,7 @@ pub(crate) struct AiProviderConfig {
 }
 
 /// AI 助教默认人格（仓库根 SOUL.md，编译时内嵌；用户可在面板改/重置）
-pub(crate) const DEFAULT_SOUL: &str = include_str!("../../SOUL.md");
+pub(crate) const DEFAULT_SOUL: &str = include_str!("../SOUL.md");
 
 #[derive(Clone)]
 pub(crate) struct AiSettings {
