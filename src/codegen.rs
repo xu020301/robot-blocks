@@ -38,10 +38,16 @@ impl Block {
                 raw = split_args(&self.value);
             } else {
                 raw.push(self.left_text.clone());
-                raw.push(match &self.input {
-                    Some(e) => e.expr_code(),
-                    None => self.value.clone(),
-                });
+                match &self.input {
+                    Some(e) => raw.push(e.expr_code()),
+                    // i2c_write 右槽仍是 地址,寄存器,值 三段，
+                    // 与试运行 hw_eval 同一拆法；此前整段当一
+                    // 个参数，后面补 None 进下载的 main.py
+                    None if spec.len() > 2 => {
+                        raw.extend(split_args(&self.value));
+                    }
+                    None => raw.push(self.value.clone()),
+                }
             }
         } else if self.is_binary_expr() {
             raw.push(match &self.input {

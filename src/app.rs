@@ -2,7 +2,7 @@
 
 use crate::*;
 
-pub(crate) const VERSION: &str = "0.98";
+pub(crate) const VERSION: &str = "0.99";
 
 /// AI 悬浮助手与模块面板共用启动开关：开启后显示右下角入口，
 /// 对话、查错与代码生成均与「AI 助手配置」使用同一模型和流程。
@@ -1384,7 +1384,7 @@ pub(crate) fn settings_path() -> std::path::PathBuf {
 
 pub(crate) fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>,
                         AiSettings, Vec<Extension>, bool, f32,
-                        Vec<AiConversation>, u64, u64) {
+                        Vec<AiConversation>, u64, u64, DownloadTarget) {
     let value = std::fs::read_to_string(settings_path()).ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     let auto = value.as_ref()
@@ -1508,9 +1508,17 @@ pub(crate) fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>,
             saved_conversations, saved_active, saved_next);
     // 配置不完整不影响启动开关：生成代码时再校验模型，
     // 不会误发请求。
+    // 下载目标：旧 settings 无此字段时默认 MicroPython，
+    // 坏值同样回默认（DownloadTarget::from_id）
+    let download_target = DownloadTarget::from_id(
+        value.as_ref()
+            .and_then(|v| v.get("download_target"))
+            .and_then(|t| t.as_str())
+            .unwrap_or_default());
     (auto, list("enabled_extensions"), list("favorite_extensions"),
      list("recent_extensions"), ai, custom_ext, lang_en, flyout_width,
-     conversations, active_conversation, next_conversation_id)
+     conversations, active_conversation, next_conversation_id,
+     download_target)
 }
 
 pub(crate) fn save_settings(auto_update: bool, enabled_extensions: &[String],
@@ -1518,11 +1526,13 @@ pub(crate) fn save_settings(auto_update: bool, enabled_extensions: &[String],
                  ai: &AiSettings, custom_extensions: &[Extension],
                  lang_en: bool, flyout_width: f32,
                  conversations: &[AiConversation],
-                 active_conversation: u64, next_conversation_id: u64) {
+                 active_conversation: u64, next_conversation_id: u64,
+                 download_target: DownloadTarget) {
     let path = settings_path();
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
     let _ = std::fs::write(&path, serde_json::json!({
         "auto_update": auto_update,
+        "download_target": download_target.id(),
         "ui_language": if lang_en { "en" } else { "zh" },
         "flyout_width": flyout_width.clamp(
             FLYOUT_MIN_WIDTH, FLYOUT_MAX_WIDTH),
@@ -1748,6 +1758,8 @@ pub(crate) struct App {
     pub(crate) serial_partial: String, // 未收到换行的半行（跨读包拼接，不提前断行）
     pub(crate) serial_rx_pending: Vec<u8>, // 跨读包被截断的多字节 UTF-8 尾巴
     pub(crate) serial_skip_lf: bool, // 上一包以 \r 结尾，吞掉下一包开头的 \n 防多空行
+    pub(crate) serial_rx_resync: u16, // 连接/重连后待丢弃的启动乱码预算，0=已同步直接显示
+    pub(crate) serial_rx_ansi: u8, // 跨包 ANSI 转义状态，颜色码不进监视日志
     pub(crate) serial_send: String,
     pub(crate) serial_msg: String,
     pub(crate) show_serial_monitor: bool, // 串口监视窗口开关（可关，串口菜单可重开）
@@ -1766,8 +1778,11 @@ pub(crate) struct App {
     pub(crate) download_rx: Option<std::sync::mpsc::Receiver<DownloadEvent>>,
     pub(crate) download_status: String,
     pub(crate) download_progress: Option<u8>,
-    pub(crate) download_reconnect_port: String,
-    pub(crate) download_reconnect_at: Option<f64>,
+    pub(crate) download_port_name: String, // 下载用的端口（连接本身与监视共用、线程还回）
+    pub(crate) download_target: DownloadTarget, // 下载目标（串口菜单选，持久化）
+    pub(crate) download_reopen_serial: bool, // PlatformIO 下载结束需重开串口监视
+    // 下载后重连串口重试队列：(波特率, 成功开 resync, 已重试次数, 下次时间)
+    pub(crate) download_reopen: Option<(u32, bool, u8, f64)>,
     pub(crate) auto_update: bool,
     pub(crate) extensions: Vec<Extension>,       // 全部可用扩展（内置 + 以后外部 JSON）
     pub(crate) enabled_extensions: Vec<String>,  // 已启用扩展 id（持久化 settings）
@@ -1874,7 +1889,7 @@ impl Default for App {
         let (auto_update0, mut enabled_ext0, favorite_ext0, recent_ext0,
              ai_settings0, custom_ext0, lang_en0, flyout_width0,
              ai_conversations0, ai_active_conversation0,
-             ai_next_conversation_id0) = load_settings();
+             ai_next_conversation_id0, download_target0) = load_settings();
         set_ui_en(lang_en0);
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
@@ -1922,6 +1937,7 @@ impl Default for App {
                serial_missing_checks: 0, serial_log: vec![],
                serial_partial: String::new(), serial_rx_pending: vec![],
                serial_skip_lf: false,
+               serial_rx_resync: 0, serial_rx_ansi: 0,
                serial_send: String::new(), serial_msg: String::new(),
                show_serial_monitor: true, serial_monitor_rect: None,
                serial_monitor_just_opened: false,
@@ -1932,8 +1948,10 @@ impl Default for App {
                serial_monitor_blank: Vec::new(),
                download_rx: None,
                download_status: String::new(), download_progress: None,
-               download_reconnect_port: String::new(),
-               download_reconnect_at: None,
+               download_port_name: String::new(),
+               download_target: download_target0,
+               download_reopen_serial: false,
+               download_reopen: None,
                auto_update: auto_update0,
                extensions: all_extensions(),
                enabled_extensions: enabled_ext0,
@@ -2380,7 +2398,9 @@ impl eframe::App for App {
                     serial_append_chunk(&mut self.serial_log,
                         &mut self.serial_partial,
                         &mut self.serial_rx_pending,
-                        &mut self.serial_skip_lf, &buf[..n]);
+                        &mut self.serial_skip_lf,
+                        &mut self.serial_rx_resync,
+                        &mut self.serial_rx_ansi, &buf[..n]);
                 }
                 Ok(_) => {}
                 Err(e) if serial_read_is_timeout(e.kind()) => {}
@@ -2604,6 +2624,27 @@ impl eframe::App for App {
                             self.serial_baud = baud;
                         }
                     }
+                    // 下载目标同波特率用 egui 原生子菜单，
+                    // 选完立即持久化；界面不加解释文字
+                    let current_target = self.download_target;
+                    let mut chosen_target: Option<DownloadTarget> = None;
+                    ui.menu_button(format!("{} {}",
+                        if en { "Download target" } else { "下载目标" },
+                        current_target.label(en)), |ui| {
+                        for target in [DownloadTarget::MicroPython,
+                                       DownloadTarget::Esp32S3,
+                                       DownloadTarget::ArduinoUno] {
+                            if ui.selectable_label(
+                                current_target == target,
+                                target.label(en)).clicked() {
+                                chosen_target = Some(target);
+                            }
+                        }
+                    });
+                    if let Some(target) = chosen_target {
+                        self.download_target = target;
+                        self.save_all_settings();
+                    }
                     ui.separator();
                     if self.serial_conn.is_some() {
                         ui.label(format!("{} {} @ {}", if en { "Connected" } else { "已连接" }, self.serial_connected_port, self.serial_baud));
@@ -2617,9 +2658,15 @@ impl eframe::App for App {
                         if self.serial_selected.is_empty() {
                             self.serial_msg = "无可用串口，先接设备再刷新".into();
                         } else {
+                            // 监视连接不置位 DTR：置位会触发 ESP 板
+                            // 自动复位，启动阶段非监视波特率的字节
+                            // 变成一串乱码贴在正常日志前面。保持
+                            // 打开前状态，直接显示单片机当前输出；
+                            // 下载复用这条连接，仅无响应时才兜底
+                            // 置位 DTR（download.rs）。
                             match serialport::new(&self.serial_selected, self.serial_baud)
                                 .timeout(std::time::Duration::from_millis(10))
-                                .dtr_on_open(true)
+                                .preserve_dtr_on_open()
                                 .open() {
                                 Ok(conn) => {
                                     self.serial_msg = format!(
@@ -2628,6 +2675,11 @@ impl eframe::App for App {
                                         self.serial_selected.clone();
                                     self.serial_missing_checks = 0;
                                     self.serial_last_check = now;
+                                    self.serial_partial.clear();
+                                    self.serial_rx_pending.clear();
+                                    self.serial_skip_lf = false;
+                                    self.serial_rx_resync = 2048;
+                                    self.serial_rx_ansi = 0;
                                     self.serial_conn = Some(conn);
                                     self.show_serial_monitor = true;
                                     self.serial_monitor_just_opened = true;
@@ -3407,6 +3459,7 @@ impl eframe::App for App {
                         self.serial_partial.clear();
                         self.serial_rx_pending.clear();
                         self.serial_skip_lf = false;
+                        self.serial_rx_ansi = 0;
                     }
                 });
             });
@@ -7138,7 +7191,8 @@ impl App {
                       self.lang_en, self.flyout_width,
                       &self.ai_conversations,
                       self.ai_active_conversation,
-                      self.ai_next_conversation_id);
+                      self.ai_next_conversation_id,
+                      self.download_target);
     }
     /// 导入校验用的已有模块：剔除已导入自定义模块，
     /// 重复导入同 id 视为更新；内置模块撞 id 仍拒绝。

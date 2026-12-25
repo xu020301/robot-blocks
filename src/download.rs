@@ -1,6 +1,8 @@
-//! 通用下载：把积木生成的 MicroPython 程序经串口 raw REPL
-//! 写入开发板 main.py 并重启运行。不是独立烧录软件：不选文件、
-//! 不写固件，只用串口菜单已选的端口/波特率一键下载。
+//! 通用下载：一个「下载」按键按串口菜单选的下载目标分发——
+//! MicroPython 经串口 raw REPL 写入开发板 main.py 并重启
+//! 运行；ESP32-S3/Arduino Uno 走 PlatformIO 后端编译上传
+//! Arduino 程序。不是独立烧录软件：不选文件、不写固件
+//! bin，只用串口菜单已选的端口/波特率一键下载。
 
 use crate::*;
 use std::io::{Read, Write};
@@ -9,8 +11,56 @@ use std::time::{Duration, Instant};
 
 pub(crate) enum DownloadEvent {
     Progress(u8, String),
-    Done(String),
-    Failed(String),
+    // 下载与串口监视共用同一条连接：线程结束把端口原样还回，
+    // 界面直接恢复监视，不关/重开串口。反复关开会翻转
+    // DTR/RTS 控制线，ESP32 类板子被自动复位电路重启，
+    // 启动期非文本字节就拼在应用日志前面显示成一串符号。
+    Done(String, Option<Box<dyn serialport::SerialPort>>, u32),
+    Failed(String, Option<Box<dyn serialport::SerialPort>>, u32),
+}
+
+/// 下载目标（串口菜单里选，持久化 settings.json）：
+/// 默认 MicroPython 保持原有行为；选开发板则走
+/// PlatformIO 后端，下载按钮仍只有一个。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DownloadTarget {
+    MicroPython,
+    Esp32S3,
+    ArduinoUno,
+}
+
+impl DownloadTarget {
+    pub(crate) fn id(&self) -> &'static str {
+        match self {
+            DownloadTarget::MicroPython => "micropython",
+            DownloadTarget::Esp32S3 => "esp32-s3",
+            DownloadTarget::ArduinoUno => "arduino-uno",
+        }
+    }
+    /// settings 里读回：旧 settings 无此字段/坏值都回默认
+    /// MicroPython，不影响老用户
+    pub(crate) fn from_id(id: &str) -> Self {
+        match id {
+            "esp32-s3" => DownloadTarget::Esp32S3,
+            "arduino-uno" => DownloadTarget::ArduinoUno,
+            _ => DownloadTarget::MicroPython,
+        }
+    }
+    pub(crate) fn label(&self, en: bool) -> &'static str {
+        match (self, en) {
+            (DownloadTarget::MicroPython, false) => "MicroPython（通用）",
+            (DownloadTarget::MicroPython, true) => "MicroPython",
+            (DownloadTarget::Esp32S3, _) => "ESP32-S3（PlatformIO）",
+            (DownloadTarget::ArduinoUno, _) => "Arduino Uno（PlatformIO）",
+        }
+    }
+    pub(crate) fn pio_board(&self) -> Option<PioBoard> {
+        match self {
+            DownloadTarget::MicroPython => None,
+            DownloadTarget::Esp32S3 => Some(PioBoard::Esp32S3),
+            DownloadTarget::ArduinoUno => Some(PioBoard::ArduinoUno),
+        }
+    }
 }
 
 fn send_progress(tx: &Sender<DownloadEvent>, percent: u8, text: impl Into<String>) {
@@ -19,12 +69,16 @@ fn send_progress(tx: &Sender<DownloadEvent>, percent: u8, text: impl Into<String
 
 fn open_serial(port: &str, baud: u32)
     -> Result<Box<dyn serialport::SerialPort>, String> {
-    // DTR 打开时置位（与 mpremote/pyserial 一致）：USB CDC 板子
-    // 靠 DTR 判断主机已连接，拉低会收不到 REPL 数据；不要再
-    // 手动拉动 DTR/RTS，ESP32 自动复位电路会被误触发。
+    // 打开时不置位 DTR（保持驱动默认）：加下载前串口监视就是
+    // 这样打开、显示正常；显式 dtr_on_open(true) 会翻转控制线，
+    // ESP32 类板子的自动复位/下载电路被触发，板子重启后
+    // 启动期字节以非文本形式拼在日志前面。少数 USB CDC
+    // MicroPython 板没 DTR 不回 REPL，只在无响应时才兜底置位
+    // （见 should_assert_dtr_fallback），已收到可读日志的
+    // 板子永远不碰控制线。
     serialport::new(port, baud)
         .timeout(Duration::from_millis(100))
-        .dtr_on_open(true)
+        .preserve_dtr_on_open()
         .open()
         .map_err(|e| format!("打开串口 {port} 失败：{e}"))
 }
@@ -206,6 +260,16 @@ pub(crate) fn repl_failure(seen: &[u8], port: &str, baud: u32)
          确认板子已运行 MicroPython 且程序没有占住串口"), false)
 }
 
+/// 是否兜底置位 DTR 再握手一次：只在 115200 下仍无响应/乱码
+/// （retryable）且还没置位过时。已收到可读日志（如 ESP-IDF）
+/// 说明通信正常，置位 DTR 只会触发自动复位电路让板子重启、
+/// 日志前面多一串启动字节，绝不能碰；波特率不对时先换
+/// 115200，也不能先翻控制线。
+pub(crate) fn should_assert_dtr_fallback(baud: u32, retryable: bool,
+                                         already_asserted: bool) -> bool {
+    baud == 115200 && retryable && !already_asserted
+}
+
 // ---------- 通用编码/校验 ----------
 
 pub(crate) fn base64_encode(data: &[u8]) -> String {
@@ -340,17 +404,49 @@ fn enter_raw_repl(port: &mut Box<dyn serialport::SerialPort>,
     }
 }
 
+type DownloadPort = Box<dyn serialport::SerialPort>;
+
+/// 一次下载尝试：无论成败都把串口连接还回（打开失败时为
+/// None），调用方恢复监视时直接复用，不关/重开翻控制线。
 fn download_program_once(port_name: &str, baud: u32, code: &str,
-                         tx: &Sender<DownloadEvent>)
-    -> Result<String, HandshakeError> {
+                         tx: &Sender<DownloadEvent>,
+                         existing: Option<DownloadPort>,
+                         dtr_asserted: &mut bool)
+    -> (Result<String, HandshakeError>, Option<DownloadPort>) {
     send_progress(tx, 3, format!("连接 {port_name} @ {baud}"));
-    let mut port = open_serial(port_name, baud)
-        .map_err(|e| HandshakeError(e, false))?;
+    let mut port = match existing {
+        Some(port) => port,
+        None => match open_serial(port_name, baud) {
+            Ok(port) => port,
+            Err(e) => return (Err(HandshakeError(e, false)), None),
+        },
+    };
+    let _ = port.set_timeout(Duration::from_millis(100));
     let mut reader = ReplReader::new();
-    // 打开串口可能让板子复位，等它启动完再握手；启动日志留档诊断
+    // 收集并丢弃握手前的旧输出（监视已连接时是板端日志尾巴），
+    // 留档供失败诊断；不关开串口，板子不会被控制线重启
     reader.collect_for(&mut port, Duration::from_millis(600), true);
     send_progress(tx, 8, "进入 MicroPython raw REPL");
-    enter_raw_repl(&mut port, &mut reader, port_name, baud)?;
+    if let Err(err) = enter_raw_repl(&mut port, &mut reader,
+                                     port_name, baud) {
+        // 少数 USB CDC MicroPython 板没 DTR 不回 REPL：只在
+        // 115200 仍无响应/乱码时兜底置位再握手一次。已收到
+        // 可读日志（ESP-IDF 等）retryable=false，永不碰 DTR，
+        // 板子不重启、日志显示与加下载前一致。
+        if should_assert_dtr_fallback(baud, err.1, *dtr_asserted)
+            && port.write_data_terminal_ready(true).is_ok() {
+            *dtr_asserted = true;
+            reader = ReplReader::new();
+            reader.collect_for(&mut port,
+                               Duration::from_millis(800), true);
+            if let Err(err2) = enter_raw_repl(
+                &mut port, &mut reader, port_name, baud) {
+                return (Err(err2), Some(port));
+            }
+        } else {
+            return (Err(err), Some(port));
+        }
+    }
     let bytes = code.as_bytes();
     let encoded = base64_encode(bytes);
     let chunks: Vec<&str> = encoded.as_bytes().chunks(512)
@@ -358,82 +454,160 @@ fn download_program_once(port_name: &str, baud: u32, code: &str,
         .collect();
     let total = chunks.len().max(1);
     for (i, chunk) in chunks.iter().enumerate() {
-        let out = raw_repl_exec(
-            &mut port, &mut reader, &raw_repl_write_script(chunk, i > 0))
-            .map_err(|e| HandshakeError(e, false))?;
+        let out = match raw_repl_exec(
+            &mut port, &mut reader, &raw_repl_write_script(chunk, i > 0)) {
+            Ok(out) => out,
+            Err(e) => return (Err(HandshakeError(e, false)), Some(port)),
+        };
         if !out.contains("RB_OK") {
-            return Err(HandshakeError(
-                format!("写入 main.py 第 {} 块未确认", i + 1), false));
+            return (Err(HandshakeError(
+                format!("写入 main.py 第 {} 块未确认", i + 1), false)),
+                Some(port));
         }
         let percent = 10 + ((i + 1) * 75 / total) as u8;
         send_progress(tx, percent,
                       format!("写入 main.py {}/{}", i + 1, total));
     }
     if chunks.is_empty() {
-        raw_repl_exec(&mut port, &mut reader,
-                      &raw_repl_write_script("", false))
-            .map_err(|e| HandshakeError(e, false))?;
+        if let Err(e) = raw_repl_exec(&mut port, &mut reader,
+                                      &raw_repl_write_script("", false)) {
+            return (Err(HandshakeError(e, false)), Some(port));
+        }
     }
     send_progress(tx, 90, "校验 main.py");
-    let verify = raw_repl_exec(&mut port, &mut reader,
+    let verify = match raw_repl_exec(&mut port, &mut reader,
         "import binascii\n\
          _d=open('main.py','rb').read()\n\
-         print(len(_d), binascii.crc32(_d) & 0xffffffff)\n")
-        .map_err(|e| HandshakeError(e, false))?;
+         print(len(_d), binascii.crc32(_d) & 0xffffffff)\n") {
+        Ok(v) => v,
+        Err(e) => return (Err(HandshakeError(e, false)), Some(port)),
+    };
     let nums: Vec<u64> = verify.split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
         .filter_map(|s| s.parse::<u64>().ok())
         .collect();
     if nums.len() < 2 || nums[0] != bytes.len() as u64
         || nums[1] != crc32(bytes) as u64 {
-        return Err(HandshakeError(format!(
+        return (Err(HandshakeError(format!(
             "main.py 校验不一致：板端返回 {}，本地 {} 字节",
-            verify.trim(), bytes.len()), false));
+            verify.trim(), bytes.len()), false)), Some(port));
     }
     send_progress(tx, 96, "重启开发板运行程序");
     let _ = write_all(&mut port, b"\r\x02");
     let _ = reader.read_until(&mut port, b">>>", Duration::from_secs(2));
     let _ = write_all(&mut port, &[0x04]);
     std::thread::sleep(Duration::from_millis(300));
-    Ok(format!("程序已下载到开发板（main.py {} 字节，校验通过）",
-               bytes.len()))
+    (Ok(format!("程序已下载到开发板（main.py {} 字节，校验通过）",
+                bytes.len())), Some(port))
 }
 
+/// 返回（结果，串口连接，最终波特率）：连接还给串口监视复用
 fn download_program(port_name: &str, baud: u32, code: &str,
-                    tx: &Sender<DownloadEvent>) -> Result<String, String> {
-    match download_program_once(port_name, baud, code, tx) {
-        Ok(msg) => Ok(msg),
-        // 选的波特率无响应/乱码时，MicroPython 固定 115200 再试一次
+                    tx: &Sender<DownloadEvent>,
+                    existing: Option<DownloadPort>)
+    -> (Result<String, String>, Option<DownloadPort>, u32) {
+    let mut dtr_asserted = false;
+    let (result, port) = download_program_once(
+        port_name, baud, code, tx, existing, &mut dtr_asserted);
+    match result {
+        Ok(msg) => (Ok(msg), port, baud),
+        // 选的波特率无响应/乱码时，同一条连接改 115200 再试，
+        // 不关开串口翻控制线
         Err(HandshakeError(_, true)) if baud != 115200 => {
             send_progress(tx, 5,
                           format!("{baud} 无响应，改用 115200 重试"));
-            download_program_once(port_name, 115200, code, tx)
-                .map_err(|HandshakeError(msg, _)| msg)
+            let mut port = port;
+            if let Some(p) = &mut port {
+                if let Err(e) = p.set_baud_rate(115200) {
+                    return (Err(format!("切换波特率失败：{e}")),
+                            port, baud);
+                }
+            }
+            let (result, port) = download_program_once(
+                port_name, 115200, code, tx, port, &mut dtr_asserted);
+            (result.map_err(|HandshakeError(msg, _)| msg), port, 115200)
         }
-        Err(HandshakeError(msg, _)) => Err(msg),
+        Err(HandshakeError(msg, _)) => (Err(msg), port, baud),
     }
 }
 
 impl App {
     pub(crate) fn start_download(&mut self) {
         if self.download_rx.is_some() { return; }
+        // 上次下载后还在重试重连监视时又点下载：取消重连
+        // 直接下，不让用户干等重试队列走完（端口真被占
+        // 下载本身会真报错）
+        self.download_reopen = None;
         if self.canvas.is_empty() {
             self.download_status = "画布上还没有积木".into();
             self.output.push("错误：画布上还没有积木，先拖一块进来再下载".to_string().into());
             return;
         }
-        let Some(port) = self.download_port() else { return };
-        let code = match self.micropython_download_code() {
-            Ok(code) => code,
-            Err(e) => {
-                self.download_status = e.clone();
-                self.output.push(format!("错误：{e}").into());
-                return;
-            }
+        // 按下载目标分发：MicroPython 走原 raw REPL 路；
+        // PlatformIO 目标先生成 Arduino 代码，不支持积木
+        // 在这里真报错点名、不启动线程、不碰串口
+        let board = self.download_target.pio_board();
+        // MicroPython 保持原顺序（先端口后代码）；PlatformIO
+        // 先生成代码报错点名，再选端口
+        let mut port = String::new();
+        if board.is_none() {
+            let Some(p) = self.download_port() else { return };
+            port = p;
+        }
+        let code = match board {
+            Some(board) => match arduino_code_for(&self.canvas, board) {
+                Ok(code) => code,
+                Err(e) => {
+                    self.download_status =
+                        e.lines().next().unwrap_or(&e).to_string();
+                    self.output.push(format!("错误：{e}").into());
+                    return;
+                }
+            },
+            None => match self.micropython_download_code() {
+                Ok(code) => code,
+                Err(e) => {
+                    self.download_status = e.clone();
+                    self.output.push(format!("错误：{e}").into());
+                    return;
+                }
+            },
         };
-        // 下载并入串口：直接用串口菜单选定的波特率，不另设参数
+        if board.is_some() {
+            let Some(p) = self.download_port() else { return };
+            port = p;
+        }
+        // 下载并入串口：直接用串口菜单选定的波特率，不另设参数。
         let baud = self.serial_baud;
-        self.prepare_download_port(&port);
+        // MicroPython 已连接时把监视的同一条连接交给下载线程、
+        // 结束再还回，全程不关/重开串口——关开会翻转 DTR/RTS，
+        // ESP32 类板子被自动复位，启动字节拼在日志前面显示成
+        // 一串符号。PlatformIO 相反：pio 要独占端口编译上传，
+        // 必须释放监视连接，下载结束再重开监视（见
+        // schedule_serial_reopen，成功开 resync 过滤
+        // 板子重启的启动字节）。
+        let existing = if board.is_none()
+            && self.serial_connected_port == port {
+            self.serial_conn.take()
+        } else { None };
+        if board.is_some() {
+            // 释放串口给 pio：连接直接关掉，端口名留作状态显示
+            self.serial_conn = None;
+            self.serial_connected_port = port.clone();
+            self.serial_msg = "下载中，串口已释放给 PlatformIO".into();
+        } else if existing.is_some() {
+            self.serial_msg = "下载中，串口监视已暂停".into();
+        }
+        self.download_reopen_serial = board.is_some();
+        // 下载期间板端输出被握手层/pio 消费，旧半行不能再拼到
+        // 恢复监视后的第一行前面
+        self.serial_partial.clear();
+        self.serial_rx_pending.clear();
+        self.serial_skip_lf = false;
+        self.serial_rx_resync = 0;
+        self.serial_rx_ansi = 0;
+        self.serial_selected = port.clone();
+        self.download_port_name = port.clone();
         let (tx, rx) = std::sync::mpsc::channel::<DownloadEvent>();
         self.download_rx = Some(rx);
         self.download_progress = Some(0);
@@ -441,13 +615,26 @@ impl App {
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(
                 std::panic::AssertUnwindSafe(|| {
-                    download_program(&port, baud, &code, &tx)
+                    match board {
+                        Some(board) => platformio_upload(
+                            board, &code, &port, &tx)
+                            .map(|msg| (msg, None, baud))
+                            .map_err(|e| (e, None, baud)),
+                        None => {
+                            let (result, conn, baud) = download_program(
+                                &port, baud, &code, &tx, existing);
+                            result.map(|msg| (msg, conn, baud))
+                                .map_err(|e| (e, conn, baud))
+                        }
+                    }
                 }));
             let _ = tx.send(match result {
-                Ok(Ok(msg)) => DownloadEvent::Done(msg),
-                Ok(Err(e)) => DownloadEvent::Failed(e),
+                Ok(Ok((msg, conn, baud))) =>
+                    DownloadEvent::Done(msg, conn, baud),
+                Ok(Err((e, conn, baud))) =>
+                    DownloadEvent::Failed(e, conn, baud),
                 Err(_) => DownloadEvent::Failed(
-                    "下载线程异常结束，请重试".into()),
+                    "下载线程异常结束，请重试".into(), None, baud),
             });
         });
     }
@@ -472,106 +659,181 @@ impl App {
         Some(self.serial_selected.clone())
     }
 
-    fn prepare_download_port(&mut self, port: &str) {
-        // 下载线程独占串口：先断开监视连接，完成后自动重连看输出
-        if self.serial_conn.is_some() {
-            self.serial_conn = None;
-            self.serial_msg = "下载中，串口监视已暂停".into();
+    /// 下载结束把同一条连接还给串口监视：不重开端口、不翻
+    /// 控制线，板端日志接着直接显示。resync 只在下载成功
+    /// （板子软重启跑新程序）时开启，滤掉重启启动字节；
+    /// 失败时板子没重启，日志一字不滤、直接显示。
+    fn restore_download_conn(&mut self,
+                             conn: Option<DownloadPort>,
+                             baud: u32, now: f64, resync: bool) {
+        self.show_serial_monitor = true;
+        self.serial_monitor_just_opened = true;
+        match conn {
+            Some(mut conn) => {
+                let _ = conn.set_timeout(Duration::from_millis(10));
+                self.serial_baud = baud;
+                self.serial_selected = self.download_port_name.clone();
+                self.serial_connected_port =
+                    self.download_port_name.clone();
+                self.serial_missing_checks = 0;
+                self.serial_last_check = now;
+                self.serial_partial.clear();
+                self.serial_rx_pending.clear();
+                self.serial_skip_lf = false;
+                self.serial_rx_resync = if resync { 2048 } else { 0 };
+                self.serial_rx_ansi = 0;
+                self.serial_conn = Some(conn);
+                self.serial_msg = format!(
+                    "已连接 {} @ {}", self.download_port_name, baud);
+            }
+            None => {
+                self.serial_msg = "串口未连接".into();
+            }
         }
-        self.serial_selected = port.to_string();
-        self.download_reconnect_port = port.to_string();
-        self.download_reconnect_at = None;
     }
 
-    pub(crate) fn poll_download(&mut self, ctx: &egui::Context, now: f64) {
-        if self.download_rx.is_some() {
-            let mut events = Vec::new();
-            let mut disconnected = false;
-            if let Some(rx) = &self.download_rx {
-                loop {
-                    match rx.try_recv() {
-                        Ok(ev) => events.push(ev),
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            for ev in events {
-                match ev {
-                    DownloadEvent::Progress(percent, text) => {
-                        self.download_progress = Some(percent);
-                        self.download_status = text;
-                    }
-                    DownloadEvent::Done(msg) => {
-                        self.download_rx = None;
-                        self.download_progress = Some(100);
-                        self.download_status = msg.clone();
-                        self.output.push(msg.into());
-                        self.download_reconnect_at = Some(now + 0.8);
-                        self.show_serial_monitor = true;
-                        self.serial_monitor_just_opened = true;
-                    }
-                    DownloadEvent::Failed(err) => {
-                        self.download_rx = None;
-                        self.download_progress = None;
-                        self.download_status = err.clone();
-                        self.output.push(format!("错误：{err}").into());
-                        // 失败也重连监视：板端日志要能继续看，
-                        // 不能停在「下载中已暂停」的假状态
-                        self.download_reconnect_at = Some(now + 0.8);
-                        self.show_serial_monitor = true;
-                        self.serial_monitor_just_opened = true;
-                    }
-                }
-            }
-            if disconnected && self.download_rx.is_some() {
-                self.download_rx = None;
-                self.download_progress = None;
-                self.download_status = "下载已中断，请重试".into();
-                self.output.push("错误：下载已中断，请重试".to_string().into());
-                self.download_reconnect_at = Some(now + 0.8);
+    /// PlatformIO 下载结束重开串口监视：pio 独占端口期间
+    /// 监视连接已释放，结束（成功/失败/中断）后以原波特率
+    /// 重开。成功时板子刚被 pio 重启跑新程序，开 resync
+    /// 过滤启动字节；失败时板子没重启，不滤、直接显示，
+    /// 与 MicroPython restore 逻辑对齐。ESP32-S3 原生 USB
+    /// 重启后 COM 口会消失再出现，立即重开常失败，所以
+    /// 失败进重试队列（每 0.5 秒一次、最多约 10 秒），
+    /// 界面不阻塞；重试期间状态文字明说正在重新连接，
+    /// 不停在假的「已连接」。
+    fn schedule_serial_reopen(&mut self, baud: u32, now: f64,
+                              resync: bool) {
+        self.show_serial_monitor = true;
+        self.serial_monitor_just_opened = true;
+        self.download_reopen = Some((baud, resync, 0, now));
+        self.poll_serial_reopen(now);
+    }
+
+    fn poll_serial_reopen(&mut self, now: f64) {
+        let Some((baud, resync, attempts, next_time)) =
+            self.download_reopen else { return };
+        if self.serial_conn.is_some() {
+            // 用户已手动连接，不再抢端口
+            self.download_reopen = None;
+            return;
+        }
+        if now < next_time {
+            return;
+        }
+        let port = self.download_port_name.clone();
+        match serialport::new(&port, baud)
+            .timeout(Duration::from_millis(10))
+            .preserve_dtr_on_open()
+            .open() {
+            Ok(conn) => {
+                self.download_reopen = None;
+                self.serial_baud = baud;
+                self.serial_selected = port.clone();
+                self.serial_connected_port = port.clone();
+                self.serial_missing_checks = 0;
+                self.serial_last_check = now;
+                self.serial_partial.clear();
+                self.serial_rx_pending.clear();
+                self.serial_skip_lf = false;
+                self.serial_rx_resync = if resync { 2048 } else { 0 };
+                self.serial_rx_ansi = 0;
+                self.serial_conn = Some(conn);
+                self.serial_msg = format!("已连接 {port} @ {baud}");
                 self.show_serial_monitor = true;
                 self.serial_monitor_just_opened = true;
             }
-            if self.download_rx.is_some() {
+            Err(_) if attempts < 20 => {
+                self.serial_msg =
+                    "下载结束，正在重新连接串口…".into();
+                self.download_reopen =
+                    Some((baud, resync, attempts + 1, now + 0.5));
+            }
+            Err(e) => {
+                self.download_reopen = None;
+                self.serial_msg = format!(
+                    "串口未连接（下载后重连 {port} 失败：{e}，在串口菜单里手动连接）");
+                self.show_serial_monitor = true;
+                self.serial_monitor_just_opened = true;
+            }
+        }
+    }
+
+    pub(crate) fn poll_download(&mut self, ctx: &egui::Context, now: f64) {
+        // 重连重试不依赖下载通道，下载结束后每帧推进
+        if self.download_reopen.is_some() {
+            self.poll_serial_reopen(now);
+            if self.download_reopen.is_some() {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
-        // 下载后自动重连串口监视：开发板重启后端口可能晚几秒回来
-        if let Some(at) = self.download_reconnect_at {
-            if now >= at && self.serial_conn.is_none()
-                && self.download_rx.is_none() {
-                match serialport::new(&self.download_reconnect_port, self.serial_baud)
-                    .timeout(Duration::from_millis(10))
-                    .dtr_on_open(true).open() {
-                    Ok(conn) => {
-                        self.serial_selected =
-                            self.download_reconnect_port.clone();
-                        self.serial_connected_port =
-                            self.download_reconnect_port.clone();
-                        self.serial_missing_checks = 0;
-                        self.serial_last_check = now;
-                        self.serial_conn = Some(conn);
-                        self.serial_msg = format!(
-                            "已连接 {} @ {}",
-                            self.download_reconnect_port, self.serial_baud);
-                        self.download_reconnect_at = None;
-                    }
-                    Err(e) => {
-                        if now < at + 5.0 {
-                            self.download_reconnect_at = Some(now + 0.5);
-                        } else {
-                            self.serial_msg = format!(
-                                "串口监视重连失败：{e}");
-                            self.download_reconnect_at = None;
-                        }
+        if self.download_rx.is_none() { return; }
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.download_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
                     }
                 }
-                ctx.request_repaint_after(Duration::from_millis(200));
             }
+        }
+        for ev in events {
+            match ev {
+                DownloadEvent::Progress(percent, text) => {
+                    self.download_progress = Some(percent);
+                    self.download_status = text;
+                }
+                DownloadEvent::Done(msg, conn, baud) => {
+                    self.download_rx = None;
+                    self.download_progress = Some(100);
+                    self.download_status = msg.clone();
+                    self.output.push(msg.into());
+                    if self.download_reopen_serial {
+                        self.download_reopen_serial = false;
+                        self.schedule_serial_reopen(baud, now, true);
+                    } else {
+                        self.restore_download_conn(conn, baud, now, true);
+                    }
+                }
+                DownloadEvent::Failed(err, conn, baud) => {
+                    self.download_rx = None;
+                    self.download_progress = None;
+                    // 状态行只显示首行短报错，完整错误（含 pio
+                    // 最后若干行）进输出区
+                    self.download_status =
+                        err.lines().next().unwrap_or(&err).to_string();
+                    self.output.push(format!("错误：{err}").into());
+                    if self.download_reopen_serial {
+                        self.download_reopen_serial = false;
+                        self.schedule_serial_reopen(baud, now, false);
+                    } else {
+                        // 失败也把连接还给监视：板端日志继续直接看，
+                        // 不能停在「下载中已暂停」的假状态
+                        self.restore_download_conn(conn, baud, now, false);
+                    }
+                }
+            }
+        }
+        if disconnected && self.download_rx.is_some() {
+            self.download_rx = None;
+            self.download_progress = None;
+            self.download_status = "下载已中断，请重试".into();
+            self.output.push("错误：下载已中断，请重试".to_string().into());
+            if self.download_reopen_serial {
+                self.download_reopen_serial = false;
+                self.schedule_serial_reopen(self.serial_baud, now, false);
+            } else {
+                self.serial_msg = "串口未连接".into();
+                self.show_serial_monitor = true;
+                self.serial_monitor_just_opened = true;
+            }
+        }
+        if self.download_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 }

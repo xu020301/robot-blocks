@@ -622,32 +622,87 @@
         // 一行拆两包不提前断行；半行显示在整段文本末尾可复制
         let (mut log, mut partial, mut pending, mut skip) =
             (Vec::new(), String::new(), Vec::new(), false);
+        let (mut resync, mut ansi) = (0u16, 0u8);
         serial_append_chunk(&mut log, &mut partial, &mut pending,
-                            &mut skip, b"temp=2");
+                            &mut skip, &mut resync, &mut ansi, b"temp=2");
         assert!(log.is_empty());
         assert_eq!(serial_log_text(&log, &partial), "temp=2");
         serial_append_chunk(&mut log, &mut partial, &mut pending,
-                            &mut skip, b"5.5\r\n\r\nnext\n");
+                            &mut skip, &mut resync, &mut ansi, b"5.5\r\n\r\nnext\n");
         // \r\n 只换一次行，中间空行保留
         assert_eq!(log, vec!["temp=25.5", "", "next"]);
         assert_eq!(serial_log_text(&log, &partial),
                    "temp=25.5\n\nnext");
         // \r 与 \n 分属两包也不多空行；单独 \r 也换行
         serial_append_chunk(&mut log, &mut partial, &mut pending,
-                            &mut skip, b"a\r");
+                            &mut skip, &mut resync, &mut ansi, b"a\r");
         serial_append_chunk(&mut log, &mut partial, &mut pending,
-                            &mut skip, b"\nb\rc\n");
+                            &mut skip, &mut resync, &mut ansi, b"\nb\rc\n");
         assert_eq!(&log[3..], ["a", "b", "c"]);
         // 多字节中文跨包截断不乱码
         let zh = "温度".as_bytes();
         serial_append_chunk(&mut log, &mut partial, &mut pending,
-                            &mut skip, &zh[..2]);
+                            &mut skip, &mut resync, &mut ansi, &zh[..2]);
         serial_append_chunk(&mut log, &mut partial, &mut pending,
-                            &mut skip, &zh[2..]);
+                            &mut skip, &mut resync, &mut ansi, &zh[2..]);
         assert_eq!(partial, "温度");
         serial_append_chunk(&mut log, &mut partial, &mut pending,
-                            &mut skip, b"\n");
+                            &mut skip, &mut resync, &mut ansi, b"\n");
         assert_eq!(log.last().unwrap(), "温度");
+    }
+
+
+    #[test]
+    fn serial_monitor_boot_garble_resync() {
+        // 连接/重连后启动乱码（非法/控制字节夹可打印碎片）
+        // 紧贴第一行正常日志：整段丢弃，日志直接显示
+        let (mut log, mut partial, mut pending, mut skip) =
+            (Vec::new(), String::new(), Vec::new(), false);
+        let (mut resync, mut ansi) = (2048u16, 0u8);
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, &mut resync, &mut ansi,
+                            b"\xff\xfe}}\x01\x80\"#=\x02?.-\xffBn#\xff\xfe\
+                              I (5369) wifi: Wait");
+        assert_eq!(resync, 0);
+        assert!(log.is_empty());
+        assert_eq!(partial, "I (5369) wifi: Wait");
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, &mut resync, &mut ansi,
+                            b" for next scan\r\n\
+                              I (7779) wifi: Wait for next scan\r\n");
+        assert_eq!(log, vec![
+            "I (5369) wifi: Wait for next scan",
+            "I (7779) wifi: Wait for next scan"]);
+        // 干净短行分两包到达不被当乱码丢掉
+        let (mut log, mut partial, mut pending, mut skip) =
+            (Vec::new(), String::new(), Vec::new(), false);
+        let (mut resync, mut ansi) = (2048u16, 0u8);
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, &mut resync, &mut ansi,
+                            b"temp=2");
+        assert!(log.is_empty() && partial.is_empty());
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, &mut resync, &mut ansi,
+                            b"5.5\r\n");
+        assert_eq!(log, vec!["temp=25.5"]);
+        // 同步后 ANSI 颜色码/控制/非法字节不进日志，中文保留；
+        // ANSI 序列拆在两包之间也不漏出参数碎片
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, &mut resync, &mut ansi,
+                            "\x1b[32m温度=25\x1b[0m\x00\xff\r\n".as_bytes());
+        assert_eq!(log.last().unwrap(), "温度=25");
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, &mut resync, &mut ansi,
+                            b"\x1b[3");
+        serial_append_chunk(&mut log, &mut partial, &mut pending,
+                            &mut skip, &mut resync, &mut ansi,
+                            b"1mOK\r\n");
+        assert_eq!(log.last().unwrap(), "OK");
+        // 同步判定：干净行首/日志行/提示符可定位，纯乱码不可
+        assert_eq!(serial_sync_start(b"hello board\r\n"), Some(0));
+        assert_eq!(serial_sync_start(b"\xff\xfeI (1) a: b\r\n"),
+                   Some(2));
+        assert_eq!(serial_sync_start(b"\xff\xfe\x01\x02"), None);
     }
 
     #[test]
@@ -3315,5 +3370,205 @@
         // ESP32 跑 MicroPython 的 ROM 启动日志不算 ESP-IDF
         assert!(!is_esp_idf_log(
             "ESP-ROM:esp32s3-20210327\r\nrst:0x1 (POWERON),boot:0x8\r\n"));
+        // DTR 只在 115200 无响应/乱码时兜底置位：已收到可读
+        // 日志（ESP-IDF，retryable=false）永不碰控制线，板子
+        // 不重启、日志直接显示；波特率不对先换 115200
+        assert!(should_assert_dtr_fallback(115200, true, false));
+        assert!(!should_assert_dtr_fallback(115200, false, false));
+        assert!(!should_assert_dtr_fallback(9600, true, false));
+        assert!(!should_assert_dtr_fallback(115200, true, true));
     }
-}
+
+    fn chain_blocks(mut blocks: Vec<Block>) -> Block {
+        let mut head = blocks.remove(0);
+        if !blocks.is_empty() {
+            head.next = Some(Box::new(chain_blocks(blocks)));
+        }
+        head
+    }
+
+    #[test]
+    fn platformio_ini_both_boards() {
+        assert_eq!(platformio_ini(PioBoard::Esp32S3),
+            "[env:esp32-s3]\nplatform = espressif32\nboard = esp32-s3-devkitc-1\nframework = arduino\nmonitor_speed = 115200\n");
+        assert_eq!(platformio_ini(PioBoard::ArduinoUno),
+            "[env:arduino-uno]\nplatform = atmelavr\nboard = uno\nframework = arduino\nmonitor_speed = 115200\n");
+    }
+
+    #[test]
+    fn download_target_settings_roundtrip() {
+        for target in [DownloadTarget::MicroPython,
+                       DownloadTarget::Esp32S3,
+                       DownloadTarget::ArduinoUno] {
+            assert_eq!(DownloadTarget::from_id(target.id()), target);
+        }
+        // 旧 settings 无字段/坏值回默认 MicroPython
+        assert_eq!(DownloadTarget::from_id(""),
+                   DownloadTarget::MicroPython);
+        assert_eq!(DownloadTarget::from_id("unknown"),
+                   DownloadTarget::MicroPython);
+        assert_eq!(DownloadTarget::MicroPython.pio_board(), None);
+        assert_eq!(DownloadTarget::Esp32S3.pio_board(),
+                   Some(PioBoard::Esp32S3));
+        assert!(DownloadTarget::ArduinoUno.label(false)
+            .contains("PlatformIO"));
+    }
+
+    #[test]
+    fn arduino_blink_code() {
+        let mut repeat = Block::new("repeat", "重复执行",
+                                    [94, 92, 230], "10");
+        repeat.body = Some(Box::new(chain_blocks(vec![
+            Block::hw("hw_digital_write", "引脚", [10, 132, 255],
+                      "D13", "高电平"),
+            Block::new("hw_delay_ms", "延时", [10, 132, 255], "500"),
+            Block::hw("hw_digital_write", "引脚", [10, 132, 255],
+                      "D13", "低电平"),
+            Block::new("hw_delay_ms", "延时", [10, 132, 255], "500"),
+        ])));
+        let canvas = vec![chain_blocks(vec![
+            Block::new("program_start", "程序开始", [255, 191, 0], ""),
+            Block::hw("hw_pin_mode", "将引脚", [10, 132, 255],
+                      "D13", "输出"),
+            repeat,
+        ])];
+        let code = arduino_code_for(&canvas, PioBoard::ArduinoUno)
+            .unwrap();
+        assert!(code.contains("#include <Arduino.h>"), "{code}");
+        assert!(code.contains("void setup() {"), "{code}");
+        assert!(code.contains("  Serial.begin(115200);"), "{code}");
+        assert!(code.contains("  pinMode(13, OUTPUT);"), "{code}");
+        assert!(code.contains(
+            "for (long rb_i_1 = 0, rb_n_1 = (long)(10); rb_i_1 < rb_n_1; rb_i_1++) {"),
+            "{code}");
+        assert!(code.contains("digitalWrite(13, HIGH);"), "{code}");
+        assert!(code.contains("digitalWrite(13, LOW);"), "{code}");
+        assert!(code.contains(
+            "delay((unsigned long)max(0.0, (double)(500)));"), "{code}");
+        assert!(code.contains("void loop() {}"), "{code}");
+        // ESP32-S3 同一程序同样生成
+        let code = arduino_code_for(&canvas, PioBoard::Esp32S3)
+            .unwrap();
+        assert!(code.contains("pinMode(13, OUTPUT);"), "{code}");
+    }
+
+    #[test]
+    fn arduino_if_var_print_and_chinese_var() {
+        let mut if_b = Block::new("if", "如果", [255, 159, 10], "A < 5");
+        if_b.body = Some(Box::new(
+            Block::new("text_print", "输出", [255, 159, 10], "A")));
+        let canvas = vec![chain_blocks(vec![
+            Block::var_block("var_set", "设 A 为".into(),
+                             [255, 55, 95], "0", "A"),
+            if_b,
+            Block::var_block("var_change", "A 增加".into(),
+                             [255, 55, 95], "1", "A"),
+        ])];
+        let code = arduino_code_for(&canvas, PioBoard::ArduinoUno)
+            .unwrap();
+        assert!(code.contains("double A = 0;"), "{code}");
+        assert!(code.contains("  A = 0;"), "{code}");
+        assert!(code.contains("  if (A < 5) {"), "{code}");
+        assert!(code.contains("    Serial.println(A);"), "{code}");
+        assert!(code.contains("  A += 1;"), "{code}");
+        // 中文变量名映射 rb_var_N，声明处注释原名
+        let mut print = Block::new("text_print", "输出",
+                                   [255, 159, 10], "");
+        print.input = Some(Box::new(Block::var_block(
+            "var_get", "变量 速度".into(), [255, 55, 95], "", "速度")));
+        let canvas = vec![chain_blocks(vec![
+            Block::var_block("var_set", "设 速度 为".into(),
+                             [255, 55, 95], "10", "速度"),
+            print,
+        ])];
+        let code = arduino_code_for(&canvas, PioBoard::Esp32S3)
+            .unwrap();
+        assert!(code.contains("double rb_var_1 = 0; // 速度"), "{code}");
+        assert!(code.contains("  rb_var_1 = 10;"), "{code}");
+        assert!(code.contains("  Serial.println(rb_var_1);"), "{code}");
+    }
+
+    #[test]
+    fn arduino_module_function() {
+        let mut def = Block::var_block("module_def", "定义 加倍".into(),
+                                       [0, 168, 150], "x", "加倍");
+        def.body = Some(Box::new(
+            Block::new("return", "返回", [255, 159, 10], "x * 2")));
+        let mut set_a = Block::var_block("var_set", "设 A 为".into(),
+                                         [255, 55, 95], "", "A");
+        let mut call = Block::var_block(
+            "module_call_expr", "调用 加倍".into(), [0, 168, 150],
+            "", "加倍");
+        call.left_text = "21".into();
+        set_a.input = Some(Box::new(call));
+        let code = arduino_code_for(&[def, set_a], PioBoard::ArduinoUno)
+            .unwrap();
+        assert!(code.contains("double rb_func_1(double x) {"), "{code}");
+        assert!(code.contains("  return x * 2;"), "{code}");
+        assert!(code.contains("  A = rb_func_1(21);"), "{code}");
+    }
+
+    #[test]
+    fn arduino_unsupported_blocks_named_all() {
+        let mut set_a = Block::var_block("var_set", "设 A 为".into(),
+                                         [255, 55, 95], "", "A");
+        set_a.input = Some(Box::new(
+            Block::new("list_create", "列表", [175, 82, 222], "1, 2")));
+        let mut print = Block::new("text_print", "输出",
+                                   [255, 159, 10], "");
+        print.input = Some(Box::new(
+            Block::new("input", "输入", [175, 82, 222], "")));
+        let car = Block::new("ext_car_forward", "小车前进 速度",
+                             [231, 76, 60], "50");
+        let canvas = vec![chain_blocks(vec![set_a, print, car])];
+        let err = arduino_code_for(&canvas, PioBoard::Esp32S3)
+            .unwrap_err();
+        // 全部不支持项一次性点名，不只报第一个
+        assert!(err.contains("list_create"), "{err}");
+        assert!(err.contains("(input)"), "{err}");
+        assert!(err.contains("ext_car_forward"), "{err}");
+        // 空参数真报错，不生成 None
+        let canvas = vec![Block::new("text_print", "输出",
+                                     [255, 159, 10], "")];
+        let err = arduino_code_for(&canvas, PioBoard::ArduinoUno)
+            .unwrap_err();
+        assert!(err.contains("为空"), "{err}");
+    }
+
+    #[test]
+    fn arduino_uno_limits_named_esp32_ok() {
+        let canvas = vec![chain_blocks(vec![
+            Block::hw("hw_pin_mode", "将引脚", [10, 132, 255],
+                      "D13", "下拉输入"),
+            Block::hw("hw_pwm_frequency", "引脚", [10, 132, 255],
+                      "D9", "490"),
+            Block::hw("hw_serial_init", "串口", [10, 132, 255],
+                      "1", "115200"),
+        ])];
+        let err = arduino_code_for(&canvas, PioBoard::ArduinoUno)
+            .unwrap_err();
+        assert!(err.contains("不支持下拉输入"), "{err}");
+        assert!(err.contains("不支持 PWM 频率"), "{err}");
+        assert!(err.contains("没有串口 1"), "{err}");
+        let code = arduino_code_for(&canvas, PioBoard::Esp32S3)
+            .unwrap();
+        assert!(code.contains("pinMode(13, INPUT_PULLDOWN);"), "{code}");
+        assert!(code.contains(
+            "analogWriteFrequency(9, (uint32_t)(490));"), "{code}");
+        assert!(code.contains("Serial1.begin(115200);"), "{code}");
+        // Uno 中断只有 D2/D3
+        let canvas = vec![Block::hw(
+            "hw_interrupt_enable", "引脚", [10, 132, 255],
+            "D13", "上升沿")];
+        let err = arduino_code_for(&canvas, PioBoard::ArduinoUno)
+            .unwrap_err();
+        assert!(err.contains("只有 D2/D3"), "{err}");
+        let canvas = vec![Block::hw(
+            "hw_interrupt_enable", "引脚", [10, 132, 255],
+            "D2", "上升沿")];
+        let code = arduino_code_for(&canvas, PioBoard::ArduinoUno)
+            .unwrap();
+        assert!(code.contains(
+            "attachInterrupt(digitalPinToInterrupt(2), rb_isr_2, RISING);"),
+            "{code}");
+    }
