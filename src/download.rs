@@ -623,8 +623,12 @@ impl App {
                         None => {
                             let (result, conn, baud) = download_program(
                                 &port, baud, &code, &tx, existing);
-                            result.map(|msg| (msg, conn, baud))
-                                .map_err(|e| (e, conn, baud))
+                            // conn 非 Copy，map/map_err 两闭包
+                            // 都捕获会 moved value，用 match 分流
+                            match result {
+                                Ok(msg) => Ok((msg, conn, baud)),
+                                Err(e) => Err((e, conn, baud)),
+                            }
                         }
                     }
                 }));

@@ -14,16 +14,160 @@ pub(crate) fn serial_read_is_timeout(kind: std::io::ErrorKind) -> bool {
         | std::io::ErrorKind::Interrupted)
 }
 
+/// 一个可直接显示的文本字符的字节数：ASCII 可打印/制表符，
+/// 或完整 UTF-8 非控制字符。控制字节、非法字节、被截断的
+/// 多字节尾巴都返回 None。
+fn serial_clean_char_len(bytes: &[u8], i: usize) -> Option<usize> {
+    let b = bytes[i];
+    if b == b'\t' || (0x20..=0x7e).contains(&b) {
+        return Some(1);
+    }
+    if b < 0x80 {
+        return None;
+    }
+    let rest = &bytes[i..];
+    let valid = match std::str::from_utf8(rest) {
+        Ok(t) => t.len(),
+        Err(e) => e.valid_up_to(),
+    };
+    if valid == 0 {
+        return None;
+    }
+    let ch = std::str::from_utf8(&rest[..valid]).ok()?
+        .chars().next()?;
+    if ch.is_control() || ch == '\u{fffd}' {
+        None
+    } else {
+        Some(ch.len_utf8())
+    }
+}
+
+/// 从 start 起连续可显示文本的 (字符数, 结束下标)，遇换行停。
+fn serial_clean_run(bytes: &[u8], start: usize) -> (usize, usize) {
+    let mut chars = 0;
+    let mut end = start;
+    while end < bytes.len() && !matches!(bytes[end], b'\r' | b'\n') {
+        let Some(n) = serial_clean_char_len(bytes, end) else { break };
+        chars += 1;
+        end += n;
+    }
+    (chars, end)
+}
+
+/// ESP-IDF 日志行开头，如 `I (5369) wifi: ...`。
+fn serial_is_esp_log_start(bytes: &[u8], start: usize) -> bool {
+    if start + 4 > bytes.len()
+        || !matches!(bytes[start], b'I' | b'W' | b'E' | b'D' | b'V')
+        || bytes[start + 1] != b' ' || bytes[start + 2] != b'(' {
+        return false;
+    }
+    let mut i = start + 3;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > start + 3 && i + 1 < bytes.len()
+        && bytes[i] == b')' && bytes[i + 1] == b' '
+}
+
+fn serial_consider_sync(best: &mut Option<usize>, pos: usize) {
+    *best = Some(best.map_or(pos, |b| b.min(pos)));
+}
+
+/// 连接/重连后找第一段可信文本的起点。此前连接时置位 DTR
+/// 会触发 ESP 板自动复位，ROM/启动阶段以非监视波特率输出的
+/// 字节被原样解码成一串乱码，紧贴在第一行正常日志前面
+/// （如 `��}}�...I (5369) wifi: ...`）。现先重同步：整行
+/// 干净、足够长的干净文本段、ESP 日志行或 MicroPython
+/// 提示符出现处才开始显示，之前的启动乱码整段丢弃；
+/// 正常日志本身一字不改、直接显示。
+pub(crate) fn serial_sync_start(bytes: &[u8]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    // 行首候选：整行干净（短行如 temp=25.5 也算），
+    // 或行首已有足够长的干净文本（还没等到换行）
+    let mut start = 0;
+    while start < bytes.len() {
+        let line_end = bytes[start..].iter()
+            .position(|b| *b == b'\n')
+            .map(|p| start + p).unwrap_or(bytes.len());
+        let (chars, end) = serial_clean_run(bytes, start);
+        if chars > 0 && (chars >= 12
+            || (line_end < bytes.len()
+                && (end == line_end
+                    || (end + 1 == line_end
+                        && bytes[end] == b'\r')))) {
+            serial_consider_sync(&mut best, start);
+        }
+        if line_end >= bytes.len() {
+            break;
+        }
+        start = line_end + 1;
+    }
+    // 乱码与正常日志同行（中间没有换行）时，认日志行开头
+    for i in 0..bytes.len() {
+        if serial_is_esp_log_start(bytes, i) {
+            serial_consider_sync(&mut best, i);
+            break;
+        }
+    }
+    for pat in [&b">>>"[..], b"MicroPython", b"raw REPL"] {
+        if bytes.len() >= pat.len() {
+            if let Some(pos) = bytes.windows(pat.len())
+                .position(|w| w == pat) {
+                serial_consider_sync(&mut best, pos);
+            }
+        }
+    }
+    // 通用兜底：第一段足够长的干净文本（乱码里的可打印
+    // 碎片都很短，被非法/控制字节打断，凑不满）
+    for i in 0..bytes.len() {
+        let run_start = i == 0
+            || serial_clean_char_len(bytes, i - 1).is_none()
+            || matches!(bytes[i - 1], b'\r' | b'\n');
+        if run_start && serial_clean_run(bytes, i).0 >= 16 {
+            serial_consider_sync(&mut best, i);
+            break;
+        }
+    }
+    best
+}
+
 /// 把一包串口字节并入日志：此前每包直接 lines()，一行被拆到
 /// 两包就断成两行、空行被丢、\r\n 跨包多出空行、多字节中文
 /// 被截断成乱码。现半行留在 partial 等换行才入日志，空行保留，
 /// \r / \n / \r\n 都只算一次换行，截断的 UTF-8 尾巴留到下一包。
+/// resync 为连接/重连后待丢弃的启动乱码预算（字节数，0 表示
+/// 已同步）：同步前只保留尾部等可信文本出现，预算耗尽仍无
+/// 可信文本（多半波特率真不对）则恢复显示便于诊断。
+/// ansi 为跨包 ANSI 转义状态（0 正常/1 ESC/2 CSI/3 OSC/
+/// 4 OSC 内 ESC），颜色码不进日志。非文本字节与控制字符
+/// 直接丢弃，不再显示成 � 或方框。
 pub(crate) fn serial_append_chunk(log: &mut Vec<String>, partial: &mut String,
                        pending: &mut Vec<u8>, skip_lf: &mut bool,
+                       resync: &mut u16, ansi: &mut u8,
                        bytes: &[u8]) {
     pending.extend_from_slice(bytes);
+    if *resync > 0 {
+        if let Some(pos) = serial_sync_start(pending) {
+            pending.drain(..pos);
+            *resync = 0;
+        } else {
+            // 只留尾部：可信文本的开头可能被拆在两包之间，
+            // 前面的乱码先丢并扣预算；还没攒够就等下一包，
+            // 不把半截乱码先显示出来
+            let keep = pending.len().min(256);
+            let drop = pending.len() - keep;
+            if drop > 0 {
+                pending.drain(..drop);
+                *resync = resync.saturating_sub(
+                    drop.min(u16::MAX as usize) as u16);
+            }
+            if *resync > 0 {
+                return;
+            }
+        }
+    }
     // 只解码完整 UTF-8 前缀，不完整的尾巴留 pending；
-    // 真正的非法字节用替换符并跳过，防卡死后续数据
+    // 真正的非法字节（启动乱码/二进制）丢弃，不显示 �
     let mut text = String::new();
     loop {
         match std::str::from_utf8(pending) {
@@ -34,7 +178,6 @@ pub(crate) fn serial_append_chunk(log: &mut Vec<String>, partial: &mut String,
                     std::str::from_utf8_unchecked(&pending[..valid]) });
                 match e.error_len() {
                     Some(n) => {
-                        text.push('\u{fffd}');
                         pending.drain(..valid + n);
                     }
                     None => { pending.drain(..valid); break; }
@@ -43,6 +186,43 @@ pub(crate) fn serial_append_chunk(log: &mut Vec<String>, partial: &mut String,
         }
     }
     for ch in text.chars() {
+        // ANSI 转义（颜色等）整段吞掉，跨包状态由 ansi 保持
+        match *ansi {
+            1 => {
+                *ansi = match ch {
+                    '[' => 2,
+                    ']' => 3,
+                    _ => 0,
+                };
+                continue;
+            }
+            2 => {
+                if ('\u{40}'..='\u{7e}').contains(&ch) {
+                    *ansi = 0;
+                }
+                continue;
+            }
+            3 => {
+                if ch == '\u{7}' {
+                    *ansi = 0;
+                } else if ch == '\u{1b}' {
+                    *ansi = 4;
+                }
+                continue;
+            }
+            4 => {
+                *ansi = if ch == '\\' { 0 } else { 3 };
+                continue;
+            }
+            _ => {}
+        }
+        if ch == '\u{1b}' {
+            *ansi = 1;
+            continue;
+        }
+        if ch.is_control() && !matches!(ch, '\t' | '\r' | '\n') {
+            continue;
+        }
         match ch {
             '\n' if *skip_lf => { *skip_lf = false; }
             '\n' => {
@@ -96,6 +276,8 @@ impl App {
         }
         self.serial_rx_pending.clear();
         self.serial_skip_lf = false;
+        self.serial_rx_resync = 0;
+        self.serial_rx_ansi = 0;
         self.serial_log.push(format!("[{reason}]"));
         if self.serial_log.len() > 500 {
             let excess = self.serial_log.len() - 500;
