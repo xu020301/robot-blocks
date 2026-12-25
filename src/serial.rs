@@ -341,6 +341,7 @@ impl App {
                 self.serial_rx_ansi = 0;
                 self.serial_conn = Some(conn);
                 self.show_serial_monitor = true;
+                self.serial_monitor_minimized = false;
                 self.serial_monitor_just_opened = true;
             }
             Err(e) => self.serial_msg = format!("连接失败：{e}"),

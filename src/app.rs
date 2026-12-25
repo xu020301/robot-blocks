@@ -1808,6 +1808,10 @@ pub(crate) struct App {
     pub(crate) serial_monitor_chrome: egui::Vec2,
     pub(crate) serial_monitor_resize: Option<(u8, egui::Pos2, egui::Rect)>,
     pub(crate) serial_monitor_blank: Vec<egui::Rect>,
+    // 串口监视收起胶囊（同模块/开发板展开收起规则）
+    pub(crate) serial_monitor_minimized: bool,
+    pub(crate) serial_monitor_min_pos: Option<egui::Pos2>,
+    pub(crate) serial_monitor_min_drag: Option<(egui::Pos2, egui::Pos2)>,
     // 通用下载：无独立面板，试运行旁「下载」一键用串口已选
     // 端口/波特率把程序写到开发板，进度/结果显示在输出区
     pub(crate) download_rx: Option<std::sync::mpsc::Receiver<DownloadEvent>>,
@@ -2020,6 +2024,9 @@ impl Default for App {
                serial_monitor_size: egui::vec2(420.0, 380.0),
                serial_monitor_chrome: egui::vec2(16.0, 16.0),
                serial_monitor_resize: None,
+               serial_monitor_minimized: false,
+               serial_monitor_min_pos: None,
+               serial_monitor_min_drag: None,
                serial_monitor_blank: Vec::new(),
                download_rx: None,
                download_status: String::new(), download_progress: None,
@@ -2140,12 +2147,9 @@ impl eframe::App for App {
                 && !self.ext_panel_minimized {
                 self.ext_panel_minimize(screen);
                 self.swallow_canvas_right_click = true;
-            } else if self.show_serial_monitor {
-                self.show_serial_monitor = false;
-                self.serial_monitor_drag = None;
-                self.serial_monitor_resize = None;
-                self.serial_monitor_rect = None;
-                self.serial_monitor_blank.clear();
+            } else if self.show_serial_monitor
+                && !self.serial_monitor_minimized {
+                self.serial_monitor_minimize(screen);
                 self.swallow_canvas_right_click = true;
             } else if self.show_reverse_panel {
                 self.show_reverse_panel = false;
@@ -2229,12 +2233,11 @@ impl eframe::App for App {
                 self.board_picker_close();
             } else if self.show_board_picker {
                 self.board_picker_minimize(ctx.screen_rect());
+            } else if self.show_serial_monitor
+                && self.serial_monitor_minimized {
+                self.serial_monitor_close();
             } else if self.show_serial_monitor {
-                self.show_serial_monitor = false;
-                self.serial_monitor_drag = None;
-                self.serial_monitor_resize = None;
-                self.serial_monitor_rect = None;
-                self.serial_monitor_blank.clear();
+                self.serial_monitor_minimize(ctx.screen_rect());
             } else if self.flyout_spring.target > 0.5 {
                 self.selected_cat = None;
                 self.flyout_spring.target = 0.0;
@@ -2728,6 +2731,7 @@ impl eframe::App for App {
                     if ui.checkbox(&mut self.show_serial_monitor,
                         if en { "Serial monitor" } else { "串口监视窗口" }).changed()
                         && self.show_serial_monitor {
+                        self.serial_monitor_minimized = false;
                         self.serial_monitor_just_opened = true;
                     }
                     ui.separator();
@@ -3421,7 +3425,90 @@ impl eframe::App for App {
         // 现 fixed_size(实测 chrome 校准) 定外框，内容填满可用区，
         // 日志区吃剩余高度，滑动条常显并吸附右侧边栏。
         // 打开即显示（未连接也能在窗口内选端口/刷新/连接）
-        if self.show_serial_monitor {
+        if self.show_serial_monitor
+            && self.serial_monitor_minimized {
+            // 收起胶囊「▶ 串口监视 ×」：点条展开，拖动移条，
+            // × 直接关（同模块面板）
+            let screen = ctx.screen_rect();
+            let bar_size = egui::vec2(184.0, 44.0);
+            let bar_pos = ext_panel_snap_pos(clamp_ext_panel_pos(
+                self.serial_monitor_min_pos.unwrap_or(screen.min),
+                bar_size, screen));
+            self.serial_monitor_min_pos = Some(bar_pos);
+            let mut restore = false;
+            let mut close = false;
+            let mut close_rect = egui::Rect::NOTHING;
+            let bar = egui::Area::new(
+                egui::Id::new("serial_monitor_min_bar"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(bar_pos)
+                .show(ctx, |ui| {
+                    egui::Frame::window(ui.style())
+                        .rounding(14.0)
+                        .show(ui, |ui| {
+                            ui.set_min_size(bar_size
+                                - egui::vec2(24.0, 16.0));
+                            ui.set_max_size(bar_size
+                                - egui::vec2(24.0, 16.0));
+                            ui.horizontal_centered(|ui| {
+                                ui.label("▶");
+                                ui.label(if en { "Serial monitor" }
+                                         else { "串口监视" });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(
+                                        egui::Align::Center),
+                                    |ui| {
+                                        let btn = ui.add(
+                                            egui::Button::new("×")
+                                                .frame(false));
+                                        close_rect = btn.rect;
+                                        if btn.clicked() {
+                                            close = true;
+                                        }
+                                    });
+                            });
+                        });
+                });
+            let bar_rect = bar.response.rect;
+            self.serial_monitor_rect = Some(bar_rect);
+            self.serial_monitor_blank = vec![bar_rect];
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                if let Some(pointer) = ctx.pointer_latest_pos() {
+                    if bar_rect.contains(pointer)
+                        && !close_rect.contains(pointer) {
+                        self.serial_monitor_min_drag =
+                            Some((pointer, bar_pos));
+                    }
+                }
+            }
+            if let Some((press, start_pos)) =
+                self.serial_monitor_min_drag {
+                if ctx.input(|i| i.pointer.primary_down()) {
+                    if let Some(pointer) = ctx.pointer_latest_pos() {
+                        self.serial_monitor_min_pos = Some(
+                            clamp_ext_panel_pos(
+                                start_pos + (pointer - press),
+                                bar_size, screen));
+                        ctx.request_repaint();
+                    }
+                }
+                if ctx.input(|i| i.pointer.primary_released()) {
+                    self.serial_monitor_min_drag = None;
+                    if ctx.pointer_latest_pos()
+                        .map(|p| (p - press).length() < 5.0)
+                        .unwrap_or(false) {
+                        restore = true;
+                    }
+                }
+            }
+            if close {
+                self.serial_monitor_close();
+                self.ext_panel_swallow_click = true;
+            } else if restore {
+                self.serial_monitor_minimized = false;
+                self.serial_monitor_just_opened = true;
+            }
+        } else if self.show_serial_monitor {
             if self.serial_monitor_just_opened
                 && self.serial_conn.is_none() {
                 self.refresh_serial_ports();
@@ -3669,17 +3756,18 @@ impl eframe::App for App {
                 }
             }
             self.serial_monitor_blank = blank_rects;
-            if self.serial_monitor_just_opened {
+            if !serial_open {
+                // 展开时关闭键直接关
+                self.serial_monitor_close();
+                self.ext_panel_swallow_click = true;
+            } else if self.serial_monitor_just_opened {
                 self.serial_monitor_just_opened = false;
-            } else if !serial_open {
-                self.show_serial_monitor = false;
             } else if !self.serial_monitor_popup_open
-                && self.window_cancelled_outside(
+                && self.left_clicked_outside(
                     ctx, self.serial_monitor_rect) {
-                // 左/右键点窗外关闭（按下松开都在窗外，防窗内
-                // 拖选文本拖出误关；上一帧下拉弹窗开着时是
-                // 点选端口/波特率选项，左右键都不关）
-                self.show_serial_monitor = false;
+                // 左键点窗外收起胶囊（下拉弹窗开着时是点选
+                // 端口/波特率选项，不收起）
+                self.serial_monitor_minimize(ctx.screen_rect());
             }
             self.serial_monitor_popup_open =
                 ctx.memory(|m| m.any_popup_open());
@@ -7556,6 +7644,27 @@ impl App {
         }
         self.swallow_canvas_right_click = true;
         true
+    }
+    pub(crate) fn serial_monitor_close(&mut self) {
+        self.show_serial_monitor = false;
+        self.serial_monitor_minimized = false;
+        self.serial_monitor_drag = None;
+        self.serial_monitor_resize = None;
+        self.serial_monitor_min_drag = None;
+        self.serial_monitor_rect = None;
+        self.serial_monitor_blank.clear();
+    }
+    pub(crate) fn serial_monitor_minimize(
+        &mut self, screen: egui::Rect) {
+        if self.serial_monitor_minimized { return; }
+        let bar = egui::vec2(184.0, 44.0);
+        let pos = self.serial_monitor_pos.unwrap_or(screen.min);
+        self.serial_monitor_min_pos = Some(clamp_ext_panel_pos(
+            pos, bar, screen));
+        self.serial_monitor_minimized = true;
+        self.serial_monitor_drag = None;
+        self.serial_monitor_resize = None;
+        self.serial_monitor_blank.clear();
     }
     pub(crate) fn board_picker_close(&mut self) {
         self.show_board_picker = false;
