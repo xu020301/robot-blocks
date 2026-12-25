@@ -313,7 +313,7 @@ pub(crate) const FAQ: &[Faq] = &[
         answer: "开发板在分类栏底部的模块面板里，应用面板式图标网格，点格子导入/停用；目前 OpenMV/K230/ESP32 等还是「未开通」，只能看不能装。独立模块把 GitHub 链接粘到面板顶部导入框即可导入（仓库根目录放 robotblocks-extension.json），也可以点应用面板末尾加号格选择本地 .json 模块文件导入，导入后功能列表新增分类，试运行是模拟值。" },
     Faq { title: "模块面板", core: &["模块面板", "扩展面板"],
         keys: &["打开", "在哪", "芯片"],
-        answer: "点分类栏最底部的芯片图标打开模块面板，里面有模块、AI 助手配置、代码反向生成三个页签，面板可以拖动和缩放。AI 助手默认关闭，启动开关只在「AI 助手配置」页签里；开启后右下角显示悬浮助手，悬浮与配置页共用模型和功能，可对话、查错和生成代码。" },
+        answer: "点分类栏最底部的芯片图标打开模块面板，里面有模块、AI 助手配置、代码反向生成三个页签，面板可以拖动和缩放。AI 助手默认关闭，启动开关只在「AI 助手配置」页签里；开启后右下角显示悬浮助手，悬浮与配置页共用模型和功能，可对话、查错和生成代码；悬浮面板标题行可新建对话、打开对话列表切换或删除对话，各对话历史和草稿互不串，重启后仍保留。" },
     Faq { title: "AI 模型配置", core: &["模型配置", "配置ai", "配置模型", "连通测试", "闪电", "api key", "apikey"],
         keys: &["ai", "模型", "连接", "测试"],
         answer: "模块面板「AI 助手配置」页签：选服务商→拉取模型列表（或手填）→勾选启用→选默认模型。模型行尾的小闪电可以单独测这个模型通不通，显示延迟或失败原因。助教推荐非推理的免费模型。" },
@@ -334,7 +334,7 @@ pub(crate) const FAQ: &[Faq] = &[
         answer: "设置里可以切换生成 Python 还是 MicroPython，点右侧「查看代码」打开独立面板会跟着变。积木逻辑一样，区别主要在导入库的写法，MicroPython 是给开发板用的精简版。" },
     Faq { title: "硬件通用积木", core: &["硬件分类", "引脚", "高电平", "低电平", "pwm", "i2c", "spi", "中断", "定时器"],
         keys: &["硬件", "开发板", "串口", "延时"],
-        answer: "「硬件」分类是不同开发板通用的基础积木：引脚模式/数字读写/模拟读/PWM、串口、I2C、SPI、延时、中断、定时器。参数各占一槽一句话读顺，如将引脚【D13】设为【输出】；引脚槽点开下拉按 ATmega328P 编号选（数字 D0-D13/A0-A5、模拟 A0-A5、PWM D3/D5/D6/D9/D10/D11、中断 D2/D3），下拉下方还有自定义引脚输入框，适配其它主板可填 GPIO21/PA5/P1_13/38 等（回车或点确定，自动大写归一）；模式/电平/波特率/触发方式/总线号/定时器编号是锁定下拉槽，只能在写死的几样里选、不能嵌入变量等表达式顶替；引脚槽和占空比/延时等数值槽可嵌入表达式。有固定范围的值（PWM占空比/SPI字节0-255、重复次数0-1000、舵机角度0-180、转弯角度0-360、速度/亮度/音量0-100）点槽或右键属性框里有横滑块，滑块出不了界，手打超范围确认时自动钳到边界；嵌入变量算出超范围值试运行会报错。默认值已填好。生成代码走 hw.* 通用接口占位，试运行是模拟状态（非真机）；板级专属功能以后靠外部导入开发板添加。" },
+        answer: "「硬件」分类是不同开发板通用的基础积木：引脚模式/数字读写/模拟读/PWM、串口、I2C、SPI、延时、中断、定时器。参数各占一槽一句话读顺，如将引脚【D13】设为【输出】；引脚槽点开下拉按 ATmega328P 编号选（数字 D0-D13/A0-A5、模拟 A0-A5、PWM D3/D5/D6/D9/D10/D11、中断 D2/D3），下拉下方还有自定义引脚输入框，适配其它主板可填 GPIO21/PA5/P1_13/38 等（回车或点确定，自动大写归一）；模式/电平/波特率/触发方式/总线号/定时器编号是锁定下拉槽，只能在写死的几样里选、不能嵌入变量等表达式顶替；引脚槽和占空比/延时等数值槽可嵌入表达式。有固定范围的值（PWM占空比/SPI字节0-255、舵机角度0-180、转弯角度0-360、速度/亮度/音量0-100）点槽或右键属性框里有横滑块，滑块出不了界，手打超范围确认时自动钳到边界；嵌入变量算出超范围值试运行会报错。默认值已填好。生成代码走 hw.* 通用接口占位，试运行是模拟状态（非真机）；板级专属功能以后靠外部导入开发板添加。" },
     Faq { title: "跳出与继续", core: &["跳出循环", "跳出", "break", "continue"],
         keys: &["继续", "循环"],
         answer: "「跳出循环」立刻结束当前循环；「继续」跳过这一轮剩下的积木，直接进入下一轮。两个都只能放在循环里面。" },
@@ -346,7 +346,7 @@ pub(crate) const FAQ: &[Faq] = &[
         answer: "「重复执行直到」：条件为假就一直执行腔里积木，条件变真就停。和「重复执行 N 次」的区别：一个看条件、一个数次数。记得在腔里让条件能变化，不然死循环。" },
     Faq { title: "重复执行", core: &["重复执行", "循环", "loop"],
         keys: &["次数", "几遍", "一直"],
-        answer: "「重复执行 N 次」把腔里的积木做 N 遍。先想清楚要重复的是哪几块，把它们嵌进腔里，次数填在框里；想中途停用「跳出循环」。" },
+        answer: "「重复执行 N 次」把腔里的积木做 N 遍，次数不设上限。先想清楚要重复的是哪几块，把它们嵌进腔里，次数填在框里；想中途停用「跳出循环」。" },
     Faq { title: "否则如果", core: &["否则如果", "elif"],
         keys: &["如果", "条件"],
         answer: "多个条件依次判断用「否则如果」：把它嵌进「如果否则」的否则腔里，上一个条件不成立才看下一个，顺序从上到下。" },
@@ -413,9 +413,9 @@ pub(crate) const FAQ: &[Faq] = &[
     Faq { title: "范围", core: &["范围积木", "range"],
         keys: &["范围", "从几到几"],
         answer: "「范围」生成从起始到结束的一串数，常配「遍历」逐个取，如遍历范围 1 到 5 就是依次处理 1、2、3、4、5。" },
-    Faq { title: "注释", core: &["注释"],
+    Faq { title: "记事本", core: &["注释", "记事本"],
         keys: &["说明", "备注"],
-        answer: "「注释」积木只写说明给人看，不执行。给复杂逻辑加注释，过段时间自己也看得懂。" },
+        answer: "注释不在积木栏里：右键任意积木，点「记事本」打开记事本写说明，内容随积木保存，生成代码时写成该积木上方的 # 注释。有内容的积木，右键菜单「记事本」后带圆点。" },
     Faq { title: "搜索积木", core: &["搜索", "找不到积木", "找积木"],
         keys: &["积木", "在哪"],
         answer: "右侧面板上方有搜索框，输入名字或意思（如「延时」「大于」）就能找到积木，点一下创建、拖出来放画布，也可以定位到左侧列表。" },
@@ -1674,48 +1674,56 @@ impl App {
             return;
         }
         if self.ai_rx.is_some() || self.ai_blocks_rx.is_some() { return; }
+        let conversation_id = self.ai_active_conversation;
         // 与模块面板功能一致：生成类需求直接走同一代码生成流程，
         // 生成后弹出代码反向生成窗口，不再拦截或引导去别处
         if ai_prompt_wants_code_generation(&prompt) {
-            self.ai_messages.push((true, prompt.clone()));
+            self.ai_push_message(conversation_id, true, prompt.clone());
             if self.start_ai_blocks_generation(prompt, true) {
                 if self.ai_blocks_rx.is_some() {
-                    self.ai_messages.push((false,
-                        "正在生成代码…".into()));
+                    self.ai_push_message(conversation_id, false,
+                        "正在生成代码…".into());
                 }
             } else {
-                self.ai_blocks_from_floating = false;
+                self.ai_blocks_conversation = None;
                 if !self.ai_blocks_msg.is_empty() {
-                    self.ai_messages.push((false,
-                        self.ai_blocks_msg.clone()));
+                    self.ai_push_message(conversation_id, false,
+                        self.ai_blocks_msg.clone());
                 }
             }
+            self.save_all_settings();
             return;
         }
         // 常见问题先本地匹配：先按提问、再按终端输出匹配 FAQ 库，
         // 命中直接答、0 token，未配置模型也能答；未命中再走 AI
         if let Some(faq) = match_faq(&prompt)
             .or_else(|| match_faq_terminal(&prompt, &self.output)) {
-            self.ai_messages.push((true, prompt));
-            self.ai_messages.push((false,
-                format!("【常见问题 · {}】\n{}", faq.title, faq.answer)));
-            self.ai_last_usage = format!(
+            self.ai_push_message(conversation_id, true, prompt);
+            self.ai_push_message(conversation_id, false,
+                format!("【常见问题 · {}】\n{}", faq.title, faq.answer));
+            self.ai_set_conversation_usage(conversation_id, format!(
                 "本次用量：常见问题本地匹配「{}」，0 token（未发请求）",
-                faq.title);
+                faq.title));
+            self.save_all_settings();
             return;
         }
         if let Err(e) = self.ai_settings.validate() {
+            // 配置未就绪不吞输入：草稿还回当前对话，配好可直接再发
+            self.ai_current_conversation_mut().input = prompt;
             self.ai_config_msg = format!("AI 配置不完整：{e}");
             self.show_extension_manager = true;
             self.ext_tab = "ai_config".into();
+            self.save_all_settings();
             return;
         }
         let (provider, model) = match self.ai_settings.active() {
             Ok(active) => active,
             Err(e) => {
+                self.ai_current_conversation_mut().input = prompt;
                 self.show_extension_manager = true;
                 self.ext_tab = "ai_config".into();
                 self.ai_config_msg = format!("AI 配置不完整：{e}");
+                self.save_all_settings();
                 return;
             }
         };
@@ -1731,22 +1739,24 @@ impl App {
         // 缓存：相同问题 + 同模型 + 同上下文直接复用，0 token 不发请求
         let cache_key = ai_cache_key(&model, &prompt, &context);
         if let Some(cached) = self.ai_answer_cache.get(&cache_key).cloned() {
-            self.ai_messages.push((true, prompt));
-            self.ai_messages.push((false, cached));
-            self.ai_last_usage =
-                "本次用量：缓存命中，0 token（未发请求）".into();
+            self.ai_push_message(conversation_id, true, prompt);
+            self.ai_push_message(conversation_id, false, cached);
+            self.ai_set_conversation_usage(conversation_id,
+                "本次用量：缓存命中，0 token（未发请求）".into());
+            self.save_all_settings();
             return;
         }
-        self.ai_messages.push((true, prompt));
-        // 历史：最近几轮原文，更早的本地摘要压缩成一段（不额外耗请求）
+        self.ai_push_message(conversation_id, true, prompt);
+        // 历史只取当前对话：最近几轮原文，更早的本地摘要压缩
+        let conversation_messages =
+            self.ai_current_conversation().messages.clone();
         let (hist_n, hist_max) = if reasoning { (4, 400) } else { (6, 800) };
-        let total = self.ai_messages.len();
+        let total = conversation_messages.len();
         let split = total.saturating_sub(hist_n);
         let summary = if split > 1 {
-            // 跳过首条助手招呼语，只摘要真实对话
-            summarize_ai_history(&self.ai_messages[1..split])
+            summarize_ai_history(&conversation_messages[1..split])
         } else { String::new() };
-        let history: Vec<(String, String)> = self.ai_messages[split..]
+        let history: Vec<(String, String)> = conversation_messages[split..]
             .iter()
             .map(|(is_user, text)| (
                 if *is_user { "user".into() } else { "assistant".into() },
@@ -1768,6 +1778,8 @@ impl App {
         messages.extend(history);
         self.ai_pending_input_tokens = estimate_messages_tokens(&messages);
         self.ai_pending_cache_key = Some(cache_key);
+        self.ai_pending_conversation = Some(conversation_id);
+        self.save_all_settings();
         let max_tokens = ai_adaptive_max_tokens(&model, level);
         let (tx, rx) = std::sync::mpsc::channel();
         self.ai_rx = Some(rx);
@@ -1800,11 +1812,15 @@ impl App {
         // 入口同一窗口），状态同步到窗口里；关掉模块面板，
         // 不再切到模块面板里的代码反向页签绕一圈。
         self.code_reverse_msg = self.ai_blocks_msg.clone();
-        if self.ai_blocks_from_floating {
-            self.ai_messages.push((false, self.ai_blocks_msg.clone()));
-            self.ai_blocks_from_floating = false;
+        if let Some(id) = self.ai_blocks_conversation.take() {
+            self.ai_set_conversation_usage(
+                id, self.ai_blocks_last_usage.clone());
+            self.ai_push_message(
+                id, false, self.ai_blocks_msg.clone());
         }
+        self.save_all_settings();
         self.show_ai_assistant = false;
+        self.show_ai_conversation_list = false;
         self.show_extension_manager = false;
         self.ext_panel_just_opened = false;
         self.show_reverse_panel = true;

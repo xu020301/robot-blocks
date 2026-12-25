@@ -2,12 +2,160 @@
 
 use crate::*;
 
-pub(crate) const VERSION: &str = "0.96";
+pub(crate) const VERSION: &str = "0.97";
 
 /// AI 悬浮助手与模块面板共用启动开关：开启后显示右下角入口，
 /// 对话、查错与代码生成均与「AI 助手配置」使用同一模型和流程。
 pub(crate) fn ai_floating_assistant_visible(assistant_on: bool) -> bool {
     assistant_on
+}
+
+/// 悬浮助手的一条对话：消息、未发送草稿与最近用量彼此独立，
+/// 切换对话不会串历史；标题取首条用户消息，空对话显示本地化名称。
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct AiConversation {
+    #[serde(default)]
+    pub(crate) id: u64,
+    #[serde(default)]
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) messages: Vec<(bool, String)>, // (是否用户, 内容)
+    #[serde(default)]
+    pub(crate) input: String,
+    #[serde(default)]
+    pub(crate) last_usage: String,
+}
+
+impl AiConversation {
+    pub(crate) fn new(id: u64) -> Self {
+        Self { id, title: String::new(), messages: Vec::new(),
+               input: String::new(), last_usage: String::new() }
+    }
+    pub(crate) fn display_title(&self, en: bool) -> String {
+        if self.title.trim().is_empty() {
+            if en { "New chat".into() } else { "新对话".into() }
+        } else { self.title.clone() }
+    }
+    pub(crate) fn is_blank(&self) -> bool {
+        self.messages.is_empty() && self.input.trim().is_empty()
+    }
+}
+
+/// 对话标题：首条用户消息压成一行并截断，长需求不撑列表。
+pub(crate) fn ai_conversation_title(prompt: &str) -> String {
+    let one_line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut title: String = one_line.chars().take(28).collect();
+    if one_line.chars().count() > 28 { title.push('…'); }
+    title
+}
+
+/// 列表文字按估算宽度截断（与气泡同一把字宽尺），不靠布局硬裁。
+pub(crate) fn ai_truncate_to_width(text: &str, max_width: f32) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    let mut width = 0.0_f32;
+    for c in one_line.chars() {
+        let w = ai_char_width(c);
+        if width + w > max_width { break; }
+        out.push(c);
+        width += w;
+    }
+    if out.chars().count() < one_line.chars().count() {
+        while !out.is_empty()
+            && width + ai_char_width('…') > max_width {
+            if let Some(c) = out.pop() { width -= ai_char_width(c); }
+        }
+        out.push('…');
+    }
+    out
+}
+
+/// 恢复对话时统一修复 id/当前项/上限：旧设置无对话、坏 id、
+/// 当前项已删都落到一条可用对话，启动不崩也不丢已有历史。
+pub(crate) fn normalize_ai_conversations(
+    mut conversations: Vec<AiConversation>,
+    active_id: u64, next_id: u64)
+    -> (Vec<AiConversation>, u64, u64) {
+    conversations.truncate(50);
+    let mut max_id = conversations.iter().map(|c| c.id).max().unwrap_or(0);
+    let mut seen = std::collections::HashSet::new();
+    for conversation in &mut conversations {
+        if conversation.id == 0 || !seen.insert(conversation.id) {
+            max_id += 1;
+            conversation.id = max_id;
+            seen.insert(conversation.id);
+        }
+        if conversation.messages.len() > 200 {
+            let keep_from = conversation.messages.len() - 200;
+            conversation.messages.drain(..keep_from);
+        }
+        if conversation.title.trim().is_empty() {
+            if let Some((_, first)) = conversation.messages.iter()
+                    .find(|(is_user, _)| *is_user) {
+                conversation.title = ai_conversation_title(first);
+            }
+        }
+    }
+    let mut next = next_id.max(max_id + 1).max(1);
+    if conversations.is_empty() {
+        conversations.push(AiConversation::new(next));
+        next += 1;
+    }
+    let active = if conversations.iter().any(|c| c.id == active_id) {
+        active_id
+    } else { conversations[0].id };
+    (conversations, active, next)
+}
+
+/// 新建对话：当前已是空白对话时直接复用，避免连点堆一串空对话；
+/// 否则新对话插到列表最前并切换过去。返回 (当前 id, 下一 id)。
+pub(crate) fn ai_conversation_create(
+    conversations: &mut Vec<AiConversation>,
+    active_id: u64, next_id: u64) -> (u64, u64) {
+    if let Some(active) = conversations.iter()
+            .find(|c| c.id == active_id) {
+        if active.is_blank() { return (active_id, next_id); }
+    }
+    let id = next_id.max(1);
+    conversations.insert(0, AiConversation::new(id));
+    conversations.truncate(50);
+    (id, id + 1)
+}
+
+/// 删除对话：删当前项时切到剩余列表第一条；全删完自动留一条
+/// 空白对话，面板永远有当前对话可发。返回 (当前 id, 下一 id)。
+pub(crate) fn ai_conversation_delete(
+    conversations: &mut Vec<AiConversation>,
+    active_id: u64, delete_id: u64, next_id: u64) -> (u64, u64) {
+    conversations.retain(|c| c.id != delete_id);
+    if conversations.is_empty() {
+        let id = next_id.max(1);
+        conversations.push(AiConversation::new(id));
+        return (id, id + 1);
+    }
+    let active = if active_id == delete_id
+        || !conversations.iter().any(|c| c.id == active_id) {
+        conversations[0].id
+    } else { active_id };
+    (active, next_id)
+}
+
+/// 向指定对话追加消息；对话已被删除时返回 false，结果不复活它。
+/// 首条用户消息同时定标题。
+pub(crate) fn ai_conversation_push(
+    conversations: &mut [AiConversation], id: u64,
+    is_user: bool, text: String) -> bool {
+    let Some(conversation) = conversations.iter_mut()
+        .find(|c| c.id == id) else { return false };
+    if is_user && conversation.title.trim().is_empty() {
+        conversation.title = ai_conversation_title(&text);
+    }
+    conversation.messages.push((is_user, text));
+    if conversation.messages.len() > 200 {
+        let keep_from = conversation.messages.len() - 200;
+        conversation.messages.drain(..keep_from);
+    }
+    true
 }
 
 /// AI 助手 / AI 生成代码的输入框固定尺寸：
@@ -660,6 +808,95 @@ pub(crate) fn ai_close_button(ui: &mut egui::Ui, en: bool) -> bool {
         .clicked()
 }
 
+/// 对话列表图标：三行加圆点，无文字；打开列表时琥珀底标明状态。
+pub(crate) fn ai_conversation_list_button(ui: &mut egui::Ui,
+                                          open: bool, en: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(30.0, 30.0), egui::Sense::click());
+    let painter = ui.painter();
+    if open || resp.hovered() || resp.is_pointer_button_down_on() {
+        painter.circle_filled(rect.center(), 14.0,
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64,
+                if resp.is_pointer_button_down_on() { 52 }
+                else if open { 42 } else { 30 }));
+    }
+    let ink = if open || resp.hovered() {
+        ui.visuals().text_color()
+    } else { ui.visuals().weak_text_color() };
+    let stroke = egui::Stroke::new(1.7_f32, ink);
+    for dy in [-6.0_f32, 0.0, 6.0] {
+        painter.circle_filled(
+            rect.center() + egui::vec2(-7.0, dy), 1.5, ink);
+        painter.line_segment([
+            rect.center() + egui::vec2(-2.5, dy),
+            rect.center() + egui::vec2(8.0, dy)], stroke);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if en { "Conversations" } else { "对话列表" })
+        .clicked()
+}
+
+/// 新建对话图标：圆圈加号，无文字。
+pub(crate) fn ai_new_conversation_button(ui: &mut egui::Ui,
+                                         en: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(30.0, 30.0), egui::Sense::click());
+    let painter = ui.painter();
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        painter.circle_filled(rect.center(), 14.0,
+            egui::Color32::from_rgba_unmultiplied(255, 179, 64,
+                if resp.is_pointer_button_down_on() { 52 } else { 30 }));
+    }
+    let ink = if resp.hovered() || resp.is_pointer_button_down_on() {
+        ui.visuals().text_color()
+    } else { ui.visuals().weak_text_color() };
+    painter.circle_stroke(rect.center(), 8.5,
+        egui::Stroke::new(1.6_f32, ink));
+    let stroke = egui::Stroke::new(1.8_f32, ink);
+    painter.line_segment([
+        rect.center() + egui::vec2(-4.5, 0.0),
+        rect.center() + egui::vec2(4.5, 0.0)], stroke);
+    painter.line_segment([
+        rect.center() + egui::vec2(0.0, -4.5),
+        rect.center() + egui::vec2(0.0, 4.5)], stroke);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if en { "New chat" } else { "新建对话" })
+        .clicked()
+}
+
+/// 删除对话图标：垃圾桶线条，无文字；悬停变红提示危险操作。
+pub(crate) fn ai_delete_conversation_button(ui: &mut egui::Ui,
+                                            en: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(34.0, 54.0), egui::Sense::click());
+    let painter = ui.painter();
+    let danger = egui::Color32::from_rgb(255, 69, 58);
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        painter.rect_filled(rect.shrink(3.0), 10.0,
+            egui::Color32::from_rgba_unmultiplied(255, 69, 58,
+                if resp.is_pointer_button_down_on() { 44 } else { 26 }));
+    }
+    let ink = if resp.hovered() || resp.is_pointer_button_down_on() {
+        danger
+    } else { ui.visuals().weak_text_color() };
+    let stroke = egui::Stroke::new(1.6_f32, ink);
+    let c = rect.center();
+    painter.line_segment([c + egui::vec2(-7.0, -6.0),
+                          c + egui::vec2(7.0, -6.0)], stroke);
+    painter.line_segment([c + egui::vec2(-3.0, -9.0),
+                          c + egui::vec2(3.0, -9.0)], stroke);
+    painter.add(egui::Shape::line(vec![
+        c + egui::vec2(-5.5, -6.0), c + egui::vec2(-4.5, 8.0),
+        c + egui::vec2(4.5, 8.0), c + egui::vec2(5.5, -6.0)], stroke));
+    painter.line_segment([c + egui::vec2(-1.8, -2.0),
+                          c + egui::vec2(-1.4, 5.0)], stroke);
+    painter.line_segment([c + egui::vec2(1.8, -2.0),
+                          c + egui::vec2(1.4, 5.0)], stroke);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if en { "Delete chat" } else { "删除对话" })
+        .clicked()
+}
+
 /// 发送箭头折线：竖线 + 上箭头，圆形发送按钮内居中。
 pub(crate) fn ai_send_arrow_points(center: egui::Pos2)
     -> ([egui::Pos2; 2], [egui::Pos2; 3]) {
@@ -1097,7 +1334,6 @@ pub(crate) fn block_search_alias(kind: &str) -> &'static str {
         "class_def" | "method_def" | "method_call" | "attr_get"
         | "attr_set" => "类 对象 方法 属性 class object self 实例",
         "return" => "返回 return",
-        "comment" => "注释 comment",
         k if k.starts_with("ext_car_") => "小车 智能小车 前进 后退 左转 右转 停止 速度 car 扩展",
         k if k.starts_with("ext_sensor_") => "传感器 超声波 巡线 光线 温度 按键 sensor 扩展",
         k if k.starts_with("ext_servo_") => "舵机 角度 速度 servo 扩展",
@@ -1147,7 +1383,8 @@ pub(crate) fn settings_path() -> std::path::PathBuf {
 }
 
 pub(crate) fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>,
-                        AiSettings, Vec<Extension>, bool, f32) {
+                        AiSettings, Vec<Extension>, bool, f32,
+                        Vec<AiConversation>, u64, u64) {
     let value = std::fs::read_to_string(settings_path()).ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     let auto = value.as_ref()
@@ -1252,16 +1489,36 @@ pub(crate) fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>,
             }
         }
     }
+    // 悬浮助手多对话：历史/草稿/当前项随 settings 恢复；
+    // 旧设置没有此项时 normalize 会留一条空白对话。
+    let ai_obj = value.as_ref().and_then(|v| v.get("ai_assistant"));
+    let saved_conversations = ai_obj
+        .and_then(|obj| obj.get("conversations"))
+        .and_then(|items| serde_json::from_value::<Vec<AiConversation>>(
+            items.clone()).ok())
+        .unwrap_or_default();
+    let saved_active = ai_obj
+        .and_then(|obj| obj.get("active_conversation"))
+        .and_then(|n| n.as_u64()).unwrap_or(0);
+    let saved_next = ai_obj
+        .and_then(|obj| obj.get("next_conversation_id"))
+        .and_then(|n| n.as_u64()).unwrap_or(1);
+    let (conversations, active_conversation, next_conversation_id) =
+        normalize_ai_conversations(
+            saved_conversations, saved_active, saved_next);
     // 配置不完整不影响启动开关：生成代码时再校验模型，
     // 不会误发请求。
     (auto, list("enabled_extensions"), list("favorite_extensions"),
-     list("recent_extensions"), ai, custom_ext, lang_en, flyout_width)
+     list("recent_extensions"), ai, custom_ext, lang_en, flyout_width,
+     conversations, active_conversation, next_conversation_id)
 }
 
 pub(crate) fn save_settings(auto_update: bool, enabled_extensions: &[String],
                  favorite_extensions: &[String], recent_extensions: &[String],
                  ai: &AiSettings, custom_extensions: &[Extension],
-                 lang_en: bool, flyout_width: f32) {
+                 lang_en: bool, flyout_width: f32,
+                 conversations: &[AiConversation],
+                 active_conversation: u64, next_conversation_id: u64) {
     let path = settings_path();
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
     let _ = std::fs::write(&path, serde_json::json!({
@@ -1277,6 +1534,9 @@ pub(crate) fn save_settings(auto_update: bool, enabled_extensions: &[String],
             "assistant_on": ai.assistant_on,
             "soul": ai.soul,
             "selected_provider": ai.selected_provider,
+            "conversations": conversations,
+            "active_conversation": active_conversation,
+            "next_conversation_id": next_conversation_id,
             "providers": ai.providers.iter().map(|p| serde_json::json!({
                 "id": p.id,
                 "name": p.name,
@@ -1342,13 +1602,52 @@ pub(crate) fn output_text_is_error(text: &str) -> bool {
         || t.starts_with("Error:") || t.starts_with("error:")
 }
 
-/// 输出行渲染：报错红色加粗，正常不设颜色（默认色）
-pub(crate) fn output_label(line: &OutputLine) -> egui::Label {
-    if line.error {
+/// 输出行渲染：报错红色加粗，正常不设颜色（默认色）。
+/// 输出区用虚拟滚动（只画可见行），每行必须等高：
+/// 右侧小框单行截断（悬停看全文、展开面板横向滚动看全文），
+/// 展开面板不折行横向滚动。长行不再折成多行撑乱行高，
+/// 十万行输出也只布局屏幕上那十几行，界面不再被拖卡。
+pub(crate) fn output_label(line: &OutputLine, extend: bool)
+    -> egui::Label {
+    let label = if line.error {
         egui::Label::new(egui::RichText::new(&line.text)
             .color(egui::Color32::from_rgb(255, 59, 48)).strong())
     } else {
         egui::Label::new(&line.text)
+    };
+    if extend { label.extend() } else { label.truncate() }
+}
+
+/// 把一段输出文本按物理行拆进输出列表：试运行 print 的文本
+/// 里带换行时拆成多行（每行等高，虚拟滚动行高才对得上），
+/// 整段的报错标红状态逐行保留；无换行时原样一行。
+pub(crate) fn append_output_text(lines: &mut Vec<OutputLine>,
+                                 text: String) {
+    if !text.contains('\n') {
+        lines.push(OutputLine::new(text));
+        return;
+    }
+    let error = output_text_is_error(&text);
+    lines.reserve(text.matches('\n').count() + 1);
+    for part in text.split('\n') {
+        lines.push(OutputLine {
+            text: part.strip_suffix('\r').unwrap_or(part).to_string(),
+            error,
+        });
+    }
+}
+
+/// 试运行事件快照拼回输出：只保留试运行开始前的 base_len 行，
+/// 再拼本次输出。此前把旧输出整表克隆两遍（开始存一份、
+/// 事件回来再克隆一份），旧输出十万行时光克隆就卡一下；
+/// 现在只记行数、截断后原地拼接，旧行一个字节不复制。
+pub(crate) fn replace_trial_output(lines: &mut Vec<OutputLine>,
+                                   base_len: usize,
+                                   output: Vec<String>) {
+    lines.truncate(base_len);
+    lines.reserve(output.len());
+    for text in output {
+        append_output_text(lines, text);
     }
 }
 
@@ -1412,6 +1711,12 @@ pub(crate) struct App {
     // 属性菜单打开前状态：菜单内直接改参数不经 snapshot，
     // 首次变更时把前置状态入撤销栈，改参数可撤销
     pub(crate) context_menu_pre: Option<((Vec<Block>, Vec<String>, Vec<String>), String)>,
+    // 右键记事本：正在编辑注释的积木（链下标, 子积木路径）；
+    // 内容直接写积木 note，随项目/自动保存，生成 # 注释
+    pub(crate) note_editor: Option<(usize, Vec<u8>)>,
+    pub(crate) note_editor_rect: Option<egui::Rect>, // 上帧矩形，画布屏蔽
+    // 打开记事本前状态：首次改动时入撤销栈（同属性框做法）
+    pub(crate) note_editor_pre: Option<((Vec<Block>, Vec<String>, Vec<String>), String)>,
     pub(crate) canvas_rect: Option<egui::Rect>,
     pub(crate) drag_chain: Option<usize>, // 正在拖拽的链（松手判定删除/吸附，不依赖 drag_stopped）
     pub(crate) drag_grab: egui::Vec2, // 整链抓取偏移（画布坐标）：绝对定位防增量丢帧假连接
@@ -1483,7 +1788,7 @@ pub(crate) struct App {
     pub(crate) ai_blocks_prompt: String,
     pub(crate) ai_blocks_msg: String,
     pub(crate) ai_blocks_rx: Option<std::sync::mpsc::Receiver<Result<AiReply, String>>>,
-    pub(crate) ai_blocks_from_floating: bool, // 本次生成是否由悬浮助手发起，结果回写聊天记录
+    pub(crate) ai_blocks_conversation: Option<u64>, // 悬浮发起生成的对话 id，结果回写该对话
     pub(crate) ai_blocks_pending_cache_key: Option<String>,
     pub(crate) ai_blocks_input_tokens: usize,
     pub(crate) trial_rx: Option<std::sync::mpsc::Receiver<TrialEvent>>,
@@ -1491,18 +1796,21 @@ pub(crate) struct App {
     pub(crate) trial_prompt: Option<String>, // 试运行等待输入的提示（弹窗）
     pub(crate) trial_input_text: String,
     pub(crate) trial_input_focus: bool,
-    pub(crate) trial_output_base: Vec<OutputLine>, // 本次试运行前的输出，事件快照拼在其后
+    pub(crate) trial_output_base_len: usize, // 本次试运行前的输出行数，事件快照截断到此行数后拼接（不克隆旧输出）
     pub(crate) update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
     pub(crate) update_status: Option<UpdateStatus>, // 仅手动检测更新时显示
     pub(crate) update_manual: bool,
     pub(crate) show_ai_assistant: bool,       // 右下角悬浮 AI 助手面板
-    pub(crate) ai_input: String,
-    pub(crate) ai_messages: Vec<(bool, String)>, // (是否用户, 内容)
+    pub(crate) show_ai_conversation_list: bool, // 面板内对话列表视图
+    pub(crate) ai_conversations: Vec<AiConversation>, // 多对话，最新在前
+    pub(crate) ai_active_conversation: u64,
+    pub(crate) ai_next_conversation_id: u64,
     pub(crate) ai_rx: Option<std::sync::mpsc::Receiver<Result<AiReply, String>>>,
+    pub(crate) ai_pending_conversation: Option<u64>, // 在途对话请求所属对话
     pub(crate) ai_answer_cache: HashMap<String, String>, // 相同问题同上下文复用，0 token
     pub(crate) ai_pending_cache_key: Option<String>,
     pub(crate) ai_pending_input_tokens: usize,
-    pub(crate) ai_last_usage: String, // 本次用量一行（真实 usage 或估算/缓存）
+    pub(crate) ai_blocks_last_usage: String, // 代码生成用量（配置页/悬浮共用流程）
     pub(crate) ai_assistant_rect: Option<egui::Rect>, // 上帧矩形，画布屏蔽点击/缩放
     pub(crate) ai_settings: AiSettings,       // 默认关闭，开关在模块面板，用户自选接口/模型/Key
     pub(crate) ai_config_msg: String,
@@ -1557,8 +1865,9 @@ impl Default for App {
         // 旧自动保存里锁定下拉槽误嵌的表达式弹出、恢复下拉默认值
         sanitize_locked_slots(&mut canvas0);
         let (auto_update0, mut enabled_ext0, favorite_ext0, recent_ext0,
-             ai_settings0, custom_ext0, lang_en0, flyout_width0) =
-            load_settings();
+             ai_settings0, custom_ext0, lang_en0, flyout_width0,
+             ai_conversations0, ai_active_conversation0,
+             ai_next_conversation_id0) = load_settings();
         set_ui_en(lang_en0);
         for id in project_ext0 {
             if !enabled_ext0.contains(&id) { enabled_ext0.push(id); }
@@ -1589,6 +1898,7 @@ impl Default for App {
                modules: modules0, new_module_input: String::new(),
                module_msg: String::new(), flyout_drag: None, canvas_rect: None,
                detach_drag: None, detach_grab: egui::Vec2::ZERO, context_menu: None, context_menu_just_opened: false, context_menu_pre: None,
+               note_editor: None, note_editor_rect: None, note_editor_pre: None,
                workspace_menu: None, workspace_menu_just_opened: false,
                confirm_delete_all: false,
                drag_chain: None, drag_grab: egui::Vec2::ZERO, drag_last_pos: None,
@@ -1633,20 +1943,23 @@ impl Default for App {
                code_reverse_msg: String::new(),
                ai_blocks_prompt: String::new(),
                ai_blocks_msg: String::new(), ai_blocks_rx: None,
-               ai_blocks_from_floating: false,
+               ai_blocks_conversation: None,
                ai_blocks_pending_cache_key: None, ai_blocks_input_tokens: 0,
                trial_rx: None, trial_reply_tx: None, trial_prompt: None,
                trial_input_text: String::new(), trial_input_focus: false,
-               trial_output_base: Vec::new(),
+               trial_output_base_len: 0,
                update_rx: None, update_status: None, update_manual: false,
                show_ai_assistant: false,
-               ai_input: String::new(),
-               ai_messages: Vec::new(),
+               show_ai_conversation_list: false,
+               ai_conversations: ai_conversations0,
+               ai_active_conversation: ai_active_conversation0,
+               ai_next_conversation_id: ai_next_conversation_id0,
                ai_rx: None,
+               ai_pending_conversation: None,
                ai_answer_cache: HashMap::new(),
                ai_pending_cache_key: None,
                ai_pending_input_tokens: 0,
-               ai_last_usage: String::new(),
+               ai_blocks_last_usage: String::new(),
                ai_assistant_rect: None,
                ai_settings: ai_settings0,
                ai_config_msg: String::new(),
@@ -1701,6 +2014,10 @@ impl eframe::App for App {
                 self.trial_input_reply(None); // 取消输入，试运行报错停止
             } else if self.inline_edit.is_some() {
                 self.inline_edit = None; // 取消填值，不写回
+            } else if self.note_editor.is_some() {
+                self.note_editor = None;
+                self.note_editor_rect = None;
+                self.note_editor_pre = None;
             } else if self.context_menu.is_some() {
                 self.context_menu = None;
                 self.context_menu_pre = None;
@@ -1718,8 +2035,12 @@ impl eframe::App for App {
                 self.code_panel_rect = None;
             } else if self.show_soul_panel {
                 self.show_soul_panel = false;
+            } else if self.show_ai_assistant
+                && self.show_ai_conversation_list {
+                self.show_ai_conversation_list = false;
             } else if self.show_ai_assistant {
                 self.show_ai_assistant = false;
+                self.save_all_settings();
             } else if self.show_extension_manager {
                 self.show_extension_manager = false;
                 self.ext_panel_drag = None;
@@ -1848,11 +2169,13 @@ impl eframe::App for App {
                 }
             }
         }
-        // AI 助手结果回 UI（后台线程请求，不卡界面）
+        // AI 助手结果回 UI（后台线程请求，不卡界面）：
+        // 结果只回写发起请求的对话，切换到别的对话不串话；
+        // 发起对话已被删除则丢弃，不把它复活。
         if let Some(rx) = &self.ai_rx {
             match rx.try_recv() {
                 Ok(Ok(reply)) => {
-                    self.ai_last_usage = format_ai_usage(
+                    let usage = format_ai_usage(
                         self.ai_pending_input_tokens, &reply);
                     if let Some(key) = self.ai_pending_cache_key.take() {
                         if self.ai_answer_cache.len() >= 50 {
@@ -1860,21 +2183,33 @@ impl eframe::App for App {
                         }
                         self.ai_answer_cache.insert(key, reply.text.clone());
                     }
-                    self.ai_messages.push((false, reply.text));
+                    if let Some(id) = self.ai_pending_conversation.take() {
+                        self.ai_set_conversation_usage(id, usage);
+                        self.ai_push_message(id, false, reply.text);
+                    }
                     self.ai_rx = None;
+                    self.save_all_settings();
                 }
                 Ok(Err(err)) => {
                     self.ai_pending_cache_key = None;
-                    self.ai_last_usage = format!(
+                    let usage = format!(
                         "本次请求失败（发送估算约 {} token，未缓存）",
                         self.ai_pending_input_tokens);
-                    self.ai_messages.push((false, format!("出错了：{err}")));
+                    if let Some(id) = self.ai_pending_conversation.take() {
+                        self.ai_set_conversation_usage(id, usage);
+                        self.ai_push_message(
+                            id, false, format!("出错了：{err}"));
+                    }
                     self.ai_rx = None;
+                    self.save_all_settings();
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.ai_messages.push((false,
-                        "出错了：AI 请求线程异常结束，请重试。".into()));
+                    if let Some(id) = self.ai_pending_conversation.take() {
+                        self.ai_push_message(id, false,
+                            "出错了：AI 请求线程异常结束，请重试。".into());
+                    }
                     self.ai_rx = None;
+                    self.save_all_settings();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(
@@ -1959,7 +2294,7 @@ impl eframe::App for App {
         if let Some(rx) = &self.ai_blocks_rx {
             match rx.try_recv() {
                 Ok(Ok(reply)) => {
-                    self.ai_last_usage = format_ai_usage(
+                    self.ai_blocks_last_usage = format_ai_usage(
                         self.ai_blocks_input_tokens, &reply);
                     if let Some(key) =
                             self.ai_blocks_pending_cache_key.take() {
@@ -1969,28 +2304,28 @@ impl eframe::App for App {
                         self.ai_answer_cache
                             .insert(key, reply.text.clone());
                     }
-                    let usage = format!("（{}）", self.ai_last_usage);
+                    let usage = format!("（{}）", self.ai_blocks_last_usage);
                     self.apply_ai_blocks_answer(&reply.text, &usage);
                     self.ai_blocks_rx = None;
                 }
                 Ok(Err(err)) => {
                     self.ai_blocks_pending_cache_key = None;
                     self.set_ai_blocks_error(format!("错误：{err}"));
-                    if self.ai_blocks_from_floating {
-                        self.ai_messages.push((false,
-                            self.ai_blocks_msg.clone()));
-                        self.ai_blocks_from_floating = false;
+                    if let Some(id) = self.ai_blocks_conversation.take() {
+                        self.ai_push_message(
+                            id, false, self.ai_blocks_msg.clone());
                     }
+                    self.save_all_settings();
                     self.ai_blocks_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.set_ai_blocks_error(
                         "错误：AI 生成代码线程异常结束，请重试。".into());
-                    if self.ai_blocks_from_floating {
-                        self.ai_messages.push((false,
-                            self.ai_blocks_msg.clone()));
-                        self.ai_blocks_from_floating = false;
+                    if let Some(id) = self.ai_blocks_conversation.take() {
+                        self.ai_push_message(
+                            id, false, self.ai_blocks_msg.clone());
                     }
+                    self.save_all_settings();
                     self.ai_blocks_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -2050,13 +2385,16 @@ impl eframe::App for App {
         }
         let typing = ctx.memory(|m| m.focused().is_some())
             || self.inline_edit.is_some();
-        if !typing && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
+        if !typing && self.note_editor.is_none()
+            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
             if ctx.input(|i| i.modifiers.shift) { self.redo(); } else { self.undo(); }
         }
-        if !typing && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Y)) {
+        if !typing && self.note_editor.is_none()
+            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Y)) {
             self.redo();
         }
         if !typing && self.context_menu.is_none()
+            && self.note_editor.is_none()
             && ctx.input(|i| i.key_pressed(egui::Key::Delete)
                              || i.key_pressed(egui::Key::Backspace)) {
             if let Some(i) = self.selected {
@@ -2502,13 +2840,19 @@ impl eframe::App for App {
             // 不随行数长高把下方试运行/终端/AI 输入往下压。
             // auto_shrink 双关 + min/max 同高，空输出时也占满固定高。
             let out_h = if searching { 120.0 } else { 190.0 };
+            // 虚拟滚动：只布局/绘制可见的十几行。此前十万行
+            // 输出每帧全量建 Label 排版，窗口直接未响应；
+            // 现在行数再多每帧成本恒定，滚动/复制全部不受影响。
+            let output = &self.output;
+            let row_h = ui.text_style_height(&egui::TextStyle::Body);
             egui::ScrollArea::vertical().id_salt("out")
                 .auto_shrink([false, false])
                 .min_scrolled_height(out_h)
-                .max_height(out_h).stick_to_bottom(true).show(ui, |ui| {
+                .max_height(out_h).stick_to_bottom(true)
+                .show_rows(ui, row_h, output.len(), |ui, range| {
                 ui.set_min_width(ui.available_width());
-                for line in &self.output {
-                    let resp = ui.add(output_label(line)
+                for line in &output[range] {
+                    let resp = ui.add(output_label(line, false)
                         .sense(egui::Sense::click()));
                     if resp.secondary_clicked() {
                         copy_line = Some(line.text.clone());
@@ -2723,12 +3067,18 @@ impl eframe::App for App {
                                 .color(egui::Color32::from_rgb(52, 199, 89)));
                         }
                     });
+                    // 与右侧小框同一虚拟滚动：只画可见行，
+                    // 长行不折行、横向滚动看全文
+                    let output = &self.output;
+                    let row_h =
+                        ui.text_style_height(&egui::TextStyle::Body);
                     egui::ScrollArea::both().id_salt("output_full")
                         .auto_shrink([false, false])
                         .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in &self.output {
-                                let r = ui.add(output_label(line)
+                        .show_rows(ui, row_h, output.len(),
+                                   |ui, range| {
+                            for line in &output[range] {
+                                let r = ui.add(output_label(line, true)
                                     .sense(egui::Sense::click()));
                                 if r.secondary_clicked() {
                                     copy_line_full = Some(line.text.clone());
@@ -2746,6 +3096,68 @@ impl eframe::App for App {
             if !open {
                 self.show_output_panel = false;
                 self.output_panel_rect = None;
+            }
+        }
+
+        // 右键记事本：注释不在积木栏，右键积木点「记事本」打开；
+        // 内容直接写积木 note，随项目/自动保存，生成代码时写成
+        // 该积木上方的 # 注释。窗口可拖动缩放，Esc/点叉关闭，
+        // 改动即保存（无保存按钮），首次改动入撤销栈。
+        if let Some((head, path)) = self.note_editor.clone() {
+            if head >= self.canvas.len()
+                || self.canvas[head].get_path(&path).is_none() {
+                self.note_editor = None;
+                self.note_editor_rect = None;
+                self.note_editor_pre = None;
+            } else {
+                let block_name = self.canvas[head].get_path(&path)
+                    .map(|b| b.prefix_label()).unwrap_or_default();
+                let mut open = true;
+                let resp = egui::Window::new(
+                    if en { "Notepad" } else { "记事本" })
+                    .id(egui::Id::new("block_notepad"))
+                    .open(&mut open)
+                    .order(egui::Order::Foreground)
+                    .default_size([420.0, 360.0])
+                    .min_size([300.0, 220.0])
+                    .resizable(true).movable(true)
+                    .show(ctx, |ui| {
+                        ui.label(egui::RichText::new(&block_name)
+                            .size(12.0)
+                            .color(ui.visuals().weak_text_color()));
+                        let avail = ui.available_size();
+                        let rows = ((avail.y / 19.0).ceil() as usize)
+                            .max(4);
+                        if let Some(b) =
+                            self.canvas[head].get_mut_path(&path) {
+                            fixed_multiline_input(ui, "block_notepad_text",
+                                &mut b.note,
+                                if en { "Write a note" }
+                                else { "写注释" },
+                                avail, rows, false, true);
+                        }
+                    });
+                if let Some(resp) = resp {
+                    self.note_editor_rect = Some(resp.response.rect);
+                }
+                // 首次改动：打开前状态入撤销栈（只入一次）
+                if let Some((pre, pre_json)) = self.note_editor_pre.take() {
+                    if serde_json::to_string(&self.canvas)
+                        .unwrap_or_default() != pre_json {
+                        self.undo_stack.push(pre);
+                        if self.undo_stack.len() > 100 {
+                            self.undo_stack.remove(0);
+                        }
+                        self.redo_stack.clear();
+                    } else {
+                        self.note_editor_pre = Some((pre, pre_json));
+                    }
+                }
+                if !open {
+                    self.note_editor = None;
+                    self.note_editor_rect = None;
+                    self.note_editor_pre = None;
+                }
             }
         }
 
@@ -3622,6 +4034,7 @@ impl eframe::App for App {
                                         !self.ai_settings.assistant_on;
                                     if !self.ai_settings.assistant_on {
                                         self.show_ai_assistant = false;
+                                        self.show_ai_conversation_list = false;
                                     }
                                     self.save_all_settings();
                                 }
@@ -4126,6 +4539,8 @@ impl eframe::App for App {
                     || self.reverse_panel_rect.map(|r| r.contains(pointer))
                         .unwrap_or(false)
                     || self.output_panel_rect.map(|r| r.contains(pointer))
+                        .unwrap_or(false)
+                    || self.note_editor_rect.map(|r| r.contains(pointer))
                         .unwrap_or(false)
                     || self.flyout_rect.map(|r| r.contains(pointer))
                         .unwrap_or(false)).unwrap_or(false);
@@ -4986,7 +5401,7 @@ impl eframe::App for App {
                 self.context_menu = None;
             } else {
                 #[derive(Clone, Copy, PartialEq)]
-                enum MenuAction { Copy, Delete, Detach, DetachInput(u8), Rename }
+                enum MenuAction { Copy, Delete, Detach, DetachInput(u8), Rename, Note }
                 let mut menu_action: Option<MenuAction> = None;
                 let mut close = false;
                 let mut menu_pos = pos; // 标题栏拖动后的新位置
@@ -5006,6 +5421,8 @@ impl eframe::App for App {
                     format!("RB-{:02} · 链「{}」{} · {}",
                             head + 1, head_name, path_name, block_name)
                 };
+                let has_note = self.canvas[head].get_path(&path)
+                    .map(|b| b.has_note()).unwrap_or(false);
                 let has_param = self.canvas[head].get_path(&path)
                     .map(|b| (b.has_param() || b.kind == "logic_bool"
                               || b.kind == "hw_pin")
@@ -5077,6 +5494,18 @@ impl eframe::App for App {
                             } else { None };
                             if detach_btn.map(|b| b.clicked()).unwrap_or(false) {
                                 menu_action = Some(MenuAction::Detach);
+                                close = true;
+                            }
+                            let btn = ui.add_sized([menu_w, 26.0],
+                                egui::Button::new(match (en, has_note) {
+                                    (true, true) => "Notepad \u{25cf}",
+                                    (true, false) => "Notepad",
+                                    (false, true) => "记事本 \u{25cf}",
+                                    (false, false) => "记事本",
+                                }));
+                            interactive.push(btn.rect);
+                            if btn.clicked() {
+                                menu_action = Some(MenuAction::Note);
                                 close = true;
                             }
                             // 变量/模块重命名（块身菜单内完成）
@@ -5597,6 +6026,14 @@ impl eframe::App for App {
                         }
                         self.rename_input.clear();
                     }
+                    Some(MenuAction::Note) => {
+                        self.note_editor = Some((head, path.clone()));
+                        self.note_editor_pre = Some((
+                            (self.canvas.clone(), self.variables.clone(),
+                             self.modules.clone()),
+                            serde_json::to_string(&self.canvas)
+                                .unwrap_or_default()));
+                    }
                     None => {}
                 }
                 // 属性框钳制在屏幕内：右键靠右/靠下时不溢出看不见
@@ -5743,17 +6180,35 @@ impl eframe::App for App {
                                 ui.set_max_width(content_w);
                                 ui.set_max_height(panel_h - 28.0);
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                // 标题行：标志 + 名称 + 状态点 + 关闭图标
+                                // 标题行：标志 + 名称/当前对话 + 状态点
+                                // + 对话列表/新建/关闭图标（无文字）
+                                let mut header_action = "";
+                                let title_w = (content_w - 160.0)
+                                    .clamp(72.0, 176.0);
                                 ui.horizontal(|ui| {
                                     let (mark, _) =
                                         ui.allocate_exact_size(
                                             egui::vec2(32.0, 32.0),
                                             egui::Sense::hover());
                                     draw_ai_mark(ui.painter(), mark);
-                                    ui.label(egui::RichText::new(
-                                        if en { "AI assistant" }
-                                        else { "AI 助手" })
-                                        .strong().size(15.0));
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(title_w, 32.0),
+                                        egui::Layout::top_down(
+                                            egui::Align::LEFT), |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.label(egui::RichText::new(
+                                            if en { "AI assistant" }
+                                            else { "AI 助手" })
+                                            .strong().size(14.0));
+                                        ui.label(egui::RichText::new(
+                                            ai_truncate_to_width(
+                                                &self.ai_current_conversation()
+                                                    .display_title(en),
+                                                title_w))
+                                            .size(10.5)
+                                            .color(ui.visuals()
+                                                .weak_text_color()));
+                                    });
                                     let ready = self.ai_settings
                                         .validate().is_ok();
                                     let (dot, _) =
@@ -5769,220 +6224,421 @@ impl eframe::App for App {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(
                                             egui::Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
                                         if ai_close_button(ui, en) {
-                                            self.show_ai_assistant = false;
+                                            header_action = "close";
+                                        }
+                                        if ai_new_conversation_button(ui, en) {
+                                            header_action = "new";
+                                        }
+                                        if ai_conversation_list_button(
+                                                ui,
+                                                self.show_ai_conversation_list,
+                                                en) {
+                                            header_action = "list";
                                         }
                                     });
                                 });
-                                ui.add_space(10.0);
-                                let chat_content_w =
-                                    ai_chat_content_width(content_w);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("ai_chat")
-                                    // 视口宽高钉死、滑块常显贴右：
-                                    // 不钉宽时气泡长行会把视口和
-                                    // 面板一起撑宽占满屏；滑块占位
-                                    // 恒定，消息多少都不挤动气泡
-                                    .auto_shrink([false, false])
-                                    .scroll_bar_visibility(
-                                        egui::containers::scroll_area::
-                                            ScrollBarVisibility::
-                                                AlwaysVisible)
-                                    .min_scrolled_width(content_w)
-                                    .max_width(content_w)
-                                    .max_height(chat_h)
-                                    .min_scrolled_height(chat_h)
-                                    .stick_to_bottom(true)
-                                    .show(ui, |ui| {
-                                        ui.set_width(chat_content_w);
-                                        ui.set_max_width(chat_content_w);
-                                        if self.ai_messages.is_empty()
-                                            && self.ai_rx.is_none() {
-                                            let (empty, _) =
-                                                ui.allocate_exact_size(
-                                                    egui::vec2(
-                                                        chat_content_w,
-                                                        chat_h),
-                                                    egui::Sense::hover());
-                                            draw_ai_spark(ui.painter(),
-                                                empty.center()
-                                                    + egui::vec2(-8.0, 4.0),
-                                                26.0,
-                                                egui::Color32::
-                                                    from_rgba_unmultiplied(
-                                                        255, 179, 64, 92));
-                                            draw_ai_spark(ui.painter(),
-                                                empty.center()
-                                                    + egui::vec2(24.0, -22.0),
-                                                10.0,
-                                                egui::Color32::
-                                                    from_rgba_unmultiplied(
-                                                        120, 170, 255, 110));
-                                        }
-                                        for (is_user, text)
-                                            in self.ai_messages.clone() {
-                                            let layout = if is_user {
-                                                egui::Layout::right_to_left(
-                                                    egui::Align::TOP)
-                                            } else {
-                                                egui::Layout::left_to_right(
-                                                    egui::Align::TOP)
-                                            };
-                                            // 短消息气泡按最长行收窄，
-                                            // 长消息外宽封顶 78% 后换行
-                                            // （文字宽扣左右内边距）
-                                            let longest = text.lines()
-                                                .map(|line| line.chars()
-                                                    .map(ai_char_width)
-                                                    .sum::<f32>())
-                                                .fold(0.0_f32, f32::max);
-                                            let bubble_w =
-                                                ai_bubble_text_width(
-                                                    longest,
-                                                    chat_content_w);
-                                            // 预换行：长代码/链接等不可断
-                                            // 长行也断在气泡宽内，不撑面板
-                                            let wrapped =
-                                                ai_wrap_bubble_text(
-                                                    &text, bubble_w);
-                                            ui.with_layout(layout, |ui| {
-                                                let fill = if is_user {
-                                                    ai_navy()
-                                                } else {
-                                                    ui.visuals()
-                                                        .faint_bg_color
-                                                };
-                                                egui::Frame::none()
-                                                    .fill(fill)
-                                                    .rounding(14.0)
-                                                    .inner_margin(
-                                                        egui::Margin {
-                                                            left: AI_BUBBLE_PADDING_X / 2.0,
-                                                            right: AI_BUBBLE_PADDING_X / 2.0,
-                                                            top: 9.0,
-                                                            bottom: 9.0,
-                                                        })
-                                                    .show(ui, |ui| {
-                                                        ui.set_width(bubble_w);
-                                                        ui.set_max_width(
-                                                            bubble_w);
-                                                        // 字号钉 14px，
-                                                        // 与字宽估算同一把尺
-                                                        ui.label(
-                                                            egui::RichText::new(
-                                                                &wrapped)
-                                                            .size(14.0)
-                                                            .color(
-                                                                if is_user {
-                                                                    egui::Color32::WHITE
-                                                                } else {
-                                                                    ui.visuals()
-                                                                        .text_color()
-                                                                }));
-                                                    });
-                                            });
-                                            ui.add_space(8.0);
-                                        }
-                                        if self.ai_rx.is_some() || self.ai_blocks_rx.is_some() {
-                                            ui.with_layout(
-                                                egui::Layout::left_to_right(
-                                                    egui::Align::TOP), |ui| {
-                                                egui::Frame::none()
-                                                    .fill(ui.visuals()
-                                                        .faint_bg_color)
-                                                    .rounding(14.0)
-                                                    .inner_margin(
-                                                        egui::Margin {
-                                                            left: 12.0,
-                                                            right: 12.0,
-                                                            top: 10.0,
-                                                            bottom: 10.0,
-                                                        })
-                                                    .show(ui, |ui| {
-                                                        let (dots, _) = ui
-                                                            .allocate_exact_size(
-                                                                egui::vec2(
-                                                                    34.0,
-                                                                    10.0),
-                                                                egui::Sense::hover());
-                                                        let time = ui.ctx()
-                                                            .input(|i| i.time);
-                                                        for i in 0..3 {
-                                                            let phase =
-                                                                ((time * 2.4)
-                                                                    + i as f64
-                                                                        * 0.33)
-                                                                    .fract();
-                                                            let alpha =
-                                                                (70.0 + phase
-                                                                    * 150.0)
-                                                                    as u8;
-                                                            ui.painter()
-                                                                .circle_filled(
-                                                                    dots.left_center()
-                                                                        + egui::vec2(
-                                                                            5.0 + i as f32 * 12.0,
-                                                                            0.0),
-                                                                    3.2,
-                                                                    egui::Color32::
-                                                                        from_rgba_unmultiplied(
-                                                                            255, 179, 64,
-                                                                            alpha));
-                                                        }
-                                                    });
-                                            });
-                                        }
-                                    });
-                                if self.ai_last_usage.is_empty() {
-                                    ui.add_space(15.0);
-                                } else {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(
-                                            egui::Align::Center), |ui| {
-                                        ui.label(egui::RichText::new(
-                                            &self.ai_last_usage)
-                                            .size(11.0)
-                                            .color(ui.visuals()
-                                                .weak_text_color()));
-                                    });
+                                match header_action {
+                                    "close" => {
+                                        self.show_ai_assistant = false;
+                                        self.show_ai_conversation_list = false;
+                                        self.save_all_settings();
+                                    }
+                                    "new" => self.ai_new_conversation(),
+                                    "list" => {
+                                        self.show_ai_conversation_list =
+                                            !self.show_ai_conversation_list;
+                                    }
+                                    _ => {}
                                 }
-                                ui.add_space(8.0);
-                                // 输入区：328px 固定宽输入框（右侧
-                                // 滑块常显）+ 圆形发送图标，正好
-                                // 填满面板内容宽，不随文字变宽
-                                let mut send_clicked = false;
-                                let mut ctrl_enter = false;
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    let resp = fixed_multiline_input(ui,
-                                        "ai_chat_input", &mut self.ai_input,
-                                        if en { "Ask anything" }
-                                        else { "问点什么" },
-                                        egui::vec2(
-                                            ai_chat_input_width(content_w),
-                                            AI_PROMPT_INPUT_HEIGHT),
-                                        2, false, true);
-                                    ctrl_enter = resp.has_focus()
-                                        && ui.input(|i| i.modifiers.ctrl
-                                            && i.key_pressed(
-                                                egui::Key::Enter));
-                                    ui.vertical(|ui| {
-                                        ui.add_space(8.0);
-                                        let can_send = self.ai_rx.is_none()
-                                            && self.ai_blocks_rx.is_none()
-                                            && !self.ai_input.trim()
-                                                .is_empty();
-                                        send_clicked = ai_send_button(
-                                            ui, can_send, en);
+                                ui.add_space(10.0);
+                                let active_id =
+                                    self.ai_active_conversation;
+                                let active_messages = self
+                                    .ai_current_conversation()
+                                    .messages.clone();
+                                let active_usage = self
+                                    .ai_current_conversation()
+                                    .last_usage.clone();
+                                let active_thinking =
+                                    self.ai_pending_conversation
+                                        == Some(active_id)
+                                    || self.ai_blocks_conversation
+                                        == Some(active_id);
+                                if self.show_ai_conversation_list {
+                                    // 对话列表：点行切换，行尾垃圾桶删除；
+                                    // 当前对话琥珀点 + 浅底标明
+                                    let list_h =
+                                        (panel_h - 122.0).max(180.0);
+                                    let list_content_w =
+                                        ai_chat_content_width(content_w);
+                                    let conversations =
+                                        self.ai_conversations.clone();
+                                    let mut select_id = None;
+                                    let mut delete_id = None;
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("ai_conversations")
+                                        .auto_shrink([false, false])
+                                        .scroll_bar_visibility(
+                                            egui::containers::scroll_area::
+                                                ScrollBarVisibility::
+                                                    AlwaysVisible)
+                                        .min_scrolled_width(content_w)
+                                        .max_width(content_w)
+                                        .max_height(list_h)
+                                        .min_scrolled_height(list_h)
+                                        .show(ui, |ui| {
+                                            ui.set_width(list_content_w);
+                                            ui.set_max_width(list_content_w);
+                                            for conversation in conversations {
+                                                let is_active =
+                                                    conversation.id == active_id;
+                                                let pending =
+                                                    self.ai_pending_conversation
+                                                        == Some(conversation.id)
+                                                    || self.ai_blocks_conversation
+                                                        == Some(conversation.id);
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut()
+                                                        .item_spacing.x = 4.0;
+                                                    let row_w =
+                                                        (list_content_w - 38.0)
+                                                            .max(120.0);
+                                                    let (row, resp) = ui
+                                                        .allocate_exact_size(
+                                                            egui::vec2(
+                                                                row_w, 54.0),
+                                                            egui::Sense::click());
+                                                    let painter = ui.painter();
+                                                    if is_active
+                                                        || resp.hovered() {
+                                                        painter.rect_filled(
+                                                            row, 12.0,
+                                                            if is_active {
+                                                                egui::Color32::
+                                                                    from_rgba_unmultiplied(
+                                                                        255, 179, 64, 34)
+                                                            } else {
+                                                                ui.visuals()
+                                                                    .faint_bg_color
+                                                            });
+                                                    }
+                                                    if is_active {
+                                                        painter.circle_filled(
+                                                            row.left_center()
+                                                                + egui::vec2(
+                                                                    12.0, 0.0),
+                                                            3.6, ai_accent());
+                                                    }
+                                                    let text_x = row.left()
+                                                        + if is_active {
+                                                            24.0
+                                                        } else { 12.0 };
+                                                    let text_w =
+                                                        (row.right() - text_x
+                                                            - 10.0).max(40.0);
+                                                    painter.text(
+                                                        egui::pos2(
+                                                            text_x,
+                                                            row.top() + 8.0),
+                                                        egui::Align2::LEFT_TOP,
+                                                        ai_truncate_to_width(
+                                                            &conversation
+                                                                .display_title(en),
+                                                            text_w),
+                                                        egui::FontId::proportional(14.0),
+                                                        ui.visuals().text_color());
+                                                    let subtitle = if pending {
+                                                        if en {
+                                                            "Thinking…".into()
+                                                        } else {
+                                                            "思考中…".into()
+                                                        }
+                                                    } else if let Some((_, last)) =
+                                                            conversation
+                                                                .messages.last() {
+                                                        ai_truncate_to_width(
+                                                            last, text_w)
+                                                    } else if en {
+                                                        "No messages".into()
+                                                    } else {
+                                                        "暂无消息".into()
+                                                    };
+                                                    painter.text(
+                                                        egui::pos2(
+                                                            text_x,
+                                                            row.top() + 30.0),
+                                                        egui::Align2::LEFT_TOP,
+                                                        subtitle,
+                                                        egui::FontId::proportional(11.0),
+                                                        ui.visuals()
+                                                            .weak_text_color());
+                                                    if resp.on_hover_cursor(
+                                                            egui::CursorIcon::
+                                                                PointingHand)
+                                                            .clicked() {
+                                                        select_id =
+                                                            Some(conversation.id);
+                                                    }
+                                                    if ai_delete_conversation_button(
+                                                            ui, en) {
+                                                        delete_id =
+                                                            Some(conversation.id);
+                                                    }
+                                                });
+                                                ui.add_space(6.0);
+                                            }
+                                        });
+                                    ui.add_space(8.0);
+                                    let new_button = egui::Button::new(
+                                        egui::RichText::new(
+                                            if en { "+ New chat" }
+                                            else { "+ 新建对话" })
+                                            .strong()
+                                            .color(egui::Color32::WHITE))
+                                        .fill(ai_navy())
+                                        .rounding(12.0);
+                                    if ui.add_sized(
+                                            [content_w, 44.0],
+                                            new_button).clicked() {
+                                        self.ai_new_conversation();
+                                    }
+                                    if let Some(id) = delete_id {
+                                        self.ai_delete_conversation(id);
+                                    } else if let Some(id) = select_id {
+                                        self.ai_select_conversation(id);
+                                    }
+                                } else {
+                                    let chat_content_w =
+                                        ai_chat_content_width(content_w);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("ai_chat", active_id))
+                                        // 视口宽高钉死、滑块常显贴右：
+                                        // 不钉宽时气泡长行会把视口和
+                                        // 面板一起撑宽占满屏；滑块占位
+                                        // 恒定，消息多少都不挤动气泡
+                                        .auto_shrink([false, false])
+                                        .scroll_bar_visibility(
+                                            egui::containers::scroll_area::
+                                                ScrollBarVisibility::
+                                                    AlwaysVisible)
+                                        .min_scrolled_width(content_w)
+                                        .max_width(content_w)
+                                        .max_height(chat_h)
+                                        .min_scrolled_height(chat_h)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            ui.set_width(chat_content_w);
+                                            ui.set_max_width(chat_content_w);
+                                            if active_messages.is_empty()
+                                                && !active_thinking {
+                                                let (empty, _) =
+                                                    ui.allocate_exact_size(
+                                                        egui::vec2(
+                                                            chat_content_w,
+                                                            chat_h),
+                                                        egui::Sense::hover());
+                                                draw_ai_spark(ui.painter(),
+                                                    empty.center()
+                                                        + egui::vec2(-8.0, 4.0),
+                                                    26.0,
+                                                    egui::Color32::
+                                                        from_rgba_unmultiplied(
+                                                            255, 179, 64, 92));
+                                                draw_ai_spark(ui.painter(),
+                                                    empty.center()
+                                                        + egui::vec2(24.0, -22.0),
+                                                    10.0,
+                                                    egui::Color32::
+                                                        from_rgba_unmultiplied(
+                                                            120, 170, 255, 110));
+                                            }
+                                            for (is_user, text)
+                                                in active_messages.clone() {
+                                                let layout = if is_user {
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::TOP)
+                                                } else {
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::TOP)
+                                                };
+                                                // 短消息气泡按最长行收窄，
+                                                // 长消息外宽封顶 78% 后换行
+                                                // （文字宽扣左右内边距）
+                                                let longest = text.lines()
+                                                    .map(|line| line.chars()
+                                                        .map(ai_char_width)
+                                                        .sum::<f32>())
+                                                    .fold(0.0_f32, f32::max);
+                                                let bubble_w =
+                                                    ai_bubble_text_width(
+                                                        longest,
+                                                        chat_content_w);
+                                                // 预换行：长代码/链接等不可断
+                                                // 长行也断在气泡宽内，不撑面板
+                                                let wrapped =
+                                                    ai_wrap_bubble_text(
+                                                        &text, bubble_w);
+                                                ui.with_layout(layout, |ui| {
+                                                    let fill = if is_user {
+                                                        ai_navy()
+                                                    } else {
+                                                        ui.visuals()
+                                                            .faint_bg_color
+                                                    };
+                                                    egui::Frame::none()
+                                                        .fill(fill)
+                                                        .rounding(14.0)
+                                                        .inner_margin(
+                                                            egui::Margin {
+                                                                left: AI_BUBBLE_PADDING_X / 2.0,
+                                                                right: AI_BUBBLE_PADDING_X / 2.0,
+                                                                top: 9.0,
+                                                                bottom: 9.0,
+                                                            })
+                                                        .show(ui, |ui| {
+                                                            ui.set_width(bubble_w);
+                                                            ui.set_max_width(
+                                                                bubble_w);
+                                                            // 字号钉 14px，
+                                                            // 与字宽估算同一把尺
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    &wrapped)
+                                                                .size(14.0)
+                                                                .color(
+                                                                    if is_user {
+                                                                        egui::Color32::WHITE
+                                                                    } else {
+                                                                        ui.visuals()
+                                                                            .text_color()
+                                                                    }));
+                                                        });
+                                                });
+                                                ui.add_space(8.0);
+                                            }
+                                            if active_thinking {
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::TOP), |ui| {
+                                                    egui::Frame::none()
+                                                        .fill(ui.visuals()
+                                                            .faint_bg_color)
+                                                        .rounding(14.0)
+                                                        .inner_margin(
+                                                            egui::Margin {
+                                                                left: 12.0,
+                                                                right: 12.0,
+                                                                top: 10.0,
+                                                                bottom: 10.0,
+                                                            })
+                                                        .show(ui, |ui| {
+                                                            let (dots, _) = ui
+                                                                .allocate_exact_size(
+                                                                    egui::vec2(
+                                                                        34.0,
+                                                                        10.0),
+                                                                    egui::Sense::hover());
+                                                            let time = ui.ctx()
+                                                                .input(|i| i.time);
+                                                            for i in 0..3 {
+                                                                let phase =
+                                                                    ((time * 2.4)
+                                                                        + i as f64
+                                                                            * 0.33)
+                                                                        .fract();
+                                                                let alpha =
+                                                                    (70.0 + phase
+                                                                        * 150.0)
+                                                                        as u8;
+                                                                ui.painter()
+                                                                    .circle_filled(
+                                                                        dots.left_center()
+                                                                            + egui::vec2(
+                                                                                5.0 + i as f32 * 12.0,
+                                                                                0.0),
+                                                                        3.2,
+                                                                        egui::Color32::
+                                                                            from_rgba_unmultiplied(
+                                                                                255, 179, 64,
+                                                                                alpha));
+                                                            }
+                                                        });
+                                                });
+                                            }
+                                        });
+                                    if active_usage.is_empty() {
+                                        ui.add_space(15.0);
+                                    } else {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(
+                                                egui::Align::Center), |ui| {
+                                            ui.label(egui::RichText::new(
+                                                ai_truncate_to_width(
+                                                    &active_usage,
+                                                    content_w))
+                                                .size(11.0)
+                                                .color(ui.visuals()
+                                                    .weak_text_color()));
+                                        });
+                                    }
+                                    ui.add_space(8.0);
+                                    // 输入区：当前对话草稿独立保存，
+                                    // 切换对话不串输入；328px 固定宽
+                                    let mut send_clicked = false;
+                                    let mut ctrl_enter = false;
+                                    let mut draft_changed = false;
+                                    let input_id = format!(
+                                        "ai_chat_input_{active_id}");
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let active_index = self
+                                            .ai_conversations.iter()
+                                            .position(|c| c.id == active_id)
+                                            .unwrap_or(0);
+                                        let resp = fixed_multiline_input(ui,
+                                            &input_id,
+                                            &mut self.ai_conversations
+                                                [active_index].input,
+                                            if en { "Ask anything" }
+                                            else { "问点什么" },
+                                            egui::vec2(
+                                                ai_chat_input_width(content_w),
+                                                AI_PROMPT_INPUT_HEIGHT),
+                                            2, false, true);
+                                        draft_changed = resp.changed();
+                                        ctrl_enter = resp.has_focus()
+                                            && ui.input(|i| i.modifiers.ctrl
+                                                && i.key_pressed(
+                                                    egui::Key::Enter));
+                                        ui.vertical(|ui| {
+                                            ui.add_space(8.0);
+                                            let can_send =
+                                                self.ai_rx.is_none()
+                                                && self.ai_blocks_rx.is_none()
+                                                && !self.ai_conversations
+                                                    [active_index].input
+                                                    .trim().is_empty();
+                                            send_clicked = ai_send_button(
+                                                ui, can_send, en);
+                                        });
                                     });
-                                });
-                                let can_send = self.ai_rx.is_none()
-                                    && self.ai_blocks_rx.is_none()
-                                    && !self.ai_input.trim().is_empty();
-                                if can_send && (send_clicked || ctrl_enter) {
-                                    let prompt =
-                                        std::mem::take(&mut self.ai_input);
-                                    self.send_ai_message(prompt);
+                                    if draft_changed {
+                                        self.save_all_settings();
+                                    }
+                                    let can_send = self.ai_rx.is_none()
+                                        && self.ai_blocks_rx.is_none()
+                                        && !self.ai_current_conversation()
+                                            .input.trim().is_empty();
+                                    if can_send
+                                        && (send_clicked || ctrl_enter) {
+                                        let prompt = std::mem::take(
+                                            &mut self
+                                                .ai_current_conversation_mut()
+                                                .input);
+                                        self.send_ai_message(prompt);
+                                    }
                                 }
                             });
                     }).response.rect)
@@ -5996,6 +6652,10 @@ impl eframe::App for App {
                                                  || self.ai_blocks_rx.is_some(),
                                              en) {
                         self.show_ai_assistant = !self.show_ai_assistant;
+                        if !self.show_ai_assistant {
+                            self.show_ai_conversation_list = false;
+                            self.save_all_settings();
+                        }
                     }
                 });
             let ai_rect = panel_rect
@@ -6012,10 +6672,13 @@ impl eframe::App for App {
                     .unwrap_or(false);
                 if press_out && release_out {
                     self.show_ai_assistant = false;
+                    self.show_ai_conversation_list = false;
+                    self.save_all_settings();
                 }
             }
         } else {
             self.show_ai_assistant = false;
+            self.show_ai_conversation_list = false;
             self.ai_assistant_rect = None;
         }
 
@@ -6226,7 +6889,9 @@ impl App {
     pub(crate) fn start_ai_blocks_generation(&mut self, prompt: String,
                                               from_floating: bool) -> bool {
         if self.ai_blocks_rx.is_some() { return false; }
-        self.ai_blocks_from_floating = from_floating;
+        self.ai_blocks_conversation = if from_floating {
+            Some(self.ai_active_conversation)
+        } else { None };
         if !self.ai_settings.assistant_on {
             self.set_ai_blocks_error(
                 "错误：AI 助手未启动，请先在「AI 助手配置」页签启动。".into());
@@ -6259,7 +6924,7 @@ impl App {
             &format!("生成代码：{prompt}"), &context);
         if let Some(cached) =
                 self.ai_answer_cache.get(&cache_key).cloned() {
-            self.ai_last_usage =
+            self.ai_blocks_last_usage =
                 "本次用量：缓存命中，0 token（未发请求）".into();
             self.apply_ai_blocks_answer(&cached,
                 "（缓存复用，未发请求）");
@@ -6371,11 +7036,67 @@ impl App {
             self.flyout_cat = None;
         }
     }
+    /// 当前对话（normalize 保证至少一条且当前项存在）。
+    pub(crate) fn ai_current_conversation(&self) -> &AiConversation {
+        self.ai_conversations.iter()
+            .find(|c| c.id == self.ai_active_conversation)
+            .unwrap_or(&self.ai_conversations[0])
+    }
+    pub(crate) fn ai_current_conversation_mut(&mut self)
+        -> &mut AiConversation {
+        let active = self.ai_active_conversation;
+        let index = self.ai_conversations.iter()
+            .position(|c| c.id == active).unwrap_or(0);
+        &mut self.ai_conversations[index]
+    }
+    pub(crate) fn ai_push_message(&mut self, id: u64,
+                                  is_user: bool, text: String) -> bool {
+        ai_conversation_push(&mut self.ai_conversations, id, is_user, text)
+    }
+    pub(crate) fn ai_set_conversation_usage(&mut self, id: u64,
+                                            usage: String) {
+        if let Some(conversation) = self.ai_conversations.iter_mut()
+                .find(|c| c.id == id) {
+            conversation.last_usage = usage;
+        }
+    }
+    /// 新建并切换到新对话（当前空白时复用，不堆空对话）。
+    pub(crate) fn ai_new_conversation(&mut self) {
+        let (active, next) = ai_conversation_create(
+            &mut self.ai_conversations,
+            self.ai_active_conversation,
+            self.ai_next_conversation_id);
+        self.ai_active_conversation = active;
+        self.ai_next_conversation_id = next;
+        self.show_ai_conversation_list = false;
+        self.save_all_settings();
+    }
+    pub(crate) fn ai_select_conversation(&mut self, id: u64) {
+        if self.ai_conversations.iter().any(|c| c.id == id) {
+            self.ai_active_conversation = id;
+            self.show_ai_conversation_list = false;
+            self.save_all_settings();
+        }
+    }
+    /// 删除对话；在途请求不取消，结果回来时因对话不存在而丢弃，
+    /// 不会把已删对话复活。删当前项自动切到剩余第一条。
+    pub(crate) fn ai_delete_conversation(&mut self, id: u64) {
+        let (active, next) = ai_conversation_delete(
+            &mut self.ai_conversations,
+            self.ai_active_conversation, id,
+            self.ai_next_conversation_id);
+        self.ai_active_conversation = active;
+        self.ai_next_conversation_id = next;
+        self.save_all_settings();
+    }
     pub(crate) fn save_all_settings(&self) {
         save_settings(self.auto_update, &self.enabled_extensions,
                       &self.favorite_extensions, &self.recent_extensions,
                       &self.ai_settings, &self.custom_extensions,
-                      self.lang_en, self.flyout_width);
+                      self.lang_en, self.flyout_width,
+                      &self.ai_conversations,
+                      self.ai_active_conversation,
+                      self.ai_next_conversation_id);
     }
     /// 导入校验用的已有模块：剔除已导入自定义模块，
     /// 重复导入同 id 视为更新；内置模块撞 id 仍拒绝。
@@ -6454,6 +7175,9 @@ impl App {
         self.selected = None;
         self.context_menu = None;
         self.context_menu_pre = None;
+        self.note_editor = None;
+        self.note_editor_rect = None;
+        self.note_editor_pre = None;
         self.inline_edit = None;
         self.workspace_menu = None;
         self.confirm_delete_all = false;

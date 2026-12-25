@@ -2365,6 +2365,100 @@
     }
 
     #[test]
+    fn ai_multiple_conversations_create_switch_delete() {
+        // 旧设置无对话：恢复出一条空白对话，当前项与下一 id 可用
+        let (mut conversations, mut active, mut next) =
+            normalize_ai_conversations(Vec::new(), 0, 1);
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(active, conversations[0].id);
+        assert!(next > active);
+        // 当前空白时连点新建不堆空对话
+        let (same, same_next) = ai_conversation_create(
+            &mut conversations, active, next);
+        assert_eq!((same, same_next), (active, next));
+        assert_eq!(conversations.len(), 1);
+        // 首条用户消息定标题，草稿只属于本对话
+        assert!(ai_conversation_push(
+            &mut conversations, active, true,
+            "帮我做一个循迹小车程序，要能避障".into()));
+        assert_eq!(conversations[0].title,
+                   "帮我做一个循迹小车程序，要能避障");
+        conversations[0].input = "第一条草稿".into();
+        let first = active;
+        // 新建插到最前并切换，旧对话历史/草稿原样保留
+        let created = ai_conversation_create(
+            &mut conversations, active, next);
+        active = created.0;
+        next = created.1;
+        assert_ne!(active, first);
+        assert_eq!(conversations[0].id, active);
+        assert!(conversations[0].messages.is_empty());
+        assert!(conversations[0].input.is_empty());
+        assert_eq!(conversations[1].input, "第一条草稿");
+        assert!(ai_conversation_push(
+            &mut conversations, active, true, "什么是 PID".into()));
+        assert!(ai_conversation_push(
+            &mut conversations, first, false, "循迹回复".into()));
+        assert_eq!(conversations[0].messages.len(), 1);
+        assert_eq!(conversations[1].messages.len(), 2);
+        // 切回旧对话只看旧历史；删非当前对话不改变当前项
+        active = first;
+        let second = conversations[0].id;
+        let deleted = ai_conversation_delete(
+            &mut conversations, active, second, next);
+        active = deleted.0;
+        next = deleted.1;
+        assert_eq!(active, first);
+        assert_eq!(conversations.len(), 1);
+        // 已删对话的在途结果丢弃，不复活
+        assert!(!ai_conversation_push(
+            &mut conversations, second, false, "迟到回复".into()));
+        // 删掉最后一条自动留空白对话，面板仍有当前对话
+        let deleted = ai_conversation_delete(
+            &mut conversations, active, first, next);
+        active = deleted.0;
+        next = deleted.1;
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].id, active);
+        assert!(conversations[0].is_blank());
+        assert!(next > active);
+        // 坏 id/重复 id/当前项不存在时修复，标题从首条用户消息补
+        let mut broken = vec![
+            AiConversation::new(0),
+            AiConversation::new(7),
+            AiConversation::new(7),
+        ];
+        broken[1].messages.push((true, "旧对话标题".into()));
+        let (repaired, repaired_active, repaired_next) =
+            normalize_ai_conversations(broken, 999, 3);
+        let ids: Vec<u64> = repaired.iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.iter().all(|id| *id > 0));
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>()
+            .len(), 3);
+        assert_eq!(repaired_active, repaired[0].id);
+        assert!(repaired_next > *ids.iter().max().unwrap());
+        assert_eq!(repaired[1].title, "旧对话标题");
+        // 标题与列表副标题按宽度截断，长文本不撑列表
+        assert!(ai_conversation_title(&"长".repeat(40)).ends_with('…'));
+        let preview = ai_truncate_to_width(&"长".repeat(40), 100.0);
+        assert!(preview.ends_with('…'));
+        assert!(preview.chars().map(ai_char_width).sum::<f32>() <= 100.0);
+        // 持久化往返：历史/草稿/用量随对话保存恢复
+        let mut saved = AiConversation::new(42);
+        saved.title = "循迹".into();
+        saved.messages.push((true, "问题".into()));
+        saved.input = "草稿".into();
+        saved.last_usage = "本次用量：1 token".into();
+        let restored: Vec<AiConversation> = serde_json::from_value(
+            serde_json::to_value(vec![saved]).unwrap()).unwrap();
+        assert_eq!(restored[0].id, 42);
+        assert_eq!(restored[0].messages[0].1, "问题");
+        assert_eq!(restored[0].input, "草稿");
+        assert_eq!(restored[0].last_usage, "本次用量：1 token");
+    }
+
+    #[test]
     fn ai_assistant_user_configured() {
         // AI 显示在模块面板、默认关闭、服务商齐全、无模型预置启用
         let mut settings = AiSettings::default();
@@ -2624,8 +2718,9 @@
 
     #[test]
     fn slot_range_slider_and_clamp() {
-        // 范围槽清单：PWM/SPI 字节 0-255、重复 0-1000、
-        // 舵机角度 0-180、转弯 0-360、速度/亮度/音量 0-100
+        // 范围槽清单：PWM/SPI 字节 0-255、
+        // 舵机角度 0-180、转弯 0-360、速度/亮度/音量 0-100；
+        // 重复次数不设上限，不给滑块、不钳制
         let pwm = Block::hw("hw_pwm_write", "引脚",
                             [10,132,255], "D9", "128");
         assert_eq!(pwm.slot_range(EditField::Value), Some((0, 255)));
@@ -2634,7 +2729,7 @@
                             [10,132,255], "0", "255");
         assert_eq!(spi.slot_range(EditField::Right), Some((0, 255)));
         let repeat = Block::new("repeat", "重复执行", [94,92,230], "10");
-        assert_eq!(repeat.slot_range(EditField::Value), Some((0, 1000)));
+        assert_eq!(repeat.slot_range(EditField::Value), None);
         let servo = Block::new("ext_servo_angle", "舵机转到 角度",
                                [63,81,181], "90");
         assert_eq!(servo.slot_range(EditField::Value), Some((0, 180)));
@@ -2668,6 +2763,92 @@
                                     [94,92,230], "-3");
         let (_, out) = run_block(&bad_repeat);
         assert!(out.iter().any(|l| l.contains("重复次数")), "{out:?}");
+    }
+
+    #[test]
+    fn repeat_no_1000_limit() {
+        // 重复执行不设 1000 次上限：5000 次照常跑完
+        RUN_STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut set_a = Block::new("var_set", "设 A 为",
+                                   [255,55,95], "0");
+        let mut rep = Block::new("repeat", "重复执行",
+                                 [94,92,230], "5000");
+        rep.body = Some(Box::new(
+            Block::new("var_change", "A 增加", [255,55,95], "1")));
+        set_a.next = Some(Box::new(rep));
+        let (vars, out) = run_block(&set_a);
+        assert!(out.is_empty(), "重复 5000 次不应报错: {out:?}");
+        assert_eq!(vars.get("A"), Some(&Value::Num(5000.0)));
+        // 重复执行直到同样不限轮数：跑满 5000 轮才停
+        RUN_STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut set_b = Block::new("var_set", "设 A 为",
+                                   [255,55,95], "0");
+        let mut ru = Block::new("while", "重复执行直到",
+                                [94,92,230], "A >= 5000");
+        ru.body = Some(Box::new(
+            Block::new("var_change", "A 增加", [255,55,95], "1")));
+        set_b.next = Some(Box::new(ru));
+        let (vars, out) = run_block(&set_b);
+        assert!(out.is_empty(), "重复直到 5000 轮不应报错: {out:?}");
+        assert_eq!(vars.get("A"), Some(&Value::Num(5000.0)));
+        // 负数仍报错（只校验非负整数）
+        let bad = Block::new("repeat", "重复执行", [94,92,230], "-3");
+        let (_, out) = run_block(&bad);
+        assert!(out.iter().any(|l| l.contains("非负整数")), "{out:?}");
+    }
+
+    #[test]
+    fn trial_huge_output_virtualized_and_not_cloned() {
+        // 截图场景：重复 380 次套重复 1000 次、i 增加后输出 i。
+        // 步数预算在约十万行输出处停下报错（语义不变），
+        // 性能靠输出区虚拟滚动（只画可见行）而不是砍输出行数
+        RUN_STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut set_i = Block::new("var_set", "设 i 为",
+                                   [255,55,95], "0");
+        set_i.var_name = "i".into();
+        let mut change = Block::new("var_change", "i 增加",
+                                    [255,55,95], "1");
+        change.var_name = "i".into();
+        let mut print = Block::new("text_print", "输出",
+                                   [255,159,10], "");
+        print.input = Some(Box::new(Block::var_block(
+            "var_get", "变量 i".into(), [255,55,95], "", "i")));
+        change.next = Some(Box::new(print));
+        let mut inner = Block::new("repeat", "重复执行",
+                                   [94,92,230], "1000");
+        inner.body = Some(Box::new(change));
+        let mut outer = Block::new("repeat", "重复执行",
+                                   [94,92,230], "380");
+        outer.body = Some(Box::new(inner));
+        set_i.next = Some(Box::new(outer));
+        let (_, out) = run_block(&set_i);
+        assert!(out.len() > 99_000, "输出行数 {}", out.len());
+        assert_eq!(out[out.len() - 2], "99949");
+        assert!(out.last().unwrap().contains("200000"),
+                "{:?}", out.last());
+        // 事件快照拼回：只截断到试运行前行数再拼接，
+        // 不克隆旧输出；print 文本里的换行拆成等高物理行，
+        // 整段报错逐行标红
+        let mut lines = vec![OutputLine::new("旧一".into()),
+                             OutputLine::new("旧二".into()),
+                             OutputLine::new("试运行提示".into())];
+        replace_trial_output(&mut lines, 2, vec![
+            "第一行\n第二行".into(),
+            "错误：坏了\n详情".into(),
+            "".into(),
+        ]);
+        let texts: Vec<&str> = lines.iter()
+            .map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["旧一", "旧二", "第一行", "第二行",
+                           "错误：坏了", "详情", ""]);
+        assert!(!lines[2].error && !lines[3].error);
+        assert!(lines[4].error && lines[5].error);
+        // 试运行中用户清了输出：旧行不复活，结果接在现有行后
+        let mut cleared = vec![OutputLine::new("清后一行".into())];
+        replace_trial_output(&mut cleared, 100_000,
+                             vec!["结果".into()]);
+        assert_eq!(cleared.len(), 2);
+        assert_eq!(cleared[1].text, "结果");
     }
 
     #[test]
@@ -2940,4 +3121,55 @@
         let mut out = Vec::new();
         chain.run(&mut HashMap::new(), &mut out, &map, 0, 0, 0);
         assert_eq!(out, vec!["['U', 'U']".to_string()]);
+    }
+
+    #[test]
+    fn comment_block_removed_note_notepad() {
+        // 逻辑分类不再有注释积木（中英都不出现），
+        // 注释改走右键记事本（积木 note 字段）
+        for en in [false, true] {
+            for cat in categories_lang(en) {
+                for section in &cat.sections {
+                    assert!(section.blocks.iter()
+                        .all(|b| b.kind != "comment"),
+                        "{} {}", cat.name, section.title);
+                }
+            }
+        }
+        // note 随积木序列化往返；空 note 不写进存档；
+        // 旧存档无 note 字段按空处理
+        let mut b = Block::new("text_print", "输出", [255, 159, 10], "1");
+        assert!(!b.has_note());
+        let json = serde_json::to_string(&b).unwrap();
+        assert!(!json.contains("\"note\""), "{json}");
+        b.note = "第一行\n第二行".into();
+        assert!(b.has_note());
+        let json = serde_json::to_string(&b).unwrap();
+        let back: Block = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.note, "第一行\n第二行");
+        let old: Block = serde_json::from_str(
+            r#"{"kind":"text_print","label":"输出","colour":[255,159,10],
+                "value":"1","x":0.0,"y":0.0,"next":null,"body":null,
+                "input":null}"#).unwrap();
+        assert_eq!(old.note, "");
+        // 生成代码：记事本写成本积木上方的 # 注释（多行逐行）
+        assert_eq!(b.code(0), "# 第一行\n# 第二行\nprint(1)\n");
+        // 嵌入表达式的记事本写到宿主语句上方
+        let mut host = Block::new("var_set", "设 A 为", [255, 55, 95], "");
+        host.var_name = "A".into();
+        let mut expr = Block::new("math_number", "数字", [48, 209, 88], "50");
+        expr.note = "阈值".into();
+        host.input = Some(Box::new(expr));
+        assert_eq!(host.code(0), "# 阈值\nA = 50\n");
+        // C 形块腔内积木的记事本带缩进
+        let mut inner = Block::new("text_print", "输出", [255, 159, 10], "2");
+        inner.note = "腔内说明".into();
+        let outer = cblock("repeat", "重复执行", inner);
+        assert!(outer.code(0).contains("  # 腔内说明\n  print(2)\n"),
+                "{}", outer.code(0));
+        // 纯空白记事本不生成注释
+        let mut blank = Block::new("text_print", "输出", [255, 159, 10], "3");
+        blank.note = "  \n ".into();
+        assert!(!blank.has_note());
+        assert_eq!(blank.code(0), "print(3)\n");
     }

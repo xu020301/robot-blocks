@@ -93,6 +93,11 @@ pub(crate) struct Block {
     pub(crate) left_text: String,  // 比较块左值文本（未嵌入表达式时）
     #[serde(default)]
     pub(crate) right_text: String, // 比较块右值文本（未嵌入表达式时）
+    // 右键记事本注释：随积木保存/自动保存，生成代码时写成
+    // 该积木上方的 # 注释；空时不写进存档，旧存档无此字段
+    // 按空处理。逻辑分类不再放注释积木，注释只走记事本。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) note: String,
 }
 
 pub(crate) struct Section { pub(crate) title: String, pub(crate) blocks: Vec<Block> }
@@ -127,21 +132,40 @@ pub(crate) fn py_number_value(text: &str) -> Option<f64> {
             .unwrap_or(t)),
     };
     if body.is_empty() { return None; }
+    // 无下划线的普通数字走零分配快路径：试运行循环里每轮
+    // 都解析槽位文本（如增加量「1」），此前每轮分配
+    // Vec<char>+清理串+小写串三次，十万轮三十万次分配。
     // 下划线位置校验：前须是数字或进制前缀字母，后须是数字
-    let chars: Vec<char> = body.chars().collect();
-    for (i, c) in chars.iter().enumerate() {
-        if *c == '_' {
-            let prev_ok = i > 0 && (chars[i - 1].is_ascii_alphanumeric());
-            let next_ok = chars.get(i + 1)
-                .map(|n| n.is_ascii_alphanumeric()).unwrap_or(false);
-            if !prev_ok || !next_ok { return None; }
+    // （按字节判与按字符判等价：多字节字符的首尾字节都不是
+    // ASCII 字母数字）
+    let cleaned: std::borrow::Cow<'_, str> = if body.contains('_') {
+        let bytes = body.as_bytes();
+        for (i, b) in bytes.iter().enumerate() {
+            if *b == b'_' {
+                let prev_ok = i > 0
+                    && bytes[i - 1].is_ascii_alphanumeric();
+                let next_ok = bytes.get(i + 1)
+                    .map(|n| n.is_ascii_alphanumeric()).unwrap_or(false);
+                if !prev_ok || !next_ok { return None; }
+            }
         }
-    }
-    let cleaned: String = body.chars().filter(|c| *c != '_').collect();
-    // 进制字面量 0x/0o/0b
-    let lower = cleaned.to_ascii_lowercase();
-    for (prefix, radix) in [("0x", 16u32), ("0o", 8), ("0b", 2)] {
-        if let Some(digits) = lower.strip_prefix(prefix) {
+        std::borrow::Cow::Owned(
+            body.chars().filter(|c| *c != '_').collect())
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    };
+    let cleaned: &str = cleaned.as_ref();
+    // 进制字面量 0x/0o/0b（大小写都认，不再整串转小写）
+    let bytes = cleaned.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'0' {
+        let radix = match bytes[1] {
+            b'x' | b'X' => Some(16u32),
+            b'o' | b'O' => Some(8),
+            b'b' | b'B' => Some(2),
+            _ => None,
+        };
+        if let Some(radix) = radix {
+            let digits = &cleaned[2..];
             if digits.is_empty() { return None; }
             let mut v = 0.0f64;
             for c in digits.chars() {
@@ -279,9 +303,6 @@ pub(crate) fn categories_lang(en: bool) -> Vec<Category> {
             ]},
             Section { title: t("函数", "Functions").into(), blocks: vec![
                 Block::new("return", t("返回", "return"), l, ""),
-            ]},
-            Section { title: t("注释", "comment").into(), blocks: vec![
-                Block::new("comment", t("注释", "comment"), l, ""),
             ]},
         ]},
         Category { name: t("循环", "Loops").into(), colour: r, sections: vec![
@@ -2836,7 +2857,8 @@ impl Block {
         Self { kind: kind.into(), label: label.into(), colour, value: value.into(),
                var_name: String::new(),
                x: 0.0, y: 0.0, next: None, body: None, body2: None, input: None,
-               input2: None, left_text: String::new(), right_text: String::new() }
+               input2: None, left_text: String::new(), right_text: String::new(),
+               note: String::new() }
     }
     pub(crate) fn var_block(kind: &str, label: String, colour: [u8; 3], value: &str, var: &str) -> Self {
         let mut b = Self::new(kind, &label, colour, value);
@@ -2886,7 +2908,7 @@ impl Block {
     /// 有固定范围的数值槽：点槽/属性框里给横滑块，滑块本身
     /// 出不了界；手打纯数字超范围时确认即钳到边界（见
     /// clamp_range_text）。表达式/变量仍可嵌入，试运行时
-    /// 按同一范围真校验报错。无固定上限的（延时/频率/周期）
+    /// 按同一范围真校验报错。无固定上限的（重复次数/延时/频率/周期）
     /// 不给滑块，只在试运行校验非负/正整数。
     pub(crate) fn slot_range(&self, field: EditField)
         -> Option<(i32, i32)> {
@@ -2895,8 +2917,7 @@ impl Block {
             // PWM 占空比与 SPI 字节都是 8 位：0-255
             ("hw_pwm_write", Value) | ("hw_spi_write", Value)
             | ("hw_spi_transfer", Right) => (0, 255),
-            // 重复次数试运行上限 1000（防死循环步数预算）
-            ("repeat", Value) => (0, 1000),
+            // 重复次数不设上限，不给滑块、不钳制（只校验非负整数）
             // 舵机角度 0-180 度，小车转弯角度 0-360 度
             ("ext_servo_angle", Value) => (0, 180),
             ("ext_car_turn_left", Value)
@@ -3786,6 +3807,10 @@ impl Block {
             },
             _ => Ok(value),
         }
+    }
+    /// 记事本里有没有内容（纯空白不算）
+    pub(crate) fn has_note(&self) -> bool {
+        !self.note.trim().is_empty()
     }
     pub(crate) fn get_path(&self, path: &[u8]) -> Option<&Block> {
         if path.is_empty() { return Some(self); }

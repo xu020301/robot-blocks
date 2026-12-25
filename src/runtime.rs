@@ -3828,17 +3828,21 @@ impl Block {
         }
         let out_before = out.len();
         let flow = match self.kind.as_str() {
+            // 重复次数不设上限：只校验非负整数，填多少跑多少
+            // （真死循环由全局步数预算兜底，见 run 开头）
             "repeat" => match self.eval_param_num(vars, out, modules, depth) {
                 Ok(v) if !v.is_finite() || v.fract() != 0.0
-                    || v < 0.0 || v > 1000.0 => {
+                    || v < 0.0 => {
                     out.push(format!(
-                        "错误：重复次数须为 0 到 1000 的整数，实际 {v}"));
+                        "错误：重复次数须为非负整数，实际 {v}"));
                     Flow::Error
                 }
                 Ok(v) => {
                     let mut flow = Flow::Normal;
-                    for _ in 0..(v as i64).max(0) {
-                        if let Some(b) = &self.body {
+                    // 腔里没积木时重复多少次都无效果，直接跳过，
+                    // 免得天文数字次数空转
+                    if let Some(b) = &self.body {
+                        for _ in 0..(v as i64).max(0) {
                             match b.run(vars, out, modules, depth,
                                         loop_depth + 1, fn_depth) {
                                 Flow::Break => break,
@@ -3855,14 +3859,24 @@ impl Block {
                 }
             },
             "while" | "repeat_until" => {
-                // 重复执行直到【条件】：条件为真停止、为假执行 body
-                let mut guard = 0;
+                // 重复执行直到【条件】：条件为真停止、为假执行 body，
+                // 次数不设上限。每轮计一步进全局步数预算：条件永远
+                // 不变真且腔里没积木时也不会空转挂死后台线程，
+                // 真死循环仍由步数预算停下报错
                 let mut flow = Flow::Normal;
                 loop {
+                    let steps = RUN_STEPS.fetch_add(1,
+                        std::sync::atomic::Ordering::Relaxed);
+                    if steps > 200_000 {
+                        if steps == 200_001 {
+                            out.push("错误：试运行步数超过 200000，已停止（可能死循环）".into());
+                        }
+                        flow = Flow::Error;
+                        break;
+                    }
                     match self.cond_result(vars, out, modules, depth) {
                         Ok(true) => break,
-                        Ok(false) if guard < 1000 => {
-                            guard += 1;
+                        Ok(false) => {
                             if let Some(b) = &self.body {
                                 match b.run(vars, out, modules, depth,
                                             loop_depth + 1, fn_depth) {
@@ -3871,10 +3885,6 @@ impl Block {
                                     ret @ (Flow::Return(_) | Flow::Error) => { flow = ret; break; }
                                 }
                             }
-                        }
-                        Ok(false) => {
-                            out.push("错误：重复执行直到循环超过 1000 次，已停止（可能死循环）".into());
-                            break;
                         }
                         Err(e) => {
                             out.push(format!("错误：{e}（重复执行直到条件）"));
@@ -4739,8 +4749,16 @@ impl Block {
                 let cur = vars.get(self.var()).and_then(|v| v.as_num());
                 match (cur, self.eval_param_num(vars, out, modules, depth)) {
                     (Some(cur), Ok(delta)) => {
-                        vars.insert(self.var().to_string(),
-                                    Value::Num(cur + delta));
+                        // 原地改已有槽位：循环里每轮 insert 都要
+                        // 新分配键字符串，十万轮就是十万次分配。
+                        // 增量求值若把变量删了则按原语义重新插入
+                        match vars.get_mut(self.var()) {
+                            Some(slot) => *slot = Value::Num(cur + delta),
+                            None => {
+                                vars.insert(self.var().to_string(),
+                                            Value::Num(cur + delta));
+                            }
+                        }
                     }
                     (None, _) => out.push(format!(
                         "错误：空值：变量 {} 未赋值或不是数值", self.var())),
@@ -4848,9 +4866,12 @@ impl App {
             initial.push(
                 "提示：没有「程序开始」帽子块，本次执行所有积木链".into());
         }
-        // 后台线程真执行：input 积木暂停等弹窗填写，界面不卡死
-        self.trial_output_base = self.output.clone();
-        self.output.extend(initial.iter().cloned().map(OutputLine::from));
+        // 后台线程真执行：input 积木暂停等弹窗填写，界面不卡死。
+        // 只记旧输出行数不克隆整表：旧输出十万行时克隆本身就卡
+        self.trial_output_base_len = self.output.len();
+        for line in &initial {
+            append_output_text(&mut self.output, line.clone());
+        }
         let (tx, rx) = std::sync::mpsc::channel::<TrialEvent>();
         let (reply_tx, reply_rx) =
             std::sync::mpsc::channel::<Option<String>>();
@@ -4860,6 +4881,8 @@ impl App {
             TRIAL_IO.with(|io| *io.borrow_mut() = Some((tx.clone(), reply_rx)));
             RUN_STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
             let mut out = initial;
+            // 循环里大量输出时少几次扩容搬运（字符串逐个搬）
+            out.reserve(4096);
             let result = std::panic::catch_unwind(
                 std::panic::AssertUnwindSafe(|| {
                     let mut vars = HashMap::new();
@@ -4898,15 +4921,17 @@ impl App {
         for ev in events {
             match ev {
                 TrialEvent::Input { prompt, output } => {
-                    self.output = self.trial_output_base.clone();
-                    self.output.extend(output.into_iter().map(OutputLine::from));
+                    replace_trial_output(&mut self.output,
+                                         self.trial_output_base_len,
+                                         output);
                     self.trial_prompt = Some(prompt);
                     self.trial_input_text.clear();
                     self.trial_input_focus = true;
                 }
                 TrialEvent::Done(output) => {
-                    self.output = self.trial_output_base.clone();
-                    self.output.extend(output.into_iter().map(OutputLine::from));
+                    replace_trial_output(&mut self.output,
+                                         self.trial_output_base_len,
+                                         output);
                     self.trial_rx = None;
                     self.trial_reply_tx = None;
                     self.trial_prompt = None;

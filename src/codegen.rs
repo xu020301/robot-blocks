@@ -289,9 +289,48 @@ impl Block {
             }
         }
     }
+    /// 记事本注释 -> 代码注释行（每行一条 #，空行写 #）
+    pub(crate) fn note_code(&self, indent: usize) -> String {
+        if !self.has_note() { return String::new(); }
+        let pad = "  ".repeat(indent);
+        let mut out = String::new();
+        for line in self.note.trim().lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                out += &format!("{pad}#\n");
+            } else {
+                out += &format!("{pad}# {line}\n");
+            }
+        }
+        out
+    }
+    /// 嵌入表达式（含其嵌套输入）的记事本注释：表达式本身
+    /// 生成不了一行，注释统一写到宿主语句上方
+    pub(crate) fn expr_note_code(&self, indent: usize) -> String {
+        let mut out = self.note_code(indent);
+        if let Some(e) = &self.input {
+            out += &e.expr_note_code(indent);
+        }
+        if let Some(e) = &self.input2 {
+            out += &e.expr_note_code(indent);
+        }
+        out
+    }
     pub(crate) fn code(&self, indent: usize) -> String {
         let pad = "  ".repeat(indent);
         let mut out = String::new();
+        // 记事本注释写在本积木上方；嵌入表达式的注释一并
+        // 写到宿主上方（py_try 的 input/input2 是语句链，
+        // 各自 code() 时带自己的注释，这里不重复收集）
+        out += &self.note_code(indent);
+        if self.kind != "py_try" {
+            if let Some(e) = &self.input {
+                out += &e.expr_note_code(indent);
+            }
+            if let Some(e) = &self.input2 {
+                out += &e.expr_note_code(indent);
+            }
+        }
         match self.kind.as_str() {
             "program_start" => {} // 帽子入口：本身不生成代码，下方链照常生成
             "repeat" => {
@@ -478,7 +517,11 @@ impl Block {
         let pad = "  ".repeat(indent);
         match &self.body2 {
             Some(b) if b.kind == "elif" => {
-                let mut out = format!("{pad}elif {}:\n", b.param());
+                let mut out = b.note_code(indent);
+                if let Some(e) = &b.input {
+                    out += &e.expr_note_code(indent);
+                }
+                out += &format!("{pad}elif {}:\n", b.param());
                 out += &b.body_code(indent);
                 out += &b.else_code(indent);
                 if let Some(next) = &b.next {
