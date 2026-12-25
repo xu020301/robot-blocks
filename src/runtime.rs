@@ -4205,7 +4205,12 @@ impl Block {
                 if self.has_param() {
                     let def = ext_block_def(&self.kind).unwrap();
                     // 文本参数（显示文本/WiFi名称/消息）按文本校验，空值真报错
-                    let check = if def.param_text {
+                    let check = if self.kind == "ext_led_color"
+                        && self.input.is_none() {
+                        // 色值真解析，旧值/非法回退默认色不报错
+                        let _ = parse_led_color(&self.value);
+                        Ok(0.0)
+                    } else if def.param_text {
                         if self.input.is_none() && self.value.trim().is_empty() {
                             Err("空值：文本参数未填写".to_string())
                         } else {

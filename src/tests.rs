@@ -2256,7 +2256,7 @@
             Block::var_block("module_call", "调用 f".into(), [0,168,150], "", "f"),
             Block::new("ext_car_forward", "小车前进 速度", [231,76,60], "50"),
             Block::new("ext_car_stop", "小车停止", [231,76,60], ""),
-            Block::new("ext_led_on", "点亮LED 亮度", [255,193,7], "80"),
+            Block::new("ext_led_on", "点亮LED", [255,193,7], ""),
             Block::new("ext_servo_angle", "舵机转到 角度", [63,81,181], "90"),
         ];
         for drag0 in &stmt_kinds {
@@ -3670,4 +3670,53 @@
         assert!(code.contains(
             "attachInterrupt(digitalPinToInterrupt(2), rb_isr_2, RISING);"),
             "{code}");
+    }
+
+    #[test]
+    fn led_color_hex_roundtrip_and_fallback() {
+        assert_eq!(format_led_color(parse_led_color("#FF0000")), "#FF0000");
+        assert_eq!(format_led_color(parse_led_color("00ff80")), "#00FF80");
+        assert_eq!(format_led_color(parse_led_color("#F00")), "#FF0000");
+        // 旧值/空/非法回退红色
+        for bad in ["", "128", "red", "#GGGGGG", "#12345"] {
+            assert_eq!(parse_led_color(bad), [255, 0, 0], "{bad}");
+            assert_eq!(parse_led_color_strict(bad), None, "{bad}");
+        }
+        assert_eq!(clamp_led_rgb(-5, 128, 300), [0, 128, 255]);
+        // 代码生成带引号
+        let def = ext_block_def("ext_led_color").unwrap();
+        assert!(def.param_text);
+        assert_eq!(def.default_value, "#FF0000");
+    }
+
+    #[test]
+    fn led_module_blocks_reasonable() {
+        // 基础 4 + 效果 4，无假传感块
+        let led = builtin_extensions().into_iter()
+            .find(|e| e.id == "led").unwrap();
+        let kinds: Vec<&str> = led.sections.iter()
+            .flat_map(|s| s.blocks.iter().map(|b| b.kind.as_str()))
+            .collect();
+        assert_eq!(kinds, vec![
+            "ext_led_on", "ext_led_off", "ext_led_color",
+            "ext_led_set_brightness", "ext_led_blink",
+            "ext_led_breathe", "ext_led_rainbow", "ext_led_flow"]);
+        assert!(ext_block_def("ext_led_brightness").is_none());
+        assert!(ext_block_def("ext_led_is_on").is_none());
+        // 默认值与范围槽
+        for (kind, def_v, range) in [
+            ("ext_led_set_brightness", "128", Some((0, 255))),
+            ("ext_led_blink", "3", Some((1, 100))),
+            ("ext_led_breathe", "50", Some((1, 100))),
+            ("ext_led_rainbow", "50", Some((1, 100))),
+            ("ext_led_flow", "50", Some((1, 100))),
+        ] {
+            let def = ext_block_def(kind).unwrap();
+            assert_eq!(def.default_value, def_v, "{kind}");
+            let b = Block::new(kind, &def.label, [255, 193, 7],
+                               &def.default_value);
+            assert_eq!(b.slot_range(EditField::Value), range, "{kind}");
+        }
+        assert!(!ext_block_def("ext_led_on").unwrap().has_param);
+        assert!(!ext_block_def("ext_led_off").unwrap().has_param);
     }

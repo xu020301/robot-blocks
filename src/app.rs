@@ -527,6 +527,99 @@ pub(crate) fn range_slider(ui: &mut egui::Ui, text: &mut String,
     resp.rect
 }
 
+/// LED 调色板：色板网格点选、RGB 滑块、HEX 输入、预览。
+/// 内联编辑与属性框共用；value 恒为 #RRGGBB，hex_buf 是
+/// 手打缓冲（合法才写回）。返回 (色板点选, 控件矩形)。
+pub(crate) fn color_palette_editor(
+    ui: &mut egui::Ui, value: &mut String, hex_buf: &mut String,
+    width: f32) -> (bool, Vec<egui::Rect>) {
+    const PALETTE: [[u8; 3]; 16] = [
+        [255, 0, 0], [255, 128, 0], [255, 255, 0], [0, 200, 0],
+        [0, 255, 255], [0, 0, 255], [128, 0, 255], [255, 0, 255],
+        [255, 105, 180], [165, 42, 42], [128, 128, 128],
+        [255, 255, 255], [0, 0, 0], [255, 215, 0], [0, 128, 128],
+        [0, 0, 128],
+    ];
+    let mut picked = false;
+    let mut rects: Vec<egui::Rect> = Vec::new();
+    let rgb = parse_led_color(value);
+    if hex_buf.is_empty() {
+        *hex_buf = format_led_color(rgb);
+    }
+    // 预览 + 当前色值
+    let row = ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(34.0, 22.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 4.0,
+            egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+        ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(1.0,
+            ui.visuals().widgets.inactive.bg_stroke.color));
+        ui.label(egui::RichText::new(format_led_color(rgb)).strong());
+    });
+    rects.push(row.response.rect);
+    // 色板网格 8x2
+    for chunk in PALETTE.chunks(8) {
+        let row = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for c in chunk {
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(26.0, 26.0), egui::Sense::click());
+                ui.painter().rect_filled(rect, 5.0,
+                    egui::Color32::from_rgb(c[0], c[1], c[2]));
+                let stroke = if *c == rgb {
+                    egui::Stroke::new(2.5,
+                        ui.visuals().selection.stroke.color)
+                } else {
+                    egui::Stroke::new(1.0,
+                        ui.visuals().widgets.inactive.bg_stroke.color)
+                };
+                ui.painter().rect_stroke(rect, 5.0, stroke);
+                rects.push(rect);
+                if resp.clicked() {
+                    *value = format_led_color(*c);
+                    *hex_buf = value.clone();
+                    picked = true;
+                }
+            }
+        });
+        rects.push(row.response.rect);
+    }
+    // RGB 滑块
+    let mut comps = [rgb[0] as i32, rgb[1] as i32, rgb[2] as i32];
+    for (i, label) in ["R", "G", "B"].iter().enumerate() {
+        let row = ui.horizontal(|ui| {
+            ui.label(*label);
+            ui.spacing_mut().slider_width = (width - 90.0).max(80.0);
+            let resp = ui.add(egui::Slider::new(
+                &mut comps[i], 0..=255).show_value(true));
+            rects.push(resp.rect);
+            if resp.changed() {
+                let c = clamp_led_rgb(comps[0], comps[1], comps[2]);
+                *value = format_led_color(c);
+                *hex_buf = value.clone();
+            }
+        });
+        rects.push(row.response.rect);
+    }
+    // HEX 输入：合法才写回，失焦规范化
+    let row = ui.horizontal(|ui| {
+        ui.label("HEX");
+        let resp = ui.add(egui::TextEdit::singleline(hex_buf)
+            .desired_width(90.0));
+        rects.push(resp.rect);
+        if resp.changed() {
+            if let Some(c) = parse_led_color_strict(hex_buf) {
+                *value = format_led_color(c);
+            }
+        }
+        if resp.lost_focus() {
+            *hex_buf = format_led_color(parse_led_color(value));
+        }
+    });
+    rects.push(row.response.rect);
+    (picked, rects)
+}
+
 /// 子功能面板分节标题 + 分割线
 pub(crate) fn section_header(ui: &mut egui::Ui, title: &str) {
     ui.add_space(8.0);
@@ -1316,7 +1409,7 @@ pub(crate) fn block_search_alias(kind: &str) -> &'static str {
     if kind.starts_with("hw_interrupt") {
         return "硬件 中断 触发 上升沿 下降沿 interrupt irq";
     }
-    if kind.starts_with("ext_led") { return "LED 灯 光 亮度 闪烁"; }
+    if kind.starts_with("ext_led") { return "LED 灯 光 颜色 亮度 闪烁 呼吸 彩虹 流水 灯带"; }
     if kind.starts_with("ext_buzzer") { return "蜂鸣器 音乐 音符 旋律 声音"; }
     if kind.starts_with("ext_motor") { return "电机 马达 转动 编码器"; }
     if kind.starts_with("ext_display") { return "显示屏 屏幕 OLED 文本"; }
@@ -1779,6 +1872,9 @@ pub(crate) struct App {
     pub(crate) context_custom_pin: String,
     pub(crate) context_custom_pin_key:
         Option<(usize, Vec<u8>, EditField)>,
+    /// 属性框 LED 色值 HEX 输入缓冲（跨帧持久，目标变化时重置）
+    pub(crate) context_color_hex: String,
+    pub(crate) context_color_key: Option<(usize, Vec<u8>)>,
     pub(crate) serial_ports: Vec<String>,
     pub(crate) serial_selected: String,
     pub(crate) serial_baud: u32,
@@ -2008,6 +2104,8 @@ impl Default for App {
                rename_input: String::new(),
                context_custom_pin: String::new(),
                context_custom_pin_key: None,
+               context_color_hex: String::new(),
+               context_color_key: None,
                serial_ports: vec![], serial_selected: String::new(),
                serial_baud: 115200,
                serial_conn: None,
@@ -5733,11 +5831,32 @@ impl eframe::App for App {
                 let dropdown = b.dropdown_options(edit.field);
                 let pin_field = b.is_pin_field(edit.field);
                 let range = b.slot_range(edit.field);
+                let is_color = b.kind == "ext_led_color"
+                    && edit.field == EditField::Value
+                    && b.input.is_none();
                 let inline_area = egui::Area::new(egui::Id::new("inline_edit"))
                 .order(egui::Order::Foreground)
                     .fixed_pos(screen.min)
                     .show(ctx, |ui| {
-                        if let Some(options) = dropdown {
+                        if is_color {
+                            // LED 色值：调色板+RGB+HEX，色板点选
+                            // 立即确认，滑块/HEX 改缓冲点外确认
+                            egui::Frame::popup(ui.style())
+                                .inner_margin(egui::Margin::same(8.0))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(270.0);
+                                    if edit.custom.is_empty() {
+                                        edit.custom = format_led_color(
+                                            parse_led_color(&edit.text));
+                                        edit.text = edit.custom.clone();
+                                    }
+                                    let (picked, _) =
+                                        color_palette_editor(ui,
+                                            &mut edit.text,
+                                            &mut edit.custom, 250.0);
+                                    if picked { confirm = true; }
+                                });
+                        } else if let Some(options) = dropdown {
                             egui::Frame::popup(ui.style())
                                 .inner_margin(egui::Margin::same(6.0))
                                 .show(ui, |ui| {
@@ -5813,7 +5932,8 @@ impl eframe::App for App {
                 // 下拉选择框：右键任意位置或左键点框外空白取消
                 // （与属性框一致），不写回；文本内联编辑保持失焦确认。
                 // 范围滑块框：右键取消，左键点框外确认（同失焦）。
-                if (dropdown.is_some() || range.is_some()) && !confirm {
+                if (dropdown.is_some() || range.is_some()
+                    || is_color) && !confirm {
                     let pointer_in_popup = ctx.pointer_latest_pos()
                         .map(|pointer| inline_area.response.rect
                             .contains(pointer))
@@ -5841,9 +5961,13 @@ impl eframe::App for App {
                 } else if confirm {
                     // 无变化不入撤销栈、不清重做栈；
                     // 范围槽手打超范围在此钳到边界
-                    let new_text = match range {
-                        Some(r) => clamp_range_text(r, &edit.text),
-                        None => edit.text.trim().to_string(),
+                    let new_text = if is_color {
+                        format_led_color(parse_led_color(&edit.text))
+                    } else {
+                        match range {
+                            Some(r) => clamp_range_text(r, &edit.text),
+                            None => edit.text.trim().to_string(),
+                        }
                     };
                     let old_text = self.canvas[edit.head]
                         .get_path(&edit.path).map(|b| match edit.field {
@@ -6316,6 +6440,25 @@ impl eframe::App for App {
                                             interactive.push(rect);
                                             if let Some(op) = chosen { b.value = op; }
                                         }
+                                    } else if b.kind == "ext_led_color" {
+                                        // LED 色值：与内联共用调色板，
+                                        // 改动即时写回
+                                        let key = (head, path.clone());
+                                        if self.context_color_key.as_ref()
+                                            != Some(&key) {
+                                            self.context_color_hex =
+                                                format_led_color(
+                                                    parse_led_color(
+                                                        &b.value));
+                                            self.context_color_key =
+                                                Some(key);
+                                        }
+                                        let (_, rects) =
+                                            color_palette_editor(ui,
+                                                &mut b.value,
+                                                &mut self.context_color_hex,
+                                                (menu_w - 12.0).max(240.0));
+                                        interactive.extend(rects);
                                     } else {
                                         let te = ui.add(egui::TextEdit::singleline(
                                             &mut b.value).desired_width(menu_w - 12.0));

@@ -497,17 +497,23 @@ pub(crate) fn builtin_extensions() -> Vec<Extension> {
                     "servo[0].angle()", 90.0),
             ]},
         ]},
+        // LED 模块只做灯本身的功能（颜色/亮度/效果），引脚级
+        // 开关与 PWM 走通用硬件分类，不重复；灯没有可读状态，
+        // 不设假传感块（当前亮度/已点亮读不到，已删）
         Extension { id: "led".into(), name: "LED灯".into(),
-            description: "点亮、闪烁、呼吸灯与亮度控制".into(), category: "声光显示".into(), icon: "灯".into(), tags: "LED 灯 光 亮度 闪烁 呼吸".into(),
+            description: "RGB LED/灯带颜色、亮度与灯光效果".into(), category: "声光显示".into(), icon: "灯".into(), tags: "LED 灯 光 颜色 亮度 闪烁 呼吸 彩虹 流水 灯带".into(),
             available: true, colour: [255, 193, 7], sections: vec![
-            ExtensionSection { title: "LED控制".into(), blocks: vec![
-                ExtensionBlock::stmt("ext_led_on", "点亮LED 亮度", "led.on({param})"),
+            ExtensionSection { title: "基础控制".into(), blocks: vec![
+                ExtensionBlock::stmt_no_param("ext_led_on", "点亮LED", "led.on()"),
                 ExtensionBlock::stmt_no_param("ext_led_off", "熄灭LED", "led.off()"),
-                ExtensionBlock::stmt("ext_led_blink", "LED闪烁 次数", "led.blink({param})"),
-                ExtensionBlock::stmt("ext_led_breathe", "LED呼吸灯 速度", "led.breathe({param})"),
-                ExtensionBlock::stmt("ext_led_color", "设置LED颜色 色值", "led.set_color({param})"),
-                ExtensionBlock::sensor("ext_led_brightness", "LED当前亮度", "led.brightness()", 80.0),
-                ExtensionBlock::bool_sensor("ext_led_is_on", "LED已点亮", "led.is_on()", false),
+                ExtensionBlock::stmt_text("ext_led_color", "设置LED颜色 色值", "led.set_color({param})").with_default("#FF0000"),
+                ExtensionBlock::stmt("ext_led_set_brightness", "设置LED亮度 亮度", "led.set_brightness({param})").with_default("128"),
+            ]},
+            ExtensionSection { title: "灯光效果".into(), blocks: vec![
+                ExtensionBlock::stmt("ext_led_blink", "LED闪烁 次数", "led.blink({param})").with_default("3"),
+                ExtensionBlock::stmt("ext_led_breathe", "LED呼吸灯 速度", "led.breathe({param})").with_default("50"),
+                ExtensionBlock::stmt("ext_led_rainbow", "LED彩虹灯 速度", "led.rainbow({param})").with_default("50"),
+                ExtensionBlock::stmt("ext_led_flow", "LED流水灯 速度", "led.flow({param})").with_default("50"),
             ]},
         ]},
         Extension { id: "buzzer".into(), name: "蜂鸣器/音乐".into(),
@@ -2425,6 +2431,19 @@ pub(crate) fn draw_block_depth(ctx: &egui::Context, cache: &mut TexCache, painte
                     origin + slot0.min.to_vec2()*zoom, slot0.size()*zoom);
                 draw_slot(ctx, cache, painter, slot, zoom, depth, &block.input,
                     &block.value, block.is_condition_slot());
+                if block.kind == "ext_led_color" && block.input.is_none() {
+                    // 槽内左侧小色块预览，文本仍居中不遮挡
+                    let c = parse_led_color(&block.value);
+                    let sw = egui::Rect::from_min_size(
+                        slot.min + egui::vec2(5.0, 5.0) * zoom,
+                        egui::vec2(14.0, slot.height() / zoom - 10.0)
+                            * zoom);
+                    painter.rect_filled(sw, 3.0 * zoom,
+                        egui::Color32::from_rgb(c[0], c[1], c[2]));
+                    painter.rect_stroke(sw, 3.0 * zoom,
+                        egui::Stroke::new(1.0,
+                            egui::Color32::from_black_alpha(90)));
+                }
                 if block.input.is_none()
                     && block.dropdown_options(EditField::Value).is_some() {
                     draw_dropdown_arrow(painter, slot, zoom);
@@ -2891,9 +2910,15 @@ impl Block {
             | ("ext_car_set_speed", Value)
             | ("ext_motor_run", Value) | ("ext_motor_reverse", Value)
             | ("ext_servo_speed", Value)
-            | ("ext_led_on", Value) | ("ext_led_breathe", Value)
             | ("ext_display_brightness", Value)
             | ("ext_buzzer_volume", Value) => (0, 100),
+            // LED 亮度 8 位 0-255；闪烁次数 1-100；
+            // 效果速度百分比 1-100（0 等于不动，不给）
+            ("ext_led_set_brightness", Value) => (0, 255),
+            ("ext_led_blink", Value)
+            | ("ext_led_breathe", Value)
+            | ("ext_led_rainbow", Value)
+            | ("ext_led_flow", Value) => (1, 100),
             _ => return None,
         })
     }
@@ -3798,6 +3823,34 @@ impl Block {
             _ => None,
         }
     }
+}
+
+/// LED 色值统一存 #RRGGBB；严格解析（可带 #，3 位展开），
+/// 非法返回 None
+pub(crate) fn parse_led_color_strict(text: &str) -> Option<[u8; 3]> {
+    let t = text.trim().trim_start_matches('#');
+    let hex = |s: &str| u8::from_str_radix(s, 16).ok();
+    match t.len() {
+        6 => Some([hex(&t[0..2])?, hex(&t[2..4])?, hex(&t[4..6])?]),
+        3 => {
+            let c: Vec<char> = t.chars().collect();
+            Some([hex(&format!("{}{}", c[0], c[0]))?,
+                  hex(&format!("{}{}", c[1], c[1]))?,
+                  hex(&format!("{}{}", c[2], c[2]))?])
+        }
+        _ => None,
+    }
+}
+/// 旧值/空/非法回退红色，不报错
+pub(crate) fn parse_led_color(text: &str) -> [u8; 3] {
+    parse_led_color_strict(text).unwrap_or([255, 0, 0])
+}
+pub(crate) fn format_led_color(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+pub(crate) fn clamp_led_rgb(r: i32, g: i32, b: i32) -> [u8; 3] {
+    [r.clamp(0, 255) as u8, g.clamp(0, 255) as u8,
+     b.clamp(0, 255) as u8]
 }
 
 impl ExtensionBlock {
