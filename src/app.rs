@@ -4048,11 +4048,13 @@ impl eframe::App for App {
         // 模块面板（模块列表 / AI 助手配置 / 代码反向生成三页签）
         if self.ext_tab == "ai" { self.ext_tab = "code".into(); }
         if self.show_extension_manager && self.ext_panel_minimized {
-            // 缩小条：单层胶囊「▶ 模块面板 ×」（用户定样式，
-            // 不套面板头部）。点条恢复全尺寸，拖动移条，
-            // × 真关面板，点条外不处理。
+            // 收起头部条（用户定样式）：面板头部原样保留
+            // 标题行+三点+三页签，宽=展开宽。点页签展开
+            // 并切页，点标题展开，拖动移条，× 直接关。
             let screen = ctx.screen_rect();
-            let bar_size = egui::vec2(184.0, 44.0);
+            let bar_w = self.ext_panel_restore_size.x
+                .clamp(360.0, (screen.width() - 16.0).max(360.0));
+            let bar_size = egui::vec2(bar_w, 124.0);
             let bar_pos = ext_panel_snap_pos(clamp_ext_panel_pos(
                 self.ext_panel_min_pos.unwrap_or(screen.min),
                 bar_size, screen));
@@ -4060,6 +4062,9 @@ impl eframe::App for App {
             let mut restore = false;
             let mut close = false;
             let mut close_rect = egui::Rect::NOTHING;
+            let mut tab_rects: Vec<egui::Rect> = Vec::new();
+            let cur_tab = self.ext_tab.clone();
+            let mut chosen_tab: Option<String> = None;
             let bar = egui::Area::new(egui::Id::new("ext_panel_min_bar"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(bar_pos)
@@ -4071,32 +4076,72 @@ impl eframe::App for App {
                                 - egui::vec2(24.0, 16.0));
                             ui.set_max_size(bar_size
                                 - egui::vec2(24.0, 16.0));
-                            ui.horizontal_centered(|ui| {
+                            ui.horizontal(|ui| {
                                 ui.label("▶");
-                                ui.label(if en { "Modules" }
-                                         else { "模块面板" });
+                                ui.label(egui::RichText::new(
+                                    if en { "Modules" }
+                                    else { "模块面板" }).strong());
                                 ui.with_layout(
                                     egui::Layout::right_to_left(
                                         egui::Align::Center),
                                     |ui| {
-                                        let btn = ui.add(egui::Button::new("×").frame(false));
+                                        let btn = ui.add(
+                                            egui::Button::new("×")
+                                                .frame(false));
                                         close_rect = btn.rect;
                                         if btn.clicked() {
                                             close = true;
                                         }
                                     });
                             });
+                            // 三点指示当前页签（同展开面板）
+                            let (grip, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 18.0),
+                                egui::Sense::hover());
+                            for index in 0..3 {
+                                draw_module_light_state(ui.painter(),
+                                    grip.center() + egui::vec2(
+                                        (index as f32 - 1.0) * 16.0, 0.0),
+                                    4.5, ui.visuals().window_fill,
+                                    ext_panel_tab_dot_on(&cur_tab, index),
+                                    ui.visuals().widgets.inactive
+                                        .fg_stroke.color);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let tab_w = (((ui.available_width()
+                                    - 12.0) / 3.0).floor()).max(96.0);
+                                for (tab, label) in [
+                                    ("modules", if en { "Modules" }
+                                     else { "模块" }),
+                                    ("ai_config", if en { "AI settings" }
+                                     else { "AI 助手配置" }),
+                                    ("code", if en { "Code to blocks" }
+                                     else { "代码反向生成" })] {
+                                    let resp = ui.add_sized(
+                                        [tab_w, 34.0],
+                                        egui::Button::new(
+                                            egui::RichText::new(label)
+                                                .strong())
+                                            .selected(cur_tab == tab));
+                                    tab_rects.push(resp.rect);
+                                    if resp.clicked() {
+                                        chosen_tab =
+                                            Some(tab.to_string());
+                                    }
+                                }
+                            });
                         });
                 });
             let bar_rect = bar.response.rect;
             self.ext_panel_rect = Some(bar_rect);
             self.ext_panel_blank = vec![bar_rect];
-            // 拖动/点击自管：按下记起点，拖动移条，松开
-            // 位移小视为点击恢复；× 区域不参与拖动
             if ctx.input(|i| i.pointer.primary_pressed()) {
                 if let Some(pointer) = ctx.pointer_latest_pos() {
                     if bar_rect.contains(pointer)
-                        && !close_rect.contains(pointer) {
+                        && !close_rect.contains(pointer)
+                        && !tab_rects.iter()
+                            .any(|r| r.contains(pointer)) {
                         self.ext_panel_min_drag =
                             Some((pointer, bar_pos));
                     }
@@ -4124,6 +4169,9 @@ impl eframe::App for App {
             if close {
                 self.ext_panel_close();
                 self.ext_panel_swallow_click = true;
+            } else if let Some(tab) = chosen_tab {
+                self.ext_tab = tab;
+                self.ext_panel_restore();
             } else if restore {
                 self.ext_panel_restore();
             }
