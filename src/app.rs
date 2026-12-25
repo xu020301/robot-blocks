@@ -1735,6 +1735,9 @@ pub(crate) struct App {
     // 右键点窗外关窗时，同帧画布不能再开属性框/工作区菜单
     pub(crate) secondary_press_pos: Option<egui::Pos2>,
     pub(crate) swallow_canvas_right_click: bool,
+    // 模块胶囊条点 × 关闭帧吞左键：关闭同帧画布屏蔽随
+    // show=false 失效，点击会穿透画布开属性框/选中积木
+    pub(crate) ext_panel_swallow_click: bool,
     pub(crate) modules: Vec<String>,
     pub(crate) new_module_input: String,
     pub(crate) module_msg: String,
@@ -1983,6 +1986,7 @@ impl Default for App {
                ai_just_opened: false,
                secondary_press_pos: None,
                swallow_canvas_right_click: false,
+               ext_panel_swallow_click: false,
                modules: modules0, new_module_input: String::new(),
                module_msg: String::new(), flyout_drag: None, canvas_rect: None,
                detach_drag: None, detach_grab: egui::Vec2::ZERO, context_menu: None, context_menu_just_opened: false, context_menu_pre: None,
@@ -2115,6 +2119,7 @@ impl eframe::App for App {
         // 吞右键标志只活一帧：帧首清，窗外关窗时置位，
         // 同帧画布工作区/积木右键都读它
         self.swallow_canvas_right_click = false;
+        self.ext_panel_swallow_click = false;
         self.poll_trial(ctx);
         self.poll_download(ctx, now);
         self.flyout_spring.step(dt);
@@ -2165,8 +2170,10 @@ impl eframe::App for App {
                 self.show_ai_assistant = false;
                 self.save_all_settings();
             } else if self.show_extension_manager
-                && !self.ext_panel_minimized {
-                // 模块面板 Esc 不真关，自动缩小成头部条
+                && self.ext_panel_minimized {
+                self.ext_panel_close();
+            } else if self.show_extension_manager {
+                // 模块面板 Esc 不真关，自动缩小成胶囊条
                 self.ext_panel_minimize(ctx.screen_rect());
             } else if self.show_board_picker {
                 // 开发板选择器排在串口监视之前：它由串口菜单
@@ -3104,6 +3111,7 @@ impl eframe::App for App {
                 self.target_lang.name()))
                 .id(egui::Id::new("code_full_panel"))
                 .open(&mut open)
+                .collapsible(false)
                 .order(egui::Order::Foreground)
                 .default_size([640.0, 520.0])
                 .min_size([320.0, 240.0])
@@ -3142,6 +3150,7 @@ impl eframe::App for App {
             let resp = egui::Window::new(if en { "Code to blocks" } else { "代码反向生成" })
                 .id(egui::Id::new("code_reverse_panel"))
                 .open(&mut open)
+                .collapsible(false)
                 .order(egui::Order::Foreground)
                 .default_size([640.0, 520.0])
                 .min_size([420.0, 320.0])
@@ -3207,6 +3216,7 @@ impl eframe::App for App {
             let resp = egui::Window::new(if en { "Output" } else { "输出" })
                 .id(egui::Id::new("output_full_panel"))
                 .open(&mut open)
+                .collapsible(false)
                 .order(egui::Order::Foreground)
                 .default_size([640.0, 520.0])
                 .min_size([320.0, 240.0])
@@ -3283,7 +3293,8 @@ impl eframe::App for App {
                     if en { "Notepad" } else { "记事本" })
                     .id(egui::Id::new("block_notepad"))
                     .open(&mut open)
-                    .order(egui::Order::Foreground)
+                    .collapsible(false)
+                .order(egui::Order::Foreground)
                     .default_size([420.0, 360.0])
                     .min_size([300.0, 220.0])
                     .resizable(true).movable(true)
@@ -3447,6 +3458,7 @@ impl eframe::App for App {
             let serial_resp = egui::Window::new(if en { "Serial monitor" } else { "串口监视" })
                 .id(egui::Id::new("serial_monitor_panel"))
                 .open(&mut serial_open)
+                .collapsible(false)
                 .order(egui::Order::Foreground)
                 .movable(false)
                 .constrain(false) // 自管钳制，同模块面板
@@ -3702,8 +3714,8 @@ impl eframe::App for App {
                 module_panel_entry(ui)
             }).inner;
             if entry_clicked {
-                // 入口三态：未开->开全尺寸，全尺寸->缩小，
-                // 缩小->恢复（模块面板不真关）
+                // 入口展开/收起切换：未开->展开，全尺寸->收起
+                // 成胶囊条，胶囊->展开（真关只点胶囊 ×）
                 if !self.show_extension_manager {
                     self.show_extension_manager = true;
                     self.ext_panel_minimized = false;
@@ -3907,7 +3919,7 @@ impl eframe::App for App {
                     self.canvas_rect.map(|r| r.left()));
                 let mut handle_resp = None;
                 egui::Area::new(egui::Id::new("flyout_resize_handle"))
-                    .order(egui::Order::Foreground)
+                .order(egui::Order::Foreground)
                     .fixed_pos(handle_rect.min)
                     .show(ctx, |ui| {
                         let (_rect, resp) = ui.allocate_exact_size(
@@ -4035,7 +4047,7 @@ impl eframe::App for App {
             // 不套面板头部）。点条恢复全尺寸，拖动移条，
             // × 真关面板，点条外不处理。
             let screen = ctx.screen_rect();
-            let bar_size = egui::vec2(210.0, 46.0);
+            let bar_size = egui::vec2(184.0, 44.0);
             let bar_pos = ext_panel_snap_pos(clamp_ext_panel_pos(
                 self.ext_panel_min_pos.unwrap_or(screen.min),
                 bar_size, screen));
@@ -4062,7 +4074,9 @@ impl eframe::App for App {
                                     egui::Layout::right_to_left(
                                         egui::Align::Center),
                                     |ui| {
-                                        let btn = ui.button("×");
+                                        let btn = ui.add(
+                                            egui::Button::new("×")
+                                                .frame(false));
                                         close_rect = btn.rect;
                                         if btn.clicked() {
                                             close = true;
@@ -4105,13 +4119,8 @@ impl eframe::App for App {
                 }
             }
             if close {
-                self.show_extension_manager = false;
-                self.ext_panel_minimized = false;
-                self.ext_panel_drag = None;
-                self.ext_panel_resize = None;
-                self.ext_panel_rect = None;
-                self.ext_panel_blank.clear();
-                self.show_soul_panel = false;
+                self.ext_panel_close();
+                self.ext_panel_swallow_click = true;
             } else if restore {
                 self.ext_panel_restore();
             }
@@ -4207,6 +4216,7 @@ impl eframe::App for App {
                 panel_size, self.ext_panel_chrome);
             let mut blank_rects: Vec<egui::Rect> = Vec::new();
             let win_resp = egui::Window::new(if en { "Modules" } else { "模块面板" }).open(&mut open)
+                .collapsible(false)
                 .order(egui::Order::Foreground)
                 .movable(false)
                 .constrain(false) // 自管钳制；egui 默认屏幕钳制会让上下拖动差一截
@@ -4715,7 +4725,7 @@ impl eframe::App for App {
                     let colour = egui::Color32::from_rgb(
                         ext.colour[0], ext.colour[1], ext.colour[2]);
                     egui::Area::new(egui::Id::new("ext_hover_preview"))
-                        .order(egui::Order::Foreground)
+                .order(egui::Order::Foreground)
                         .fixed_pos(egui::pos2(
                             (pointer.x + 18.0).min(
                                 ctx.screen_rect().right() - 300.0),
@@ -4829,7 +4839,8 @@ impl eframe::App for App {
             // 指针在模块面板/串口监视上或拖/缩放它们时，
             // 画布不平移不缩放不抢积木拖拽（缩放带在外框外 4px，
             // 屏蔽范围 expand(8) 覆盖）
-            let pointer_over_panel = (self.show_extension_manager
+            let pointer_over_panel = self.ext_panel_swallow_click
+                || (self.show_extension_manager
                 && (self.ext_panel_drag.is_some()
                     || self.ext_panel_resize.is_some()
                     || ctx.pointer_latest_pos().map(|pointer|
@@ -5578,7 +5589,7 @@ impl eframe::App for App {
                 let pin_field = b.is_pin_field(edit.field);
                 let range = b.slot_range(edit.field);
                 let inline_area = egui::Area::new(egui::Id::new("inline_edit"))
-                    .order(egui::Order::Foreground)
+                .order(egui::Order::Foreground)
                     .fixed_pos(screen.min)
                     .show(ctx, |ui| {
                         if let Some(options) = dropdown {
@@ -5757,7 +5768,7 @@ impl eframe::App for App {
                 let menu_w = (title_w + 20.0).clamp(196.0, 300.0);
                 let mut interactive: Vec<egui::Rect> = Vec::new();
                 let area = egui::Area::new(egui::Id::new("block_context_menu"))
-                    .order(egui::Order::Foreground)
+                .order(egui::Order::Foreground)
                     .fixed_pos(pos)
                     .show(ctx, |ui| {
                         egui::Frame::popup(ui.style())
@@ -6475,7 +6486,7 @@ impl eframe::App for App {
                 egui::Id::new("ai_assistant_anim"), self.show_ai_assistant);
             let panel_rect = if self.show_ai_assistant || anim > 0.01 {
                 Some(egui::Area::new(egui::Id::new("ai_assistant_panel"))
-                    .order(egui::Order::Foreground)
+                .order(egui::Order::Foreground)
                     .movable(false)
                     .anchor(egui::Align2::RIGHT_BOTTOM,
                         egui::vec2(-18.0, -82.0 + (1.0 - anim) * 14.0))
@@ -7111,8 +7122,9 @@ impl eframe::App for App {
         if let Some(prompt) = self.trial_prompt.clone() {
             let mut reply: Option<Option<String>> = None;
             egui::Window::new(if en { "Input" } else { "输入" })
+                .collapsible(false)
                 .order(egui::Order::Foreground)
-                .collapsible(false).resizable(false)
+                .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.set_min_width(320.0);
@@ -7439,11 +7451,23 @@ impl App {
     /// 左上角并钳制屏内（宽=恢复宽，高=头部内容 82+chrome）；
     /// SOUL 展开区随之收起，恢复时不自动展开。
     /// show_extension_manager 保持 true。
+    /// 模块面板真关（胶囊条 ×/缩小后点入口/Esc）：一套
+    /// 状态清理，不再有原版开关与缩小状态两层叠加。
+    pub(crate) fn ext_panel_close(&mut self) {
+        self.show_extension_manager = false;
+        self.ext_panel_minimized = false;
+        self.ext_panel_drag = None;
+        self.ext_panel_resize = None;
+        self.ext_panel_min_drag = None;
+        self.ext_panel_rect = None;
+        self.ext_panel_blank.clear();
+        self.show_soul_panel = false;
+    }
     pub(crate) fn ext_panel_minimize(&mut self, screen: egui::Rect) {
         if self.ext_panel_minimized { return; }
         self.ext_panel_restore_pos = self.ext_panel_pos;
         self.ext_panel_restore_size = self.ext_panel_size;
-        let bar = egui::vec2(210.0, 46.0);
+        let bar = egui::vec2(184.0, 44.0);
         let pos = self.ext_panel_pos.unwrap_or(screen.min);
         self.ext_panel_min_pos = Some(clamp_ext_panel_pos(
             pos, bar, screen));
@@ -7587,7 +7611,8 @@ impl App {
         let resp = egui::Window::new(if en { "Boards" } else { "开发板" })
             .id(egui::Id::new("board_picker"))
             .open(&mut open)
-            .order(egui::Order::Foreground)
+            .collapsible(false)
+                .order(egui::Order::Foreground)
             .movable(false)
             .constrain(false) // 自管钳制；egui 默认屏幕钳制会让上下拖动差一截
             .current_pos(panel_pos)
