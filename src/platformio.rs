@@ -440,6 +440,8 @@ fn parse_percent_number(line: &str) -> Option<u8> {
 fn prepare_command(cmd: &mut Command) {
     cmd.env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
+        // 管道下 Python 默认块缓冲，下载进度会攒着不出来
+        .env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -545,8 +547,16 @@ fn run_streaming(mut cmd: Command, tx: &Sender<DownloadEvent>,
         }
         percent = pio_progress_percent(&line, percent)
             .min(max_percent);
-        let status: String = line.chars().take(120).collect();
-        let _ = tx.send(DownloadEvent::Progress(percent, status));
+        // 分隔线行不占状态注释，保留上一条有意义的状态
+        let trimmed = line.trim();
+        let is_separator = !trimmed.is_empty()
+            && trimmed.chars().all(|c| c == '-' || c == '=');
+        if !is_separator {
+            let status: String =
+                line.chars().take(120).collect();
+            let _ = tx.send(
+                DownloadEvent::Progress(percent, status));
+        }
         tail.push(line);
         if tail.len() > 30 {
             tail.remove(0);
