@@ -4052,7 +4052,7 @@ impl eframe::App for App {
             // 不套面板头部）。点条恢复全尺寸，拖动移条，
             // × 真关面板，点条外不处理。
             let screen = ctx.screen_rect();
-            let bar_size = egui::vec2(210.0, 46.0);
+            let bar_size = egui::vec2(184.0, 44.0);
             let bar_pos = ext_panel_snap_pos(clamp_ext_panel_pos(
                 self.ext_panel_min_pos.unwrap_or(screen.min),
                 bar_size, screen));
@@ -4079,7 +4079,7 @@ impl eframe::App for App {
                                     egui::Layout::right_to_left(
                                         egui::Align::Center),
                                     |ui| {
-                                        let btn = ui.button("×");
+                                        let btn = ui.add(egui::Button::new("×").frame(false));
                                         close_rect = btn.rect;
                                         if btn.clicked() {
                                             close = true;
@@ -4769,10 +4769,10 @@ impl eframe::App for App {
             } else if self.ext_panel_just_opened {
                 self.ext_panel_just_opened = false;
             } else if !self.ext_panel_minimized
-                && (self.window_cancelled_outside(
+                && (self.left_clicked_outside(
                         ctx, self.ext_panel_rect)
                     || self.right_blank_clicked(
-                        ctx, &self.ext_panel_blank.clone())) {
+                        ctx, self.ext_panel_rect)) {
                 self.ext_panel_minimize(ctx.screen_rect());
             }
             if code_reverse_generate && self.apply_code_reverse() {
@@ -7472,7 +7472,7 @@ impl App {
         if self.ext_panel_minimized { return; }
         self.ext_panel_restore_pos = self.ext_panel_pos;
         self.ext_panel_restore_size = self.ext_panel_size;
-        let bar = egui::vec2(210.0, 46.0);
+        let bar = egui::vec2(184.0, 44.0);
         let pos = self.ext_panel_pos.unwrap_or(screen.min);
         self.ext_panel_min_pos = Some(clamp_ext_panel_pos(
             pos, bar, screen));
@@ -7492,16 +7492,31 @@ impl App {
         self.ext_panel_size = self.ext_panel_restore_size;
         self.ext_panel_just_opened = true;
     }
-    /// 右键点窗内空白（按下/松开都在空白区）：收起判定，
-    /// 同帧吞右键防画布再开菜单
+    /// 左键点窗外（按下/松开都在窗外）：收起判定，
+    /// 右键窗外不算
+    pub(crate) fn left_clicked_outside(
+        &self, ctx: &egui::Context,
+        rect: Option<egui::Rect>) -> bool {
+        if !ctx.input(|i| i.pointer.primary_clicked()) {
+            return false;
+        }
+        window_cancel_outside(
+            ctx.input(|i| i.pointer.press_origin()),
+            ctx.pointer_latest_pos(), rect, true, false)
+    }
+    /// 右键点窗内（按下/松开都在窗口矩形内）：收起判定，
+    /// 同帧吞右键防画布再开菜单。窗内控件无右键功能，
+    /// 不再只认少数空白区
     pub(crate) fn right_blank_clicked(
         &mut self, ctx: &egui::Context,
-        blank: &[egui::Rect]) -> bool {
+        rect: Option<egui::Rect>) -> bool {
         if !ctx.input(|i| i.pointer.secondary_clicked()) {
             return false;
         }
-        let hit = |p: Option<egui::Pos2>| p.map(|p|
-            blank.iter().any(|r| r.contains(p))).unwrap_or(false);
+        let hit = |p: Option<egui::Pos2>| match (p, rect) {
+            (Some(p), Some(r)) => r.contains(p),
+            _ => false,
+        };
         let clicked = hit(self.secondary_press_pos)
             && hit(ctx.pointer_latest_pos());
         if clicked {
@@ -7521,7 +7536,7 @@ impl App {
     pub(crate) fn board_picker_minimize(
         &mut self, screen: egui::Rect) {
         if self.board_picker_minimized { return; }
-        let bar = egui::vec2(210.0, 46.0);
+        let bar = egui::vec2(184.0, 44.0);
         let pos = self.board_picker_pos.unwrap_or(screen.min);
         self.board_picker_min_pos = Some(clamp_ext_panel_pos(
             pos, bar, screen));
@@ -7545,7 +7560,7 @@ impl App {
             // 收起胶囊「▶ 开发板 ×」：点条展开，拖动移条，
             // × 直接关（同模块面板）
             let screen = ctx.screen_rect();
-            let bar_size = egui::vec2(210.0, 46.0);
+            let bar_size = egui::vec2(184.0, 44.0);
             let bar_pos = ext_panel_snap_pos(clamp_ext_panel_pos(
                 self.board_picker_min_pos.unwrap_or(screen.min),
                 bar_size, screen));
@@ -7573,7 +7588,7 @@ impl App {
                                     egui::Layout::right_to_left(
                                         egui::Align::Center),
                                     |ui| {
-                                        let btn = ui.button("×");
+                                        let btn = ui.add(egui::Button::new("×").frame(false));
                                         close_rect = btn.rect;
                                         if btn.clicked() {
                                             close = true;
@@ -7866,10 +7881,10 @@ impl App {
             self.ext_panel_swallow_click = true;
         } else if self.board_picker_just_opened {
             self.board_picker_just_opened = false;
-        } else if self.window_cancelled_outside(
+        } else if self.left_clicked_outside(
                 ctx, self.board_picker_rect)
             || self.right_blank_clicked(
-                ctx, &self.board_picker_blank.clone()) {
+                ctx, self.board_picker_rect) {
             self.board_picker_minimize(ctx.screen_rect());
         }
     }
