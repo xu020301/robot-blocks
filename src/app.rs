@@ -2127,6 +2127,48 @@ impl eframe::App for App {
         // 同帧画布工作区/积木右键都读它
         self.swallow_canvas_right_click = false;
         self.ext_panel_swallow_click = false;
+        // 全局右键收起：任意位置右键收起当前展开的面板
+        // （模块/开发板收成胶囊，其余窗口关闭），同帧吞
+        // 右键不弹画布菜单。已收起的不再处理
+        if ctx.input(|i| i.pointer.secondary_clicked()) {
+            let screen = ctx.screen_rect();
+            if self.show_board_picker
+                && !self.board_picker_minimized {
+                self.board_picker_minimize(screen);
+                self.swallow_canvas_right_click = true;
+            } else if self.show_extension_manager
+                && !self.ext_panel_minimized {
+                self.ext_panel_minimize(screen);
+                self.swallow_canvas_right_click = true;
+            } else if self.show_serial_monitor {
+                self.show_serial_monitor = false;
+                self.serial_monitor_drag = None;
+                self.serial_monitor_resize = None;
+                self.serial_monitor_rect = None;
+                self.serial_monitor_blank.clear();
+                self.swallow_canvas_right_click = true;
+            } else if self.show_reverse_panel {
+                self.show_reverse_panel = false;
+                self.reverse_panel_rect = None;
+                self.swallow_canvas_right_click = true;
+            } else if self.show_code_panel {
+                self.show_code_panel = false;
+                self.code_panel_rect = None;
+                self.swallow_canvas_right_click = true;
+            } else if self.show_output_panel {
+                self.show_output_panel = false;
+                self.output_panel_rect = None;
+                self.swallow_canvas_right_click = true;
+            } else if self.note_editor.is_some() {
+                self.note_editor = None;
+                self.note_editor_rect = None;
+                self.swallow_canvas_right_click = true;
+            } else if self.show_ai_assistant {
+                self.show_ai_assistant = false;
+                self.save_all_settings();
+                self.swallow_canvas_right_click = true;
+            }
+        }
         self.poll_trial(ctx);
         self.poll_download(ctx, now);
         self.flyout_spring.step(dt);
@@ -4768,10 +4810,8 @@ impl eframe::App for App {
             } else if self.ext_panel_just_opened {
                 self.ext_panel_just_opened = false;
             } else if !self.ext_panel_minimized
-                && (self.left_clicked_outside(
-                        ctx, self.ext_panel_rect)
-                    || self.right_blank_clicked(
-                        ctx, self.ext_panel_rect)) {
+                && self.left_clicked_outside(
+                        ctx, self.ext_panel_rect) {
                 self.ext_panel_minimize(ctx.screen_rect());
             }
             if code_reverse_generate && self.apply_code_reverse() {
@@ -7508,20 +7548,14 @@ impl App {
     /// 不再只认少数空白区
     pub(crate) fn right_blank_clicked(
         &mut self, ctx: &egui::Context,
-        rect: Option<egui::Rect>) -> bool {
+        _rect: Option<egui::Rect>) -> bool {
+        // 右键任意处（窗内空白或画布）都收起当前面板，
+        // 同帧吞右键防画布再开工作区菜单/属性框
         if !ctx.input(|i| i.pointer.secondary_clicked()) {
             return false;
         }
-        let hit = |p: Option<egui::Pos2>| match (p, rect) {
-            (Some(p), Some(r)) => r.contains(p),
-            _ => false,
-        };
-        let clicked = hit(self.secondary_press_pos)
-            && hit(ctx.pointer_latest_pos());
-        if clicked {
-            self.swallow_canvas_right_click = true;
-        }
-        clicked
+        self.swallow_canvas_right_click = true;
+        true
     }
     pub(crate) fn board_picker_close(&mut self) {
         self.show_board_picker = false;
@@ -7881,8 +7915,6 @@ impl App {
         } else if self.board_picker_just_opened {
             self.board_picker_just_opened = false;
         } else if self.left_clicked_outside(
-                ctx, self.board_picker_rect)
-            || self.right_blank_clicked(
                 ctx, self.board_picker_rect) {
             self.board_picker_minimize(ctx.screen_rect());
         }
