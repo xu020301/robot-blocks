@@ -1833,6 +1833,10 @@ pub(crate) struct App {
     pub(crate) board_picker_blank: Vec<egui::Rect>,
     pub(crate) board_picker_rect: Option<egui::Rect>,
     pub(crate) board_picker_just_opened: bool,
+    // 开发板收起胶囊（同模块面板展开/收起规则）
+    pub(crate) board_picker_minimized: bool,
+    pub(crate) board_picker_min_pos: Option<egui::Pos2>,
+    pub(crate) board_picker_min_drag: Option<(egui::Pos2, egui::Pos2)>,
     pub(crate) download_reopen_serial: bool, // PlatformIO 下载结束需重开串口监视
     // 下载后重连串口重试队列：(波特率, 成功开 resync, 已重试次数, 下次时间)
     pub(crate) download_reopen: Option<(u32, bool, u8, f64)>,
@@ -2034,6 +2038,9 @@ impl Default for App {
                board_picker_blank: Vec::new(),
                board_picker_rect: None,
                board_picker_just_opened: false,
+               board_picker_minimized: false,
+               board_picker_min_pos: None,
+               board_picker_min_drag: None,
                download_reopen_serial: false,
                download_reopen: None,
                auto_update: auto_update0,
@@ -2175,14 +2182,11 @@ impl eframe::App for App {
             } else if self.show_extension_manager {
                 // 模块面板 Esc 不真关，自动缩小成胶囊条
                 self.ext_panel_minimize(ctx.screen_rect());
+            } else if self.show_board_picker
+                && self.board_picker_minimized {
+                self.board_picker_close();
             } else if self.show_board_picker {
-                // 开发板选择器排在串口监视之前：它由串口菜单
-                // 打开、常叠在监视窗口上，先关上层
-                self.show_board_picker = false;
-                self.board_picker_drag = None;
-                self.board_picker_resize = None;
-                self.board_picker_rect = None;
-                self.board_picker_blank.clear();
+                self.board_picker_minimize(ctx.screen_rect());
             } else if self.show_serial_monitor {
                 self.show_serial_monitor = false;
                 self.serial_monitor_drag = None;
@@ -2734,6 +2738,7 @@ impl eframe::App for App {
                     if ui.button(self.download_target.label())
                         .clicked() {
                         self.show_board_picker = true;
+                        self.board_picker_minimized = false;
                         self.board_picker_just_opened = true;
                         self.board_picker_search.clear();
                         // 打开时定位到当前板子的分类，
@@ -4047,7 +4052,7 @@ impl eframe::App for App {
             // 不套面板头部）。点条恢复全尺寸，拖动移条，
             // × 真关面板，点条外不处理。
             let screen = ctx.screen_rect();
-            let bar_size = egui::vec2(184.0, 44.0);
+            let bar_size = egui::vec2(210.0, 46.0);
             let bar_pos = ext_panel_snap_pos(clamp_ext_panel_pos(
                 self.ext_panel_min_pos.unwrap_or(screen.min),
                 bar_size, screen));
@@ -4074,9 +4079,7 @@ impl eframe::App for App {
                                     egui::Layout::right_to_left(
                                         egui::Align::Center),
                                     |ui| {
-                                        let btn = ui.add(
-                                            egui::Button::new("×")
-                                                .frame(false));
+                                        let btn = ui.button("×");
                                         close_rect = btn.rect;
                                         if btn.clicked() {
                                             close = true;
@@ -4758,16 +4761,18 @@ impl eframe::App for App {
                         });
                 }
             }
-            // 模块面板不真关：标题栏关闭键、左/右键点窗外
-            // 都自动缩小成头部条（同属性框取消样式，动作换缩小）
+            // 展开时关闭键直接关；左键点窗外、右键点窗内
+            // 空白收起成胶囊（右键窗外同收起）
             if !open {
-                self.ext_panel_minimize(ctx.screen_rect());
-            }
-            if self.ext_panel_just_opened {
+                self.ext_panel_close();
+                self.ext_panel_swallow_click = true;
+            } else if self.ext_panel_just_opened {
                 self.ext_panel_just_opened = false;
-            } else if open && !self.ext_panel_minimized
-                && self.window_cancelled_outside(
-                    ctx, self.ext_panel_rect) {
+            } else if !self.ext_panel_minimized
+                && (self.window_cancelled_outside(
+                        ctx, self.ext_panel_rect)
+                    || self.right_blank_clicked(
+                        ctx, &self.ext_panel_blank.clone())) {
                 self.ext_panel_minimize(ctx.screen_rect());
             }
             if code_reverse_generate && self.apply_code_reverse() {
@@ -7467,7 +7472,7 @@ impl App {
         if self.ext_panel_minimized { return; }
         self.ext_panel_restore_pos = self.ext_panel_pos;
         self.ext_panel_restore_size = self.ext_panel_size;
-        let bar = egui::vec2(184.0, 44.0);
+        let bar = egui::vec2(210.0, 46.0);
         let pos = self.ext_panel_pos.unwrap_or(screen.min);
         self.ext_panel_min_pos = Some(clamp_ext_panel_pos(
             pos, bar, screen));
@@ -7487,6 +7492,44 @@ impl App {
         self.ext_panel_size = self.ext_panel_restore_size;
         self.ext_panel_just_opened = true;
     }
+    /// 右键点窗内空白（按下/松开都在空白区）：收起判定，
+    /// 同帧吞右键防画布再开菜单
+    pub(crate) fn right_blank_clicked(
+        &mut self, ctx: &egui::Context,
+        blank: &[egui::Rect]) -> bool {
+        if !ctx.input(|i| i.pointer.secondary_clicked()) {
+            return false;
+        }
+        let hit = |p: Option<egui::Pos2>| p.map(|p|
+            blank.iter().any(|r| r.contains(p))).unwrap_or(false);
+        let clicked = hit(self.secondary_press_pos)
+            && hit(ctx.pointer_latest_pos());
+        if clicked {
+            self.swallow_canvas_right_click = true;
+        }
+        clicked
+    }
+    pub(crate) fn board_picker_close(&mut self) {
+        self.show_board_picker = false;
+        self.board_picker_minimized = false;
+        self.board_picker_drag = None;
+        self.board_picker_resize = None;
+        self.board_picker_min_drag = None;
+        self.board_picker_rect = None;
+        self.board_picker_blank.clear();
+    }
+    pub(crate) fn board_picker_minimize(
+        &mut self, screen: egui::Rect) {
+        if self.board_picker_minimized { return; }
+        let bar = egui::vec2(210.0, 46.0);
+        let pos = self.board_picker_pos.unwrap_or(screen.min);
+        self.board_picker_min_pos = Some(clamp_ext_panel_pos(
+            pos, bar, screen));
+        self.board_picker_minimized = true;
+        self.board_picker_drag = None;
+        self.board_picker_resize = None;
+        self.board_picker_blank.clear();
+    }
     pub(crate) fn board_picker_window(&mut self,
                                       ctx: &egui::Context,
                                       en: bool) {
@@ -7496,6 +7539,88 @@ impl App {
             self.board_picker_resize = None;
             self.board_picker_rect = None;
             self.board_picker_blank.clear();
+            return;
+        }
+        if self.board_picker_minimized {
+            // 收起胶囊「▶ 开发板 ×」：点条展开，拖动移条，
+            // × 直接关（同模块面板）
+            let screen = ctx.screen_rect();
+            let bar_size = egui::vec2(210.0, 46.0);
+            let bar_pos = ext_panel_snap_pos(clamp_ext_panel_pos(
+                self.board_picker_min_pos.unwrap_or(screen.min),
+                bar_size, screen));
+            self.board_picker_min_pos = Some(bar_pos);
+            let mut restore = false;
+            let mut close = false;
+            let mut close_rect = egui::Rect::NOTHING;
+            let bar = egui::Area::new(
+                egui::Id::new("board_picker_min_bar"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(bar_pos)
+                .show(ctx, |ui| {
+                    egui::Frame::window(ui.style())
+                        .rounding(14.0)
+                        .show(ui, |ui| {
+                            ui.set_min_size(bar_size
+                                - egui::vec2(24.0, 16.0));
+                            ui.set_max_size(bar_size
+                                - egui::vec2(24.0, 16.0));
+                            ui.horizontal_centered(|ui| {
+                                ui.label("▶");
+                                ui.label(if en { "Boards" }
+                                         else { "开发板" });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(
+                                        egui::Align::Center),
+                                    |ui| {
+                                        let btn = ui.button("×");
+                                        close_rect = btn.rect;
+                                        if btn.clicked() {
+                                            close = true;
+                                        }
+                                    });
+                            });
+                        });
+                });
+            let bar_rect = bar.response.rect;
+            self.board_picker_rect = Some(bar_rect);
+            self.board_picker_blank = vec![bar_rect];
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                if let Some(pointer) = ctx.pointer_latest_pos() {
+                    if bar_rect.contains(pointer)
+                        && !close_rect.contains(pointer) {
+                        self.board_picker_min_drag =
+                            Some((pointer, bar_pos));
+                    }
+                }
+            }
+            if let Some((press, start_pos)) =
+                self.board_picker_min_drag {
+                if ctx.input(|i| i.pointer.primary_down()) {
+                    if let Some(pointer) = ctx.pointer_latest_pos() {
+                        self.board_picker_min_pos = Some(
+                            clamp_ext_panel_pos(
+                                start_pos + (pointer - press),
+                                bar_size, screen));
+                        ctx.request_repaint();
+                    }
+                }
+                if ctx.input(|i| i.pointer.primary_released()) {
+                    self.board_picker_min_drag = None;
+                    if ctx.pointer_latest_pos()
+                        .map(|p| (p - press).length() < 5.0)
+                        .unwrap_or(false) {
+                        restore = true;
+                    }
+                }
+            }
+            if close {
+                self.board_picker_close();
+                self.ext_panel_swallow_click = true;
+            } else if restore {
+                self.board_picker_minimized = false;
+                self.board_picker_just_opened = true;
+            }
             return;
         }
         // 过滤缓存：分类/搜索词不变不重算
@@ -7729,22 +7854,23 @@ impl App {
         self.board_picker_blank = blank_rects;
         self.board_picker_search = search;
         self.board_picker_category = category;
-        // 选板只持久化+高亮，窗口保持打开可连续选；只有
-        // 关闭键、点窗外空白、右键窗外、Esc 才关（同属性框）。
-        // 拖动/缩放按下在窗内，点外判定不会误关
+        // 选板只持久化+高亮，窗口保持打开可连续选。展开时
+        // 关闭键直接关；左键点窗外、右键点窗内空白收起
+        // 成胶囊（右键窗外同收起），同模块面板
         if let Some(target) = chosen {
             self.download_target = target;
             self.save_all_settings();
         }
-        if self.board_picker_just_opened {
+        if !open {
+            self.board_picker_close();
+            self.ext_panel_swallow_click = true;
+        } else if self.board_picker_just_opened {
             self.board_picker_just_opened = false;
-        } else if !open || self.window_cancelled_outside(
-            ctx, self.board_picker_rect) {
-            self.show_board_picker = false;
-            self.board_picker_drag = None;
-            self.board_picker_resize = None;
-            self.board_picker_rect = None;
-            self.board_picker_blank.clear();
+        } else if self.window_cancelled_outside(
+                ctx, self.board_picker_rect)
+            || self.right_blank_clicked(
+                ctx, &self.board_picker_blank.clone()) {
+            self.board_picker_minimize(ctx.screen_rect());
         }
     }
     pub(crate) fn save_all_settings(&self) {
