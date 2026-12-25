@@ -2745,6 +2745,39 @@
     }
 
     #[test]
+    fn window_cancel_outside_matches_context_menu_style() {
+        // 窗口取消同属性框：左右键按下松开都在窗外才取消
+        let rect = Some(egui::Rect::from_min_size(
+            egui::pos2(100.0, 100.0), egui::vec2(200.0, 200.0)));
+        let inside = Some(egui::pos2(150.0, 150.0));
+        let outside = Some(egui::pos2(400.0, 400.0));
+        // 窗内左键/右键不取消（连续操作、右键复制行）
+        assert!(!window_cancel_outside(
+            inside, inside, rect, true, false));
+        assert!(!window_cancel_outside(
+            inside, inside, rect, false, true));
+        // 窗外左键/右键取消
+        assert!(window_cancel_outside(
+            outside, outside, rect, true, false));
+        assert!(window_cancel_outside(
+            outside, outside, rect, false, true));
+        // 窗内按下拖出窗外松开不取消；窗外按下窗内松开不取消
+        assert!(!window_cancel_outside(
+            inside, outside, rect, true, false));
+        assert!(!window_cancel_outside(
+            outside, inside, rect, false, true));
+        // 无点击、rect 未测、位置缺失都不取消
+        assert!(!window_cancel_outside(
+            outside, outside, rect, false, false));
+        assert!(!window_cancel_outside(
+            outside, outside, None, true, true));
+        assert!(!window_cancel_outside(
+            None, outside, rect, true, false));
+        assert!(!window_cancel_outside(
+            outside, None, rect, false, true));
+    }
+
+    #[test]
     fn ai_code_inputs_fixed_length() {
         // 容器再宽也不超过固定长度，内容长短不参与尺寸计算
         assert_eq!(fixed_input_length(2000.0, AI_FIXED_INPUT_WIDTH),

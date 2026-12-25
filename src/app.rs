@@ -455,6 +455,23 @@ pub(crate) fn inline_dropdown_cancel(just_opened: bool,
         || (primary_clicked && !pointer_in_popup))
 }
 
+/// 窗口取消判定（与右键属性框同一样式）：左键或右键按下与
+/// 松开都在窗外才取消；窗内点击保持打开可连续操作，窗内
+/// 按下拖出窗外松开不取消（拖选文本/拖动窗口），窗内右键
+/// （如输出窗右键复制行）不取消。rect 为 None（首帧未测）
+/// 不取消。打开当帧守卫由调用方 just_opened 处理。
+pub(crate) fn window_cancel_outside(
+    press_origin: Option<egui::Pos2>,
+    release_pos: Option<egui::Pos2>,
+    rect: Option<egui::Rect>,
+    primary_clicked: bool,
+    secondary_clicked: bool) -> bool {
+    if !primary_clicked && !secondary_clicked { return false; }
+    let (Some(press), Some(release), Some(rect)) =
+        (press_origin, release_pos, rect) else { return false; };
+    !rect.contains(press) && !rect.contains(release)
+}
+
 /// 引脚下拉 + 自定义引脚输入框：下拉是 ATmega328P 编号，
 /// 自定义框适配其它主板（GPIO21/PA5/P1_13/38 等），
 /// 回车或点「确定」归一后确认；不合法时红字提示、不确认。
@@ -1706,6 +1723,18 @@ pub(crate) struct App {
     pub(crate) code_panel_rect: Option<egui::Rect>,
     pub(crate) reverse_panel_rect: Option<egui::Rect>,
     pub(crate) output_panel_rect: Option<egui::Rect>,
+    // 各窗口打开当帧守卫：toggle 按钮在窗外，同帧点击不能
+    // 刚开就被点外取消判定关掉（同属性框 just_opened）
+    pub(crate) code_panel_just_opened: bool,
+    pub(crate) reverse_panel_just_opened: bool,
+    pub(crate) output_panel_just_opened: bool,
+    pub(crate) note_editor_just_opened: bool,
+    pub(crate) ai_just_opened: bool,
+    // 右键按下位置（egui press_origin 只记左键，右键取消
+    // 判定要按下/松开都在窗外，自己记）与关窗帧吞右键：
+    // 右键点窗外关窗时，同帧画布不能再开属性框/工作区菜单
+    pub(crate) secondary_press_pos: Option<egui::Pos2>,
+    pub(crate) swallow_canvas_right_click: bool,
     pub(crate) modules: Vec<String>,
     pub(crate) new_module_input: String,
     pub(crate) module_msg: String,
@@ -1793,6 +1822,8 @@ pub(crate) struct App {
     // 不用 available_height 填满——填满会反撑窗口只能放大
     // 缩不回去（同模块面板实测教训）
     pub(crate) board_picker_size: egui::Vec2,
+    pub(crate) board_picker_rect: Option<egui::Rect>,
+    pub(crate) board_picker_just_opened: bool,
     pub(crate) download_reopen_serial: bool, // PlatformIO 下载结束需重开串口监视
     // 下载后重连串口重试队列：(波特率, 成功开 resync, 已重试次数, 下次时间)
     pub(crate) download_reopen: Option<(u32, bool, u8, f64)>,
@@ -1800,6 +1831,15 @@ pub(crate) struct App {
     pub(crate) extensions: Vec<Extension>,       // 全部可用扩展（内置 + 以后外部 JSON）
     pub(crate) enabled_extensions: Vec<String>,  // 已启用扩展 id（持久化 settings）
     pub(crate) show_extension_manager: bool,
+    // 模块面板不真关：取消动作（点外/右键/Esc/关闭键/入口）
+    // 自动缩小成小条，点小条/展开/入口恢复；缩小前位置尺寸
+    // 存 restore_*，小条位置单独存（拖小条不改恢复位置）
+    pub(crate) ext_panel_minimized: bool,
+    pub(crate) ext_panel_restore_pos: Option<egui::Pos2>,
+    pub(crate) ext_panel_restore_size: egui::Vec2,
+    pub(crate) ext_panel_min_pos: Option<egui::Pos2>,
+    // 缩小条拖动：(按下指针, 按下时小条位置)，松开位移小=点击恢复
+    pub(crate) ext_panel_min_drag: Option<(egui::Pos2, egui::Pos2)>,
     pub(crate) ext_panel_just_opened: bool, // 打开当帧跳过点外关闭，防入口点击同帧误关
     pub(crate) ext_panel_pos: Option<egui::Pos2>,       // 模块面板位置（自管，拖动绝对跟随）
     pub(crate) ext_panel_drag: Option<egui::Vec2>,      // 拖动抓取偏移（指针-面板左上）
@@ -1930,6 +1970,13 @@ impl Default for App {
                show_reverse_panel: false, show_output_panel: false,
                code_panel_rect: None, reverse_panel_rect: None,
                output_panel_rect: None,
+               code_panel_just_opened: false,
+               reverse_panel_just_opened: false,
+               output_panel_just_opened: false,
+               note_editor_just_opened: false,
+               ai_just_opened: false,
+               secondary_press_pos: None,
+               swallow_canvas_right_click: false,
                modules: modules0, new_module_input: String::new(),
                module_msg: String::new(), flyout_drag: None, canvas_rect: None,
                detach_drag: None, detach_grab: egui::Vec2::ZERO, context_menu: None, context_menu_just_opened: false, context_menu_pre: None,
@@ -1970,12 +2017,19 @@ impl Default for App {
                board_picker_cache_key: None,
                board_picker_filtered: vec![],
                board_picker_size: egui::vec2(780.0, 560.0),
+               board_picker_rect: None,
+               board_picker_just_opened: false,
                download_reopen_serial: false,
                download_reopen: None,
                auto_update: auto_update0,
                extensions: all_extensions(),
                enabled_extensions: enabled_ext0,
                show_extension_manager: false, ext_panel_just_opened: false,
+               ext_panel_minimized: false,
+               ext_panel_restore_pos: None,
+               ext_panel_restore_size: egui::vec2(820.0, 700.0),
+               ext_panel_min_pos: None,
+               ext_panel_min_drag: None,
                ext_panel_pos: None, ext_panel_drag: None,
                ext_panel_size: egui::vec2(820.0, 700.0),
                ext_panel_chrome: egui::vec2(16.0, 16.0),
@@ -2042,6 +2096,14 @@ impl eframe::App for App {
         ctx.set_visuals(if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         let now = ctx.input(|i| i.time);
+        // 右键按下位置：窗口取消判定要按下/松开都在窗外，
+        // egui press_origin 只记左键，右键自己记
+        if ctx.input(|i| i.pointer.secondary_pressed()) {
+            self.secondary_press_pos = ctx.pointer_latest_pos();
+        }
+        // 吞右键标志只活一帧：帧首清，窗外关窗时置位，
+        // 同帧画布工作区/积木右键都读它
+        self.swallow_canvas_right_click = false;
         self.poll_trial(ctx);
         self.poll_download(ctx, now);
         self.flyout_spring.step(dt);
@@ -2091,14 +2153,16 @@ impl eframe::App for App {
             } else if self.show_ai_assistant {
                 self.show_ai_assistant = false;
                 self.save_all_settings();
-            } else if self.show_extension_manager {
-                self.show_extension_manager = false;
-                self.ext_panel_drag = None;
-                self.ext_panel_resize = None;
-                self.ext_panel_rect = None;
-                self.ext_panel_blank.clear();
-            } else if self.show_serial_monitor
-                && (self.serial_conn.is_some() || !self.serial_log.is_empty() || !self.serial_connected_port.is_empty()) {
+            } else if self.show_extension_manager
+                && !self.ext_panel_minimized {
+                // 模块面板 Esc 不真关，自动缩小成小条
+                self.ext_panel_minimize(ctx.screen_rect());
+            } else if self.show_board_picker {
+                // 开发板选择器排在串口监视之前：它由串口菜单
+                // 打开、常叠在监视窗口上，先关上层
+                self.show_board_picker = false;
+                self.board_picker_rect = None;
+            } else if self.show_serial_monitor {
                 self.show_serial_monitor = false;
                 self.serial_monitor_drag = None;
                 self.serial_monitor_resize = None;
@@ -2649,6 +2713,7 @@ impl eframe::App for App {
                     if ui.button(self.download_target.label())
                         .clicked() {
                         self.show_board_picker = true;
+                        self.board_picker_just_opened = true;
                         self.board_picker_search.clear();
                         // 打开时定位到当前板子的分类，
                         // MicroPython 则看全部
@@ -2854,7 +2919,9 @@ impl eframe::App for App {
                     if en { "Hide code" } else { "收起代码" }
                 } else if en { "View code" } else { "查看代码" }).clicked() {
                     self.show_code_panel = !self.show_code_panel;
-                    if !self.show_code_panel { self.code_panel_rect = None; }
+                    if self.show_code_panel {
+                        self.code_panel_just_opened = true;
+                    } else { self.code_panel_rect = None; }
                 }
                 if ui.button(if self.show_reverse_panel {
                     if en { "Hide" } else { "收起反向" }
@@ -2862,7 +2929,9 @@ impl eframe::App for App {
                     .on_hover_text(if en { "Paste Python, parse to blocks" } else { "粘贴 Python 代码，解析生成积木" })
                     .clicked() {
                     self.show_reverse_panel = !self.show_reverse_panel;
-                    if !self.show_reverse_panel {
+                    if self.show_reverse_panel {
+                        self.reverse_panel_just_opened = true;
+                    } else {
                         self.reverse_panel_rect = None;
                     }
                 }
@@ -2876,7 +2945,9 @@ impl eframe::App for App {
                     if en { "Hide" } else { "收起" }
                 } else if en { "Expand" } else { "展开" }).clicked() {
                     self.show_output_panel = !self.show_output_panel;
-                    if !self.show_output_panel { self.output_panel_rect = None; }
+                    if self.show_output_panel {
+                        self.output_panel_just_opened = true;
+                    } else { self.output_panel_rect = None; }
                 }
                 if ui.small_button(if en { "Copy all" } else { "复制全部" }).clicked() {
                     ctx.copy_text(self.output.iter().map(|l| l.text.as_str())
@@ -3037,6 +3108,12 @@ impl eframe::App for App {
             if let Some(resp) = resp {
                 self.code_panel_rect = Some(resp.response.rect);
             }
+            if self.code_panel_just_opened {
+                self.code_panel_just_opened = false;
+            } else if self.window_cancelled_outside(
+                ctx, self.code_panel_rect) {
+                open = false;
+            }
             if !open {
                 self.show_code_panel = false;
                 self.code_panel_rect = None;
@@ -3093,6 +3170,12 @@ impl eframe::App for App {
                 });
             if let Some(resp) = resp {
                 self.reverse_panel_rect = Some(resp.response.rect);
+            }
+            if self.reverse_panel_just_opened {
+                self.reverse_panel_just_opened = false;
+            } else if self.window_cancelled_outside(
+                ctx, self.reverse_panel_rect) {
+                open = false;
             }
             if reverse_generate && self.apply_code_reverse() {
                 // 成功关面板看画布新链；失败留在面板改代码
@@ -3152,6 +3235,12 @@ impl eframe::App for App {
             }
             if let Some(resp) = resp {
                 self.output_panel_rect = Some(resp.response.rect);
+            }
+            if self.output_panel_just_opened {
+                self.output_panel_just_opened = false;
+            } else if self.window_cancelled_outside(
+                ctx, self.output_panel_rect) {
+                open = false;
             }
             if !open {
                 self.show_output_panel = false;
@@ -3215,6 +3304,12 @@ impl eframe::App for App {
                     } else {
                         self.note_editor_pre = Some((pre, pre_json));
                     }
+                }
+                if self.note_editor_just_opened {
+                    self.note_editor_just_opened = false;
+                } else if self.window_cancelled_outside(
+                    ctx, self.note_editor_rect) {
+                    open = false;
                 }
                 if !open {
                     self.note_editor = None;
@@ -3505,21 +3600,13 @@ impl eframe::App for App {
                 self.serial_monitor_just_opened = false;
             } else if !serial_open {
                 self.show_serial_monitor = false;
-            } else if ctx.input(|i| i.pointer.primary_clicked())
-                && !self.serial_monitor_popup_open {
-                // 点窗口外关闭（按下也须在窗外，防窗内拖选文本拖出误关；
-                // 上一帧下拉弹窗开着时是点选选项，不关）
-                let press_out = ctx.input(|i| i.pointer.press_origin())
-                    .map(|p| !self.serial_monitor_rect
-                        .map(|r| r.contains(p)).unwrap_or(false))
-                    .unwrap_or(false);
-                let release_out = ctx.pointer_latest_pos()
-                    .map(|p| !self.serial_monitor_rect
-                        .map(|r| r.contains(p)).unwrap_or(false))
-                    .unwrap_or(false);
-                if press_out && release_out {
-                    self.show_serial_monitor = false;
-                }
+            } else if !self.serial_monitor_popup_open
+                && self.window_cancelled_outside(
+                    ctx, self.serial_monitor_rect) {
+                // 左/右键点窗外关闭（按下松开都在窗外，防窗内
+                // 拖选文本拖出误关；上一帧下拉弹窗开着时是
+                // 点选端口/波特率选项，左右键都不关）
+                self.show_serial_monitor = false;
             }
             self.serial_monitor_popup_open =
                 ctx.memory(|m| m.any_popup_open());
@@ -3601,15 +3688,16 @@ impl eframe::App for App {
                 module_panel_entry(ui)
             }).inner;
             if entry_clicked {
-                self.show_extension_manager = !self.show_extension_manager;
-                if self.show_extension_manager {
+                // 入口三态：未开->开全尺寸，全尺寸->缩小，
+                // 缩小->恢复（模块面板不真关）
+                if !self.show_extension_manager {
+                    self.show_extension_manager = true;
+                    self.ext_panel_minimized = false;
                     self.ext_panel_just_opened = true;
+                } else if self.ext_panel_minimized {
+                    self.ext_panel_restore();
                 } else {
-                    self.show_soul_panel = false;
-                    self.ext_panel_drag = None;
-                    self.ext_panel_resize = None;
-                    self.ext_panel_rect = None;
-                    self.ext_panel_blank.clear();
+                    self.ext_panel_minimize(ctx.screen_rect());
                 }
             }
             ui.add_space(6.0);
@@ -3928,7 +4016,70 @@ impl eframe::App for App {
 
         // 模块面板（模块列表 / AI 助手配置 / 代码反向生成三页签）
         if self.ext_tab == "ai" { self.ext_tab = "code".into(); }
-        if self.show_extension_manager {
+        if self.show_extension_manager && self.ext_panel_minimized {
+            // 缩小条：内容/页签隐藏、边缘缩放禁用；点条或
+            // 展开按钮恢复全尺寸，拖动只移小条不改恢复位置；
+            // 点条外不重复处理（已是缩小状态）
+            let screen = ctx.screen_rect();
+            let bar_size = egui::vec2(260.0, 48.0);
+            let bar_pos = clamp_ext_panel_pos(
+                self.ext_panel_min_pos.unwrap_or(screen.min),
+                bar_size, screen);
+            self.ext_panel_min_pos = Some(bar_pos);
+            let mut restore = false;
+            let mut expand_rect = egui::Rect::NOTHING;
+            let bar = egui::Area::new(egui::Id::new("ext_panel_min_bar"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(bar_pos)
+                .show(ctx, |ui| {
+                    egui::Frame::window(ui.style()).show(ui, |ui| {
+                        ui.set_min_size(bar_size);
+                        ui.set_max_size(bar_size);
+                        ui.horizontal_centered(|ui| {
+                            ui.label(if en { "Modules" }
+                                     else { "模块" });
+                            let btn = ui.button(if en { "Expand" }
+                                                else { "展开" });
+                            expand_rect = btn.rect;
+                            if btn.clicked() { restore = true; }
+                        });
+                    });
+                });
+            self.ext_panel_rect = Some(bar.response.rect);
+            self.ext_panel_blank.clear();
+            // 小条拖动/点击自管（同面板拖动做法）：按下记
+            // 起点，拖动移条，松开位移小视为点击恢复；
+            // 展开按钮区域不参与拖动判定
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                if let Some(pointer) = ctx.pointer_latest_pos() {
+                    if bar.response.rect.contains(pointer)
+                        && !expand_rect.contains(pointer) {
+                        self.ext_panel_min_drag =
+                            Some((pointer, bar_pos));
+                    }
+                }
+            }
+            if let Some((press, start_pos)) = self.ext_panel_min_drag {
+                if ctx.input(|i| i.pointer.primary_down()) {
+                    if let Some(pointer) = ctx.pointer_latest_pos() {
+                        self.ext_panel_min_pos = Some(
+                            clamp_ext_panel_pos(
+                                start_pos + (pointer - press),
+                                bar_size, screen));
+                        ctx.request_repaint();
+                    }
+                }
+                if ctx.input(|i| i.pointer.primary_released()) {
+                    self.ext_panel_min_drag = None;
+                    if ctx.pointer_latest_pos()
+                        .map(|p| (p - press).length() < 5.0)
+                        .unwrap_or(false) {
+                        restore = true;
+                    }
+                }
+            }
+            if restore { self.ext_panel_restore(); }
+        } else if self.show_extension_manager {
             let ext_list = self.extensions.clone();
             let enabled = self.enabled_extensions.clone();
             let mut open = self.show_extension_manager;
@@ -4561,36 +4712,21 @@ impl eframe::App for App {
                         });
                 }
             }
-            self.show_extension_manager = open;
+            // 模块面板不真关：标题栏关闭键、左/右键点窗外
+            // 都自动缩小成小条（同属性框取消样式，动作换缩小）
+            if !open {
+                self.ext_panel_minimize(ctx.screen_rect());
+            }
             if self.ext_panel_just_opened {
                 self.ext_panel_just_opened = false;
-            } else if open
-                && ctx.input(|i| i.pointer.primary_clicked()) {
-                let press_out = ctx.input(|i| i.pointer.press_origin())
-                    .map(|p| !self.ext_panel_rect
-                        .map(|r| r.contains(p)).unwrap_or(false))
-                    .unwrap_or(false);
-                let release_out = ctx.pointer_latest_pos()
-                    .map(|p| !self.ext_panel_rect
-                        .map(|r| r.contains(p)).unwrap_or(false))
-                    .unwrap_or(false);
-                if press_out && release_out {
-                    self.show_extension_manager = false;
-                    self.ext_panel_drag = None;
-                    self.ext_panel_resize = None;
-                    self.ext_panel_rect = None;
-                    self.ext_panel_blank.clear();
-                }
-            }
-            if !self.show_extension_manager {
-                self.show_soul_panel = false;
-                self.ext_panel_drag = None;
-                self.ext_panel_resize = None;
-                self.ext_panel_rect = None;
-                self.ext_panel_blank.clear();
+            } else if open && !self.ext_panel_minimized
+                && self.window_cancelled_outside(
+                    ctx, self.ext_panel_rect) {
+                self.ext_panel_minimize(ctx.screen_rect());
             }
             if code_reverse_generate && self.apply_code_reverse() {
-                self.show_extension_manager = false;
+                // 解析成功缩小看画布新链，不真关
+                self.ext_panel_minimize(ctx.screen_rect());
             }
             if ai_generate_request {
                 let prompt = self.ai_blocks_prompt.clone();
@@ -4637,6 +4773,18 @@ impl eframe::App for App {
             }
         }
 
+        // AI 悬浮面板窗外取消预检（画布之前）：面板本体在
+        // 画布之后绘制，右键点外若等面板处再关，同帧画布
+        // 已开属性框/工作区菜单；用上帧矩形（含启动器，
+        // 点启动器 toggle 不算窗外）提前关并吞右键
+        if self.show_ai_assistant && !self.ai_just_opened
+            && self.window_cancelled_outside(
+                ctx, self.ai_assistant_rect) {
+            self.show_ai_assistant = false;
+            self.show_ai_conversation_list = false;
+            self.save_all_settings();
+        }
+
         // 中央画布
         egui::CentralPanel::default().show(ctx, |ui| {
             let (canvas_rect, bg_resp) = ui.allocate_exact_size(
@@ -4669,6 +4817,8 @@ impl eframe::App for App {
                         .unwrap_or(false)
                     || self.note_editor_rect.map(|r| r.contains(pointer))
                         .unwrap_or(false)
+                    || self.board_picker_rect.map(|r| r.contains(pointer))
+                        .unwrap_or(false)
                     || self.flyout_rect.map(|r| r.contains(pointer))
                         .unwrap_or(false)).unwrap_or(false);
             let bg_pan = if bg_resp.dragged() && !pointer_over_panel {
@@ -4689,10 +4839,14 @@ impl eframe::App for App {
                     self.selected = None;
                 }
             }
+            // 关窗帧吞右键：右键点窗外关了某个窗口，同帧
+            // 画布不再开工作区菜单/属性框
+            let swallow_right = self.swallow_canvas_right_click;
             if bg_resp.secondary_clicked() && !pointer_over_panel
-                && inline_dropdown_open {
+                && !swallow_right && inline_dropdown_open {
                 self.inline_edit = None;
-            } else if bg_resp.secondary_clicked() && !pointer_over_panel {
+            } else if bg_resp.secondary_clicked() && !pointer_over_panel
+                && !swallow_right {
                 // 工作区空白右键菜单（点在积木上则走积木菜单，不开工作区菜单）
                 if let Some(press) = ctx.pointer_latest_pos() {
                     let point = ((press - canvas_rect.min - self.pan)
@@ -5030,7 +5184,8 @@ impl eframe::App for App {
                         }
                     }
                 }
-                if resp.secondary_clicked() && self.detach_drag.is_none() {
+                if resp.secondary_clicked() && self.detach_drag.is_none()
+                    && !self.swallow_canvas_right_click {
                     if inline_dropdown_open {
                         // 下拉打开时右键只取消选择框，不开属性框
                         self.inline_edit = None;
@@ -6155,6 +6310,7 @@ impl eframe::App for App {
                     }
                     Some(MenuAction::Note) => {
                         self.note_editor = Some((head, path.clone()));
+                        self.note_editor_just_opened = true;
                         self.note_editor_pre = Some((
                             (self.canvas.clone(), self.variables.clone(),
                              self.modules.clone()),
@@ -6779,6 +6935,9 @@ impl eframe::App for App {
                                                  || self.ai_blocks_rx.is_some(),
                                              en) {
                         self.show_ai_assistant = !self.show_ai_assistant;
+                        if self.show_ai_assistant {
+                            self.ai_just_opened = true;
+                        }
                         if !self.show_ai_assistant {
                             self.show_ai_conversation_list = false;
                             self.save_all_settings();
@@ -6789,19 +6948,16 @@ impl eframe::App for App {
                 .map(|r| r.union(btn.response.rect))
                 .unwrap_or(btn.response.rect);
             self.ai_assistant_rect = Some(ai_rect);
-            if self.show_ai_assistant
-                && ctx.input(|i| i.pointer.primary_clicked()) {
-                let press_out = ctx.input(|i| i.pointer.press_origin())
-                    .map(|p| !ai_rect.contains(p))
-                    .unwrap_or(false);
-                let release_out = ctx.pointer_latest_pos()
-                    .map(|p| !ai_rect.contains(p))
-                    .unwrap_or(false);
-                if press_out && release_out {
-                    self.show_ai_assistant = false;
-                    self.show_ai_conversation_list = false;
-                    self.save_all_settings();
-                }
+            // 窗外左右键取消（同属性框）：主判定在画布前
+            // 预检（吞右键），这里兜底首帧矩形刚测到的情况；
+            // 启动器在 ai_rect 内，toggle 点击不算窗外
+            if self.ai_just_opened {
+                self.ai_just_opened = false;
+            } else if self.show_ai_assistant
+                && self.window_cancelled_outside(ctx, Some(ai_rect)) {
+                self.show_ai_assistant = false;
+                self.show_ai_conversation_list = false;
+                self.save_all_settings();
             }
         } else {
             self.show_ai_assistant = false;
@@ -7221,6 +7377,55 @@ impl App {
     /// 数量），右侧精选板子列表虚拟滚动（只画可见行，
     /// 学输出区 show_rows），顶部搜索跨分类过滤。
     /// 全部支持 arduino 框架、都可点选；选完关窗并持久化。
+    /// 本帧是否发生窗外取消点击（左/右键按下松开都在窗外）：
+    /// 右键取消时置 swallow 标志，画布同帧不再开属性框/
+    /// 工作区菜单（窗口都在画布之前处理，AI 面板另有画布
+    /// 前的预检）。打开当帧守卫由调用方 just_opened 处理。
+    pub(crate) fn window_cancelled_outside(
+        &mut self, ctx: &egui::Context,
+        rect: Option<egui::Rect>) -> bool {
+        let primary = ctx.input(|i| i.pointer.primary_clicked());
+        let secondary = ctx.input(|i| i.pointer.secondary_clicked());
+        if !primary && !secondary { return false; }
+        let press = if secondary && !primary {
+            self.secondary_press_pos
+        } else {
+            ctx.input(|i| i.pointer.press_origin())
+        };
+        let cancelled = window_cancel_outside(
+            press, ctx.pointer_latest_pos(), rect, primary, secondary);
+        if cancelled && secondary {
+            self.swallow_canvas_right_click = true;
+        }
+        cancelled
+    }
+    /// 模块面板缩小成小条：存恢复位置/尺寸，小条落在面板
+    /// 左上角并钳制屏内；SOUL 展开区随之收起，恢复时不
+    /// 自动展开。show_extension_manager 保持 true。
+    pub(crate) fn ext_panel_minimize(&mut self, screen: egui::Rect) {
+        if self.ext_panel_minimized { return; }
+        self.ext_panel_restore_pos = self.ext_panel_pos;
+        self.ext_panel_restore_size = self.ext_panel_size;
+        let bar = egui::vec2(260.0, 48.0);
+        let pos = self.ext_panel_pos.unwrap_or(screen.min);
+        self.ext_panel_min_pos = Some(clamp_ext_panel_pos(
+            pos, bar, screen));
+        self.ext_panel_minimized = true;
+        self.ext_panel_drag = None;
+        self.ext_panel_resize = None;
+        self.ext_panel_blank.clear();
+        self.show_soul_panel = false;
+    }
+    /// 模块面板从小条恢复全尺寸（原位置原尺寸原页签）：
+    /// just_opened 守卫防恢复点击同帧被点外判定再缩小。
+    pub(crate) fn ext_panel_restore(&mut self) {
+        self.ext_panel_minimized = false;
+        if let Some(pos) = self.ext_panel_restore_pos {
+            self.ext_panel_pos = Some(pos);
+        }
+        self.ext_panel_size = self.ext_panel_restore_size;
+        self.ext_panel_just_opened = true;
+    }
     pub(crate) fn board_picker_window(&mut self,
                                       ctx: &egui::Context,
                                       en: bool) {
@@ -7336,15 +7541,22 @@ impl App {
             });
         if let Some(resp) = resp {
             self.board_picker_size = resp.response.rect.size();
+            self.board_picker_rect = Some(resp.response.rect);
         }
         self.board_picker_search = search;
         self.board_picker_category = category;
+        // 选板只持久化+高亮，窗口保持打开可连续选；只有
+        // 关闭键、点窗外空白、右键窗外、Esc 才关（同属性框）
         if let Some(target) = chosen {
             self.download_target = target;
             self.save_all_settings();
+        }
+        if self.board_picker_just_opened {
+            self.board_picker_just_opened = false;
+        } else if !open || self.window_cancelled_outside(
+            ctx, self.board_picker_rect) {
             self.show_board_picker = false;
-        } else if !open {
-            self.show_board_picker = false;
+            self.board_picker_rect = None;
         }
     }
     pub(crate) fn save_all_settings(&self) {

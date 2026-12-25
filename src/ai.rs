@@ -1715,6 +1715,8 @@ impl App {
             self.ai_current_conversation_mut().input = prompt;
             self.ai_config_msg = format!("AI 配置不完整：{e}");
             self.show_extension_manager = true;
+            self.ext_panel_minimized = false;
+            self.ext_panel_just_opened = true;
             self.ext_tab = "ai_config".into();
             self.save_all_settings();
             return;
@@ -1724,6 +1726,8 @@ impl App {
             Err(e) => {
                 self.ai_current_conversation_mut().input = prompt;
                 self.show_extension_manager = true;
+                self.ext_panel_minimized = false;
+                self.ext_panel_just_opened = true;
                 self.ext_tab = "ai_config".into();
                 self.ai_config_msg = format!("AI 配置不完整：{e}");
                 self.save_all_settings();
@@ -1827,5 +1831,6 @@ impl App {
         self.show_extension_manager = false;
         self.ext_panel_just_opened = false;
         self.show_reverse_panel = true;
+        self.reverse_panel_just_opened = true;
     }
 }
