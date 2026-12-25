@@ -541,51 +541,379 @@ impl TargetLang {
     }
 }
 
+pub(crate) fn generated_code_for(canvas: &[Block],
+                             enabled_extensions: &[String],
+                             target_lang: TargetLang) -> String {
+    let mut code = match target_lang {
+        TargetLang::Python => String::from(
+            "# 目标：Python\nfrom robot import car, servo\nimport time\nimport math\nimport random\n\n"),
+        TargetLang::MicroPython => String::from(
+            "# 目标：MicroPython（语法子集；input/列表方法需板端支持）\nimport time\nimport math\nimport urandom\ndef _randint(a, b):\n    return a + urandom.getrandbits(16) % (b - a + 1)\n# from robot import car, servo  # 按板端驱动启用\n\n"),
+    };
+    if canvas.iter().any(block_has_hw) {
+        code += "# 硬件通用接口 hw.*：占位接口，需由导入的开发板驱动提供映射后才能上真机\n\n";
+    }
+    // 停用扩展的残留积木：代码照常生成但加警告注释
+    let disabled_ext: Vec<String> = ext_kinds_in_canvas(&canvas)
+        .iter().filter_map(|k| ext_block_def(k))
+        .filter(|d| !enabled_extensions.contains(&d.extension_id))
+        .map(|d| extension_name(&d.extension_id)).collect();
+    if !disabled_ext.is_empty() {
+        let mut names = disabled_ext.clone();
+        names.sort(); names.dedup();
+        code += &format!("# 警告：扩展「{}」已停用，画布上仍有其积木\n\n",
+                         names.join("、"));
+    }
+    // 模块定义先生成，保证调用在定义之后；定义后面挂的语句链
+    // 不随定义提升，按原顺序在主流程生成（与试运行一致）
+    for b in &canvas {
+        if matches!(b.kind.as_str(), "module_def" | "class_def") {
+            let mut def = b.clone();
+            def.next = None;
+            code += &def.code(0);
+            code += "\n";
+        }
+    }
+    let has_hat = canvas.iter().any(|b| b.is_hat());
+    for b in &canvas {
+        if b.shape() != Shape::Expr && (!has_hat || b.is_hat()) {
+            if matches!(b.kind.as_str(), "module_def" | "class_def") {
+                if let Some(next) = &b.next { code += &next.code(0); }
+            } else {
+                code += &b.code(0);
+            }
+        }
+    }
+    if target_lang == TargetLang::MicroPython {
+        code = code.replace("random.randint(", "_randint(");
+    }
+    code
+}
+
+/// ESP32-S3 板端驱动：把通用硬件积木的 hw.* 映射到 MicroPython
+/// machine。随 main.py 一起下发，板端不需预装 RobotBlocks 库。
+pub(crate) const ESP32S3_HW_DRIVER: &str = r##"import machine as _machine
+import time as _time
+
+class _RobotBlocksHW:
+    def __init__(self):
+        self._pins = {}
+        self._pin_modes = {}
+        self._pwms = {}
+        self._adcs = {}
+        self._uarts = {}
+        self._i2cs = {}
+        self._spis = {}
+        self._timers = {}
+        self._timer_start = {}
+        self._irq_flags = {}
+
+    def _pin_number(self, pin):
+        if isinstance(pin, bool):
+            raise ValueError('GPIO 编号不合法')
+        if isinstance(pin, int):
+            number = pin
+        else:
+            text = str(pin).strip().upper().replace(' ', '')
+            if text.startswith('GPIO'):
+                text = text[4:]
+            elif text.startswith('D'):
+                text = text[1:]
+            elif text.startswith('A'):
+                raise ValueError('ESP32-S3 引脚请填 GPIO 编号，如 GPIO1，不要填 A0')
+            if not text.isdigit():
+                raise ValueError('ESP32-S3 引脚请填 GPIO 编号，如 GPIO2')
+            number = int(text)
+        if number < 0 or number > 48:
+            raise ValueError('ESP32-S3 GPIO 编号须为 0 到 48')
+        return number
+
+    def _pin(self, pin, mode=None, pull=None):
+        number = self._pin_number(pin)
+        current = self._pins.get(number)
+        if current is None or (mode is not None
+                and self._pin_modes.get(number) != (mode, pull)):
+            if mode is None:
+                current = _machine.Pin(number)
+            elif pull is None:
+                current = _machine.Pin(number, mode)
+            else:
+                current = _machine.Pin(number, mode, pull)
+            self._pins[number] = current
+            if mode is not None:
+                self._pin_modes[number] = (mode, pull)
+        return current
+
+    def pin_mode(self, pin, mode):
+        modes = {
+            'input': (_machine.Pin.IN, None),
+            'output': (_machine.Pin.OUT, None),
+            'input_pullup': (_machine.Pin.IN, _machine.Pin.PULL_UP),
+            'input_pulldown': (_machine.Pin.IN, _machine.Pin.PULL_DOWN),
+        }
+        if mode not in modes:
+            raise ValueError('引脚模式不合法: ' + str(mode))
+        pin_mode, pull = modes[mode]
+        self._pin(pin, pin_mode, pull)
+
+    def digital_write(self, pin, level):
+        self._pin(pin, _machine.Pin.OUT).value(1 if level else 0)
+
+    def pin_toggle(self, pin):
+        target = self._pin(pin, _machine.Pin.OUT)
+        target.value(0 if target.value() else 1)
+
+    def digital_read(self, pin):
+        return self._pin(pin).value()
+
+    def analog_read(self, pin):
+        number = self._pin_number(pin)
+        adc = self._adcs.get(number)
+        if adc is None:
+            adc = _machine.ADC(_machine.Pin(number))
+            try:
+                adc.atten(_machine.ADC.ATTN_11DB)
+            except Exception:
+                pass
+            self._adcs[number] = adc
+        return adc.read_u16() >> 4
+
+    def _pwm(self, pin):
+        number = self._pin_number(pin)
+        pwm = self._pwms.get(number)
+        if pwm is None:
+            pwm = _machine.PWM(_machine.Pin(number), freq=1000, duty_u16=0)
+            self._pwms[number] = pwm
+        return pwm
+
+    def pwm_write(self, pin, duty):
+        if duty < 0 or duty > 255:
+            raise ValueError('PWM 占空比须为 0 到 255')
+        self._pwm(pin).duty_u16(int(duty) * 257)
+
+    def pwm_frequency(self, pin, frequency):
+        if frequency <= 0:
+            raise ValueError('PWM 频率须为正整数')
+        self._pwm(pin).freq(int(frequency))
+
+    def serial_init(self, bus, baud):
+        bus = int(bus)
+        if bus == 0:
+            try:
+                self._uarts[bus] = _machine.UART(0, baudrate=int(baud))
+            except Exception:
+                self._uarts[bus] = None
+        else:
+            self._uarts[bus] = _machine.UART(bus, baudrate=int(baud))
+
+    def _uart(self, bus):
+        bus = int(bus)
+        if bus not in self._uarts:
+            self.serial_init(bus, 115200)
+        return self._uarts[bus]
+
+    def serial_write(self, bus, data):
+        uart = self._uart(bus)
+        if uart is None:
+            print(data, end='')
+        else:
+            uart.write(data if isinstance(data, (bytes, bytearray)) else str(data))
+
+    def serial_available(self, bus):
+        uart = self._uart(bus)
+        return 0 if uart is None else uart.any()
+
+    def serial_read(self, bus):
+        uart = self._uart(bus)
+        if uart is None:
+            return ''
+        data = uart.read()
+        return '' if data is None else data.decode('utf-8', 'ignore')
+
+    def i2c_init(self, bus, frequency):
+        bus = int(bus)
+        pins = {0: (9, 8), 1: (10, 11)}
+        if bus in pins:
+            scl, sda = pins[bus]
+            self._i2cs[bus] = _machine.I2C(
+                bus, scl=_machine.Pin(scl), sda=_machine.Pin(sda),
+                freq=int(frequency))
+        else:
+            self._i2cs[bus] = _machine.I2C(bus, freq=int(frequency))
+
+    def _i2c(self, bus):
+        bus = int(bus)
+        if bus not in self._i2cs:
+            self.i2c_init(bus, 100000)
+        return self._i2cs[bus]
+
+    def i2c_write(self, bus, address, register, value):
+        self._i2c(bus).writeto_mem(
+            int(address), int(register), bytes([int(value) & 255]))
+
+    def i2c_read(self, bus, address, register):
+        return self._i2c(bus).readfrom_mem(
+            int(address), int(register), 1)[0]
+
+    def i2c_scan(self, bus):
+        return self._i2c(bus).scan()
+
+    def spi_init(self, bus, frequency):
+        bus = int(bus)
+        self._spis[bus] = _machine.SPI(
+            bus, baudrate=int(frequency), polarity=0, phase=0)
+
+    def _spi(self, bus):
+        bus = int(bus)
+        if bus not in self._spis:
+            self.spi_init(bus, 1000000)
+        return self._spis[bus]
+
+    def spi_write(self, bus, value):
+        self._spi(bus).write(bytes([int(value) & 255]))
+
+    def spi_transfer(self, bus, value):
+        received = bytearray(1)
+        self._spi(bus).write_readinto(
+            bytes([int(value) & 255]), received)
+        return received[0]
+
+    def delay_ms(self, milliseconds):
+        if milliseconds < 0:
+            raise ValueError('延时不能为负数')
+        _time.sleep_ms(int(milliseconds))
+
+    def delay_us(self, microseconds):
+        if microseconds < 0:
+            raise ValueError('延时不能为负数')
+        _time.sleep_us(int(microseconds))
+
+    def millis(self):
+        return _time.ticks_ms()
+
+    def micros(self):
+        return _time.ticks_us()
+
+    def interrupt_enable(self, pin, trigger):
+        triggers = {
+            'rising': _machine.Pin.IRQ_RISING,
+            'falling': _machine.Pin.IRQ_FALLING,
+            'both': _machine.Pin.IRQ_RISING | _machine.Pin.IRQ_FALLING,
+        }
+        if trigger not in triggers:
+            raise ValueError('ESP32-S3 中断只支持上升沿/下降沿/双边沿')
+        number = self._pin_number(pin)
+        self._irq_flags[number] = False
+        def handler(_pin, number=number):
+            self._irq_flags[number] = True
+        self._pin(number).irq(trigger=triggers[trigger], handler=handler)
+
+    def interrupt_disable(self, pin):
+        number = self._pin_number(pin)
+        self._pin(number).irq(handler=None)
+        self._irq_flags.pop(number, None)
+
+    def interrupt_triggered(self, pin):
+        return bool(self._irq_flags.get(self._pin_number(pin), False))
+
+    def interrupt_clear(self, pin):
+        self._irq_flags[self._pin_number(pin)] = False
+
+    def timer_start(self, timer_id, period_ms):
+        timer_id = int(timer_id)
+        if period_ms <= 0:
+            raise ValueError('定时器周期须为正整数')
+        timer = self._timers.get(timer_id)
+        if timer is None:
+            timer = _machine.Timer(timer_id)
+            self._timers[timer_id] = timer
+        self._timer_start[timer_id] = _time.ticks_ms()
+        timer.init(period=int(period_ms), mode=_machine.Timer.PERIODIC,
+                   callback=lambda _timer: None)
+
+    def timer_stop(self, timer_id):
+        timer_id = int(timer_id)
+        timer = self._timers.get(timer_id)
+        if timer is not None:
+            timer.deinit()
+        self._timer_start.pop(timer_id, None)
+
+    def timer_read(self, timer_id):
+        start = self._timer_start.get(int(timer_id))
+        if start is None:
+            return 0
+        return _time.ticks_diff(_time.ticks_ms(), start)
+
+for _rb_i in range(49):
+    globals()['GPIO' + str(_rb_i)] = _rb_i
+for _rb_i in range(6):
+    globals()['A' + str(_rb_i)] = 'A' + str(_rb_i)
+del _rb_i
+hw = _RobotBlocksHW()
+
+"##;
+
+/// 生成可直接写入 ESP32-S3 main.py 的 MicroPython 程序。
+/// 停用扩展残留、没有真机驱动的示例扩展在烧录前拦下真报错，
+/// 不把注定 NameError 的程序写进板子装成功。
+pub(crate) fn esp32s3_micropython_code_for(
+    canvas: &[Block], enabled_extensions: &[String])
+    -> Result<String, String> {
+    let disabled: Vec<String> = ext_kinds_in_canvas(canvas)
+        .iter().filter_map(|k| ext_block_def(k))
+        .filter(|d| !enabled_extensions.contains(&d.extension_id))
+        .map(|d| format!("「{}」的{}",
+                         extension_name(&d.extension_id), d.label))
+        .collect();
+    if !disabled.is_empty() {
+        return Err(format!(
+            "扩展已停用，画布上残留积木 {}，请启用或删除后再烧录",
+            disabled.join("、")));
+    }
+    let mut code = generated_code_for(
+        canvas, enabled_extensions, TargetLang::MicroPython);
+    for (needle, name) in [
+        ("car.", "智能小车"), ("servo[", "舵机"),
+        ("led.", "LED灯"), ("buzzer.", "蜂鸣器"),
+        ("motor.", "电机"), ("display.", "显示屏"),
+        ("joystick.", "按键/摇杆"), ("wifi.", "WiFi/物联网"),
+        ("ultrasonic.", "超声波"), ("line_sensor.", "巡线传感器"),
+        ("light_sensor.", "光线传感器"),
+        ("temperature.", "温度"), ("button.", "按键"),
+    ] {
+        if code.contains(needle) {
+            return Err(format!(
+                "「{name}」积木没有 ESP32-S3 真机驱动，不能烧录；请改用硬件/ESP32-S3 引脚积木，或导入带真机代码模板的模块"));
+        }
+    }
+    code = code.replace(
+        "# 硬件通用接口 hw.*：占位接口，需由导入的开发板驱动提供映射后才能上真机\n\n",
+        "");
+    code = code.replace(
+        "# 目标：MicroPython（语法子集；input/列表方法需板端支持）",
+        "# RobotBlocks ESP32-S3 main.py");
+    let mut out = String::from("# RobotBlocks ESP32-S3\n");
+    if code.contains("json.") && !code.contains("import json") {
+        out += "import json\n";
+    }
+    if code.contains("random.") {
+        out += "import urandom as random\n";
+    }
+    if code.contains("hw.") {
+        out += ESP32S3_HW_DRIVER;
+    }
+    out += &code;
+    Ok(out)
+}
+
 impl App {
     pub(crate) fn generated_code(&self) -> String {
-        let mut code = match self.target_lang {
-            TargetLang::Python => String::from(
-                "# 目标：Python\nfrom robot import car, servo\nimport time\nimport math\nimport random\n\n"),
-            TargetLang::MicroPython => String::from(
-                "# 目标：MicroPython（语法子集；input/列表方法需板端支持）\nimport time\nimport math\nimport urandom\ndef _randint(a, b):\n    return a + urandom.getrandbits(16) % (b - a + 1)\n# from robot import car, servo  # 按板端驱动启用\n\n"),
-        };
-        if self.canvas.iter().any(block_has_hw) {
-            code += "# 硬件通用接口 hw.*：占位接口，需由导入的开发板驱动提供映射后才能上真机\n\n";
-        }
-        // 停用扩展的残留积木：代码照常生成但加警告注释
-        let disabled_ext: Vec<String> = ext_kinds_in_canvas(&self.canvas)
-            .iter().filter_map(|k| ext_block_def(k))
-            .filter(|d| !self.enabled_extensions.contains(&d.extension_id))
-            .map(|d| extension_name(&d.extension_id)).collect();
-        if !disabled_ext.is_empty() {
-            let mut names = disabled_ext.clone();
-            names.sort(); names.dedup();
-            code += &format!("# 警告：扩展「{}」已停用，画布上仍有其积木\n\n",
-                             names.join("、"));
-        }
-        // 模块定义先生成，保证调用在定义之后；定义后面挂的语句链
-        // 不随定义提升，按原顺序在主流程生成（与试运行一致）
-        for b in &self.canvas {
-            if matches!(b.kind.as_str(), "module_def" | "class_def") {
-                let mut def = b.clone();
-                def.next = None;
-                code += &def.code(0);
-                code += "\n";
-            }
-        }
-        let has_hat = self.canvas.iter().any(|b| b.is_hat());
-        for b in &self.canvas {
-            if b.shape() != Shape::Expr && (!has_hat || b.is_hat()) {
-                if matches!(b.kind.as_str(), "module_def" | "class_def") {
-                    if let Some(next) = &b.next { code += &next.code(0); }
-                } else {
-                    code += &b.code(0);
-                }
-            }
-        }
-        if self.target_lang == TargetLang::MicroPython {
-            code = code.replace("random.randint(", "_randint(");
-        }
-        code
+        generated_code_for(&self.canvas, &self.enabled_extensions,
+                           self.target_lang)
+    }
+    pub(crate) fn esp32s3_micropython_code(&self)
+        -> Result<String, String> {
+        esp32s3_micropython_code_for(
+            &self.canvas, &self.enabled_extensions)
     }
 }

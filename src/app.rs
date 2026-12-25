@@ -2,7 +2,7 @@
 
 use crate::*;
 
-pub(crate) const VERSION: &str = "0.97";
+pub(crate) const VERSION: &str = "0.98";
 
 /// AI 悬浮助手与模块面板共用启动开关：开启后显示右下角入口，
 /// 对话、查错与代码生成均与「AI 助手配置」使用同一模型和流程。
@@ -1761,6 +1761,15 @@ pub(crate) struct App {
     pub(crate) serial_monitor_chrome: egui::Vec2,
     pub(crate) serial_monitor_resize: Option<(u8, egui::Pos2, egui::Rect)>,
     pub(crate) serial_monitor_blank: Vec<egui::Rect>,
+    pub(crate) show_flash_panel: bool, // ESP32-S3 烧录面板
+    pub(crate) flash_rx: Option<std::sync::mpsc::Receiver<FlashEvent>>,
+    pub(crate) flash_status: String,
+    pub(crate) flash_progress: Option<u8>,
+    pub(crate) flash_firmware_path: Option<std::path::PathBuf>,
+    pub(crate) flash_firmware_confirm: bool, // 固件覆盖二次确认
+    pub(crate) flash_baud: u32,
+    pub(crate) flash_reconnect_port: String,
+    pub(crate) flash_reconnect_at: Option<f64>,
     pub(crate) auto_update: bool,
     pub(crate) extensions: Vec<Extension>,       // 全部可用扩展（内置 + 以后外部 JSON）
     pub(crate) enabled_extensions: Vec<String>,  // 已启用扩展 id（持久化 settings）
@@ -1923,6 +1932,12 @@ impl Default for App {
                serial_monitor_chrome: egui::vec2(16.0, 16.0),
                serial_monitor_resize: None,
                serial_monitor_blank: Vec::new(),
+               show_flash_panel: false, flash_rx: None,
+               flash_status: String::new(), flash_progress: None,
+               flash_firmware_path: None,
+               flash_firmware_confirm: false, flash_baud: 460800,
+               flash_reconnect_port: String::new(),
+               flash_reconnect_at: None,
                auto_update: auto_update0,
                extensions: all_extensions(),
                enabled_extensions: enabled_ext0,
@@ -1994,6 +2009,7 @@ impl eframe::App for App {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         let now = ctx.input(|i| i.time);
         self.poll_trial(ctx);
+        self.poll_flash(ctx, now);
         self.flyout_spring.step(dt);
         self.snap_scale.step(dt);
         self.snap_hint_spring.step(dt);
@@ -2035,6 +2051,9 @@ impl eframe::App for App {
                 self.code_panel_rect = None;
             } else if self.show_soul_panel {
                 self.show_soul_panel = false;
+            } else if self.show_flash_panel {
+                self.show_flash_panel = false;
+                self.flash_firmware_confirm = false;
             } else if self.show_ai_assistant
                 && self.show_ai_conversation_list {
                 self.show_ai_conversation_list = false;
@@ -2077,9 +2096,11 @@ impl eframe::App for App {
                 ctx.request_repaint_after(
                     std::time::Duration::from_millis(200));
             }
+            let mut terminal_seen = false;
             for ev in events {
                 match ev {
                     UpdateEvent::Available { tag, url, size } => {
+                        terminal_seen = true;
                         if self.update_manual {
                             self.update_status =
                                 Some(UpdateStatus::Found(tag));
@@ -2094,6 +2115,7 @@ impl eframe::App for App {
                         }
                     }
                     UpdateEvent::ReadyToRestart(tmp) => {
+                        terminal_seen = true;
                         self.update_rx = None;
                         if self.update_manual {
                             self.update_status =
@@ -2120,6 +2142,7 @@ impl eframe::App for App {
                         self.update_manual = false;
                     }
                     UpdateEvent::UpToDate => {
+                        terminal_seen = true;
                         self.update_rx = None;
                         if self.update_manual {
                             self.update_status = Some(UpdateStatus::UpToDate);
@@ -2127,6 +2150,7 @@ impl eframe::App for App {
                         self.update_manual = false;
                     }
                     UpdateEvent::Failed(zh, en) => {
+                        terminal_seen = true;
                         self.update_rx = None;
                         if self.update_manual {
                             self.update_status =
@@ -2136,12 +2160,16 @@ impl eframe::App for App {
                     }
                 }
             }
-            if disconnected && self.update_rx.is_some() {
+            // 线程发完终局事件正常退出也会断开通道，不能当中断：
+            // Available 同帧已把 update_rx 换成下载通道，误判会
+            // 掐掉刚启动的下载（下载线程还在跑但结果无人接收）
+            if update_disconnected_is_failure(disconnected, terminal_seen)
+                && self.update_rx.is_some() {
                 self.update_rx = None;
                 if self.update_manual {
                     self.update_status = Some(UpdateStatus::Failed(
-                        "检测失败：更新任务中断",
-                        "Check failed: update task interrupted"));
+                        "更新失败：更新任务中断",
+                        "Update failed: update task interrupted"));
                 }
                 self.update_manual = false;
             }
@@ -2618,6 +2646,16 @@ impl eframe::App for App {
                         ui.label(&self.serial_msg);
                     }
                 });
+                if ui.button(if en { "Flash" } else { "烧录" })
+                    .on_hover_text("ESP32-S3")
+                    .clicked() {
+                    self.show_flash_panel = !self.show_flash_panel;
+                    if self.show_flash_panel {
+                        self.refresh_serial_ports();
+                    } else {
+                        self.flash_firmware_confirm = false;
+                    }
+                }
                 ui.menu_button(if en { "About" } else { "关于" }, |ui| {
                     ui.set_min_width(270.0);
                     ui.heading("RobotBlocks");
@@ -2689,6 +2727,8 @@ impl eframe::App for App {
             });
             ui.add_space(4.0);
         });
+
+        self.draw_flash_panel(ctx, en);
 
         // 右侧搜索：按积木名/分类过滤（含变量/模块动态块），结果可点击/拖动生成、定位分类
         let search_q = self.search_query.trim().to_string();

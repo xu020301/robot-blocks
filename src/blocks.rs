@@ -395,8 +395,8 @@ pub(crate) fn module_blocks_lang(name: &str, en: bool) -> Vec<Block> {
 
 // ---------- 扩展系统（导入开发板/硬件平台，自研） ----------
 // 方向：扩展 = 导入一块开发板/硬件平台（OpenMV/K230/ESP32 等），
-// 而非 Scratch 式功能插件。开发板目前未开通（available=false，
-// 卡片仅展示规划、不可启用）；已有功能扩展保留为已开通示例，
+// 而非 Scratch 式功能插件。ESP32-S3 已开通基础 GPIO；其它开发板
+// 仍未开通（available=false，卡片仅展示规划、不可启用）；
 // 启用/注入/代码生成/试运行逻辑保留给将来开发板开通时复用。
 // 数据结构即 JSON 接口：Extension/ExtensionSection/ExtensionBlock 均可
 // serde 序列化。以后外部扩展只需把同结构 JSON 读入 all_extensions()
@@ -473,10 +473,43 @@ pub(crate) fn builtin_extensions() -> Vec<Extension> {
             "AI 视觉开发板：摄像头与模型推理（规划中）",
             "视觉开发板", "智", "K230 视觉 AI 摄像头 开发板 嘉楠",
             [106, 27, 154]),
-        board_extension("board_esp32", "ESP32",
-            "WiFi/蓝牙通用开发板：GPIO、传感器与物联网（规划中）",
-            "通用开发板", "芯", "ESP32 WiFi 蓝牙 GPIO 开发板 乐鑫",
-            [198, 40, 40]),
+        Extension { id: "board_esp32".into(), name: "ESP32-S3".into(),
+            description: "GPIO/PWM/模拟读与延时，顶栏「烧录」写程序和固件".into(),
+            category: "通用开发板".into(), icon: "芯".into(),
+            tags: "ESP32-S3 ESP32 GPIO PWM MicroPython 烧录 开发板 乐鑫".into(),
+            available: true, colour: [198, 40, 40], sections: vec![
+            ExtensionSection { title: "GPIO".into(), blocks: vec![
+                ExtensionBlock::stmt("ext_esp32s3_pin_output",
+                    "设置 GPIO 输出", "hw.pin_mode({param}, \"output\")")
+                    .with_default("2"),
+                ExtensionBlock::stmt("ext_esp32s3_pin_input",
+                    "设置 GPIO 输入", "hw.pin_mode({param}, \"input\")")
+                    .with_default("2"),
+                ExtensionBlock::stmt("ext_esp32s3_pin_high",
+                    "GPIO 输出高电平", "hw.digital_write({param}, 1)")
+                    .with_default("2"),
+                ExtensionBlock::stmt("ext_esp32s3_pin_low",
+                    "GPIO 输出低电平", "hw.digital_write({param}, 0)")
+                    .with_default("2"),
+                ExtensionBlock::stmt("ext_esp32s3_pin_toggle",
+                    "翻转 GPIO", "hw.pin_toggle({param})")
+                    .with_default("2"),
+                ExtensionBlock::sensor("ext_esp32s3_pin_read",
+                    "读取 GPIO", "hw.digital_read({param})", 0.0)
+                    .with_param().with_default("2"),
+                ExtensionBlock::sensor("ext_esp32s3_analog_read",
+                    "模拟读取 GPIO", "hw.analog_read({param})", 0.0)
+                    .with_param().with_default("1"),
+            ]},
+            ExtensionSection { title: "PWM 与延时".into(), blocks: vec![
+                ExtensionBlock::stmt("ext_esp32s3_pwm_duty",
+                    "GPIO2 PWM 占空比", "hw.pwm_write(2, {param})")
+                    .with_default("128"),
+                ExtensionBlock::stmt("ext_esp32s3_delay_ms",
+                    "延时毫秒", "hw.delay_ms({param})")
+                    .with_default("1000"),
+            ]},
+        ]},
         board_extension("board_arduino", "Arduino",
             "通用开发板：数字/模拟引脚、串口与电机驱动（规划中）",
             "通用开发板", "板", "Arduino Uno Nano 引脚 开发板",
@@ -3861,6 +3894,14 @@ impl ExtensionBlock {
         let mut b = Self::sensor(kind, label, code, if sim { 1.0 } else { 0.0 });
         b.bool_expr = true;
         b
+    }
+    pub(crate) fn with_default(mut self, value: &str) -> Self {
+        self.default_value = value.into();
+        self
+    }
+    pub(crate) fn with_param(mut self) -> Self {
+        self.has_param = true;
+        self
     }
 }
 

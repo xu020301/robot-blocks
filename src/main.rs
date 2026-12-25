@@ -1,10 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! RobotBlocks 全 Rust 原生版 v0.97
+//! RobotBlocks 全 Rust 原生版 v0.98
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 //!
 //! 模块划分：app 界面 / blocks 积木模型与绘制 / codegen 代码生成 /
-//! runtime 试运行 / parser 代码反向生成 / serial 串口 /
+//! runtime 试运行 / parser 代码反向生成 / serial 串口 / flash 烧录 /
 //! update 自动更新 / ai AI 助手。各模块条目 pub(crate) 并在根部
 //! 重导出，模块间以 `use crate::*;` 互通（原单文件拆分，功能不变）。
 
@@ -12,6 +12,7 @@ mod ai;
 mod app;
 mod blocks;
 mod codegen;
+mod flash;
 mod parser;
 mod runtime;
 mod serial;
@@ -23,6 +24,7 @@ pub(crate) use ai::*;
 pub(crate) use app::*;
 pub(crate) use blocks::*;
 pub(crate) use codegen::*;
+pub(crate) use flash::*;
 pub(crate) use parser::*;
 pub(crate) use runtime::*;
 pub(crate) use serial::*;

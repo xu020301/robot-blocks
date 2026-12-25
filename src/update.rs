@@ -28,6 +28,17 @@ pub(crate) enum UpdateEvent {
     Failed(&'static str, &'static str),
 }
 
+/// 通道断开是否算任务中断：检测/下载线程发完终局事件
+/// （Available/ReadyToRestart/UpToDate/Failed）就退出、发送端随之
+/// 断开，这是正常结束；只有没收到任何终局事件就断开（线程异常
+/// 退出）才是中断。Available 还会在同一帧把 update_rx 换成下载
+/// 线程的新通道，若不区分，正常断开会误杀刚启动的下载并报
+/// 「更新任务中断」。
+pub(crate) fn update_disconnected_is_failure(
+    disconnected: bool, terminal_seen: bool) -> bool {
+    disconnected && !terminal_seen
+}
+
 #[derive(Clone)]
 pub(crate) enum UpdateStatus {
     Checking,
@@ -38,7 +49,41 @@ pub(crate) enum UpdateStatus {
     Failed(&'static str, &'static str),
 }
 
-pub(crate) fn check_latest_version() -> UpdateEvent {
+/// 检测接口 HTTP 状态对应的失败文案：限流/无发布/服务器错误
+/// 分开报，不再一律「无法连接」误导排查
+pub(crate) fn update_check_status_failure(
+    code: u16) -> (&'static str, &'static str) {
+    match code {
+        403 | 429 => ("检测失败：更新服务器限流，稍后再试",
+                      "Check failed: update server rate limited, try again later"),
+        404 => ("检测失败：暂无发布版本",
+                "Check failed: no release published yet"),
+        _ => ("检测失败：更新服务器返回错误",
+              "Check failed: update server returned an error"),
+    }
+}
+
+/// 从 Release 资产里挑可下载程序：优先 robot-blocks.exe，
+/// 其次任意 .exe；链接为空视为没有可下载程序，不进下载流程
+pub(crate) fn pick_update_asset(
+    v: &serde_json::Value) -> Option<(String, u64)> {
+    let arr = v.get("assets")?.as_array()?;
+    let asset = arr.iter().find(|a|
+        a.get("name").and_then(|n| n.as_str())
+            == Some("robot-blocks.exe"))
+        .or_else(|| arr.iter().find(|a|
+            a.get("name").and_then(|n| n.as_str())
+                .map(|n| n.ends_with(".exe")).unwrap_or(false)))?;
+    let url = asset.get("browser_download_url")
+        .and_then(|u| u.as_str()).unwrap_or("");
+    if url.is_empty() { return None; }
+    Some((url.to_string(),
+          asset.get("size").and_then(|n| n.as_u64()).unwrap_or(0)))
+}
+
+/// 单次检测；第二项为是否值得重试（仅网络层失败：
+/// 连不上/读响应中断。限流、无发布、数据异常重试也没用）
+fn check_latest_version_once() -> (UpdateEvent, bool) {
     let url = "https://api.github.com/repos/xu020301/robot-blocks/releases/latest";
     match ureq::get(url)
         .set("User-Agent", "RobotBlocks")
@@ -51,26 +96,11 @@ pub(crate) fn check_latest_version() -> UpdateEvent {
                 let tag = v.as_ref()
                     .and_then(|v| v.get("tag_name"))
                     .and_then(|t| t.as_str()).map(|t| t.to_string());
-                match tag {
+                let ev = match tag {
                     Some(tag) if version_newer(&tag, VERSION) => {
-                        let asset = v.as_ref()
-                            .and_then(|v| v.get("assets"))
-                            .and_then(|a| a.as_array())
-                            .and_then(|arr| arr.iter().find(|a|
-                                a.get("name").and_then(|n| n.as_str())
-                                    == Some("robot-blocks.exe"))
-                                .or_else(|| arr.iter().find(|a|
-                                    a.get("name").and_then(|n| n.as_str())
-                                        .map(|n| n.ends_with(".exe"))
-                                        .unwrap_or(false))));
-                        match asset {
-                            Some(a) => UpdateEvent::Available {
-                                tag: tag.clone(),
-                                url: a.get("browser_download_url")
-                                    .and_then(|u| u.as_str())
-                                    .unwrap_or("").to_string(),
-                                size: a.get("size")
-                                    .and_then(|n| n.as_u64()).unwrap_or(0),
+                        match v.as_ref().and_then(pick_update_asset) {
+                            Some((url, size)) => UpdateEvent::Available {
+                                tag, url, size,
                             },
                             None => UpdateEvent::Failed(
                                 "检测失败：新版本没有可下载的程序",
@@ -81,15 +111,32 @@ pub(crate) fn check_latest_version() -> UpdateEvent {
                     None => UpdateEvent::Failed(
                         "检测失败：无法读取版本信息",
                         "Check failed: could not read version information"),
-                }
+                };
+                (ev, false)
             }
-            Err(_) => UpdateEvent::Failed(
+            Err(_) => (UpdateEvent::Failed(
                 "检测失败：无法读取版本信息",
-                "Check failed: could not read version information"),
+                "Check failed: could not read version information"), true),
         },
-        Err(_) => UpdateEvent::Failed(
+        Err(ureq::Error::Status(code, _)) => {
+            let (zh, en) = update_check_status_failure(code);
+            (UpdateEvent::Failed(zh, en), false)
+        }
+        Err(_) => (UpdateEvent::Failed(
             "检测失败：无法连接更新服务器",
-            "Check failed: could not connect to the update server"),
+            "Check failed: could not connect to the update server"), true),
+    }
+}
+
+pub(crate) fn check_latest_version() -> UpdateEvent {
+    // 网络抖动自动重试两次（后台线程，不卡界面），
+    // 仍失败才报最后一次的真实原因
+    let mut attempt = 0;
+    loop {
+        let (ev, retryable) = check_latest_version_once();
+        if !retryable || attempt >= 2 { return ev; }
+        attempt += 1;
+        std::thread::sleep(std::time::Duration::from_secs(attempt));
     }
 }
 
@@ -101,8 +148,12 @@ pub(crate) fn update_tmp_path() -> std::path::PathBuf {
         .unwrap_or_else(|_| std::path::PathBuf::from("robot-blocks.exe.new"))
 }
 
-pub(crate) fn download_update(url: &str, size: u64,
-                   tx: &std::sync::mpsc::Sender<UpdateEvent>) {
+/// 单次下载；失败返回 (中文, 英文, 是否值得重试)。
+/// 只有网络层失败（连不上/中途断/文件截断）重试，
+/// 本地写文件失败、文件无效重试也没用，直接报
+fn download_update_once(url: &str, size: u64,
+                   tx: &std::sync::mpsc::Sender<UpdateEvent>)
+    -> Result<std::path::PathBuf, (&'static str, &'static str, bool)> {
     use std::io::{Read, Write};
     let tmp = update_tmp_path();
     let resp = match ureq::get(url)
@@ -110,16 +161,19 @@ pub(crate) fn download_update(url: &str, size: u64,
         .timeout(std::time::Duration::from_secs(600))
         .call() {
         Ok(r) => r,
-        Err(_) => { let _ = tx.send(UpdateEvent::Failed(
+        Err(ureq::Error::Status(_, _)) => return Err((
+            "下载更新失败：更新服务器返回错误",
+            "Download failed: update server returned an error", false)),
+        Err(_) => return Err((
             "下载更新失败：无法连接更新服务器",
-            "Download failed: could not connect to the update server")); return; }
+            "Download failed: could not connect to the update server", true)),
     };
     let mut reader = resp.into_reader();
     let mut file = match std::fs::File::create(&tmp) {
         Ok(f) => f,
-        Err(_) => { let _ = tx.send(UpdateEvent::Failed(
+        Err(_) => return Err((
             "下载更新失败：无法创建更新缓存文件",
-            "Download failed: could not create the update cache file")); return; }
+            "Download failed: could not create the update cache file", false)),
     };
     let mut buf = [0u8; 65536];
     let mut done = 0u64;
@@ -129,11 +183,12 @@ pub(crate) fn download_update(url: &str, size: u64,
             Ok(0) => break,
             Ok(n) => {
                 if file.write_all(&buf[..n]).is_err() {
+                    drop(file);
                     let _ = std::fs::remove_file(&tmp);
-                    let _ = tx.send(UpdateEvent::Failed(
+                    return Err((
                         "下载更新失败：无法写入更新缓存文件",
-                        "Download failed: could not write the update cache file"));
-                    return;
+                        "Download failed: could not write the update cache file",
+                        false));
                 }
                 done += n as u64;
                 if size > 0 {
@@ -145,40 +200,63 @@ pub(crate) fn download_update(url: &str, size: u64,
                 }
             }
             Err(_) => {
+                drop(file);
                 let _ = std::fs::remove_file(&tmp);
-                let _ = tx.send(UpdateEvent::Failed(
+                return Err((
                     "下载更新失败：连接中断",
-                    "Download failed: connection interrupted"));
-                return;
+                    "Download failed: connection interrupted", true));
             }
         }
     }
     if file.flush().is_err() {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
-        let _ = tx.send(UpdateEvent::Failed(
+        return Err((
             "下载更新失败：无法写入更新缓存文件",
-            "Download failed: could not write the update cache file")); return;
+            "Download failed: could not write the update cache file", false));
     }
     drop(file);
     if size > 0 && done != size {
         let _ = std::fs::remove_file(&tmp);
-        let _ = tx.send(UpdateEvent::Failed(
+        return Err((
             "下载更新失败：文件不完整",
-            "Download failed: incomplete file"));
-        return;
+            "Download failed: incomplete file", true));
     }
     let head_ok = std::fs::read(&tmp)
         .map(|b| b.len() > 1_000_000 && &b[..2] == b"MZ")
         .unwrap_or(false);
     if !head_ok {
         let _ = std::fs::remove_file(&tmp);
-        let _ = tx.send(UpdateEvent::Failed(
+        return Err((
             "下载更新失败：文件无效",
-            "Download failed: invalid file"));
-        return;
+            "Download failed: invalid file", false));
     }
-    let _ = tx.send(UpdateEvent::ReadyToRestart(tmp));
+    Ok(tmp)
+}
+
+pub(crate) fn download_update(url: &str, size: u64,
+                   tx: &std::sync::mpsc::Sender<UpdateEvent>) {
+    // 网络中断自动重试两次（从头下，进度回零重报），
+    // 仍失败才报最后一次的真实原因
+    let mut attempt = 0;
+    loop {
+        match download_update_once(url, size, tx) {
+            Ok(tmp) => {
+                let _ = tx.send(UpdateEvent::ReadyToRestart(tmp));
+                return;
+            }
+            Err((zh, en, retryable)) => {
+                if !retryable || attempt >= 2 {
+                    let _ = tx.send(UpdateEvent::Failed(zh, en));
+                    return;
+                }
+                attempt += 1;
+                let _ = tx.send(UpdateEvent::Progress(0));
+                std::thread::sleep(
+                    std::time::Duration::from_secs(attempt));
+            }
+        }
+    }
 }
 
 pub(crate) fn install_update(tmp: &std::path::Path) -> Option<std::path::PathBuf> {

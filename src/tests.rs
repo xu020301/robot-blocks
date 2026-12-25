@@ -436,7 +436,7 @@
 
     #[test]
     fn extension_system() {
-        // 开发板六卡（未开通）+ 已开通功能示例九个，id 唯一
+        // 开发板六卡（ESP32-S3 已开通）+ 已开通功能示例九个，id 唯一
         let exts = builtin_extensions();
         assert_eq!(exts.len(), 15);
         let ids: Vec<&str> = exts.iter().map(|e| e.id.as_str()).collect();
@@ -446,9 +446,12 @@
                    "motor", "display", "joystick", "wifi"] {
             assert!(ids.contains(&id), "缺扩展 {id}");
         }
-        // 开发板未开通：无积木、不可启用；示例已开通
+        // ESP32-S3 已开通基础 GPIO；其它开发板未开通、无积木
         for ext in &exts {
-            if ext.id.starts_with("board_") {
+            if ext.id == "board_esp32" {
+                assert!(ext.available && ext.block_count() > 0);
+                assert_eq!(ext.name, "ESP32-S3");
+            } else if ext.id.starts_with("board_") {
                 assert!(!ext.available && ext.block_count() == 0,
                         "开发板 {} 应未开通且无积木", ext.id);
             } else {
@@ -2618,6 +2621,62 @@
     }
 
     #[test]
+    fn update_disconnect_after_terminal_not_interrupted() {
+        // 复现「检测失败：更新任务中断」：检测线程发完 Available
+        // 就退出，界面同一帧排空通道会先收到事件、再收到断开；
+        // Available 又同帧把 update_rx 换成下载通道，旧判定
+        // （断开且 update_rx 存在）会误杀刚启动的下载
+        let (tx, rx) = std::sync::mpsc::channel::<UpdateEvent>();
+        tx.send(UpdateEvent::Available {
+            tag: "v9.99".into(), url: "https://example.invalid/x.exe".into(),
+            size: 1,
+        }).unwrap();
+        drop(tx); // 线程发完即退出，发送端断开
+        let mut terminal_seen = false;
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(UpdateEvent::Available { .. }) => terminal_seen = true,
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true; break;
+                }
+            }
+        }
+        assert!(terminal_seen && disconnected);
+        assert!(!update_disconnected_is_failure(disconnected, terminal_seen));
+        // 没收到终局事件就断开（线程异常退出）才是真中断；
+        // 只收到下载进度就断开同样算中断
+        assert!(update_disconnected_is_failure(true, false));
+        assert!(!update_disconnected_is_failure(false, false));
+        assert!(!update_disconnected_is_failure(false, true));
+    }
+
+    #[test]
+    fn update_check_status_and_asset_pick() {
+        // 限流/无发布/服务器错误分开报，不再一律无法连接
+        assert!(update_check_status_failure(403).0.contains("限流"));
+        assert!(update_check_status_failure(429).0.contains("限流"));
+        assert!(update_check_status_failure(404).0.contains("暂无发布"));
+        assert!(update_check_status_failure(500).0.contains("返回错误"));
+        // 优先 robot-blocks.exe；链接为空不进下载流程
+        let v = serde_json::json!({"assets": [
+            {"name": "other.exe", "browser_download_url": "https://x/o", "size": 1},
+            {"name": "robot-blocks.exe", "browser_download_url": "https://x/r", "size": 2},
+        ]});
+        assert_eq!(pick_update_asset(&v),
+                   Some(("https://x/r".to_string(), 2)));
+        let v = serde_json::json!({"assets": [
+            {"name": "robot-blocks.exe", "browser_download_url": "", "size": 2},
+        ]});
+        assert_eq!(pick_update_asset(&v), None);
+        let v = serde_json::json!({"assets": []});
+        assert_eq!(pick_update_asset(&v), None);
+        assert_eq!(pick_update_asset(&serde_json::json!({})), None);
+    }
+
+    #[test]
     fn inline_dropdown_right_click_blank_cancel() {
         // 右键任意位置取消（含框内右键）
         assert!(inline_dropdown_cancel(false, true, false, true));
@@ -3172,4 +3231,74 @@
         blank.note = "  \n ".into();
         assert!(!blank.has_note());
         assert_eq!(blank.code(0), "print(3)\n");
+    }
+
+    #[test]
+    fn esp32s3_flash_protocol_and_code() {
+        // SLIP 转义与命令包头
+        assert_eq!(slip_encode(&[0xc0, 0xdb, 1]),
+                   vec![0xc0, 0xdb, 0xdc, 0xdb, 0xdd, 1, 0xc0]);
+        let packet = esp_command_packet(0x08, &[1, 2], 0xef);
+        assert_eq!(&packet[..9],
+                   &[0xc0, 0, 0x08, 2, 0, 0xef, 0, 0, 0]);
+        assert_eq!(esp_data_checksum(&[1, 2, 3]), 0xef ^ 1 ^ 2 ^ 3);
+        // ROM 响应状态在倒数第 4 字节：错误不能被保留字节掩盖
+        let ok = [0x01, 0x02, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(parse_esp_response(&ok, 0x02).unwrap(),
+                   Some((0, Vec::new())));
+        let err = [0x01, 0x02, 4, 0, 0, 0, 0, 0, 1, 0x08, 0, 0];
+        assert!(parse_esp_response(&err, 0x02).is_err());
+        assert_eq!(parse_esp_response(&ok, 0x03).unwrap(), None);
+        // 校验算法已知向量
+        assert_eq!(md5_hex(b"abc"),
+                   "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(md5_hex(b""),
+                   "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(crc32(b"123456789"), 0xcbf43926);
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+        assert!(raw_repl_write_script("aGVsbG8=", false)
+            .contains("open('main.py','wb')"));
+        assert!(raw_repl_write_script("aGVsbG8=", true)
+            .contains("open('main.py','ab')"));
+        // 合并固件校验：分区表/app/芯片 ID 齐全才放行
+        let mut firmware = vec![0xffu8; 0x11000];
+        firmware[0] = 0xe9;
+        firmware[3] = 0x20; // 4MB
+        firmware[12] = 9;
+        firmware[0x8000] = 0xaa;
+        firmware[0x8001] = 0x50;
+        firmware[0x10000] = 0xe9;
+        firmware[0x1000c] = 9;
+        assert_eq!(esp32s3_firmware_info(&firmware).unwrap().flash_size,
+                   4 * 1024 * 1024);
+        let mut app_only = firmware.clone();
+        app_only[0x8000] = 0;
+        assert!(esp32s3_firmware_info(&app_only).is_err());
+        let mut wrong_chip = firmware.clone();
+        wrong_chip[12] = 5;
+        assert!(esp32s3_firmware_info(&wrong_chip).is_err());
+        // ESP32-S3 程序代码注入真机 hw 驱动，不留占位接口
+        let mut chain = Block::hw(
+            "hw_pin_mode", "将引脚", [10, 132, 255], "GPIO2", "输出");
+        chain.next = Some(Box::new(Block::hw(
+            "hw_digital_write", "引脚", [10, 132, 255],
+            "GPIO2", "高电平")));
+        let code = esp32s3_micropython_code_for(
+            &[chain], &[]).unwrap();
+        assert!(code.contains("class _RobotBlocksHW"));
+        assert!(code.contains("hw = _RobotBlocksHW()"));
+        assert!(code.contains("hw.pin_mode(GPIO2, \"output\")")
+                || code.contains("hw.pin_mode(2, \"output\")"), "{code}");
+        assert!(!code.contains("占位接口"));
+        // ESP32-S3 模块积木同样走 hw 驱动；无真机驱动的示例扩展拦截
+        let esp_block = Block::new(
+            "ext_esp32s3_pin_high", "GPIO 输出高电平",
+            [198, 40, 40], "2");
+        let code = esp32s3_micropython_code_for(
+            &[esp_block], &["board_esp32".into()]).unwrap();
+        assert!(code.contains("hw.digital_write(2, 1)"), "{code}");
+        let car = Block::new(
+            "ext_car_forward", "小车前进 速度", [231, 76, 60], "50");
+        assert!(esp32s3_micropython_code_for(
+            &[car], &["smart_car".into()]).is_err());
     }
