@@ -3457,12 +3457,12 @@
     #[test]
     fn platformio_ini_boards() {
         assert_eq!(platformio_ini(
-                pio_board_by_id("esp32-s3-devkitc-1").unwrap()),
+                pio_board_by_id("esp32-s3-devkitc-1").unwrap(), &[]),
             "[env:esp32-s3-devkitc-1]\nplatform = espressif32\nboard = esp32-s3-devkitc-1\nframework = arduino\nmonitor_speed = 115200\n");
-        assert_eq!(platformio_ini(pio_board_by_id("uno").unwrap()),
+        assert_eq!(platformio_ini(pio_board_by_id("uno").unwrap(), &[]),
             "[env:uno]\nplatform = atmelavr\nboard = uno\nframework = arduino\nmonitor_speed = 115200\n");
         // 通用板子同样按目录生成
-        assert_eq!(platformio_ini(pio_board_by_id("pico").unwrap()),
+        assert_eq!(platformio_ini(pio_board_by_id("pico").unwrap(), &[]),
             "[env:pico]\nplatform = raspberrypi\nboard = pico\nframework = arduino\nmonitor_speed = 115200\n");
         // env 名清洗：+ 和 . 换 -（精选表外 id 构造验证）
         let mut odd = pio_board_by_id("uno").unwrap().clone();
@@ -3470,6 +3470,15 @@
         assert_eq!(odd.env_name(), "STC89C516RD-");
         odd.id = "t102-v1.1".into();
         assert_eq!(odd.env_name(), "t102-v1-1");
+        // lib_deps 只在用到库时出现
+        let ini = platformio_ini(
+            pio_board_by_id("esp32-s3-devkitc-1").unwrap(),
+            &["adafruit/Adafruit NeoPixel".to_string()]);
+        assert!(ini.contains(
+            "lib_deps =\n    adafruit/Adafruit NeoPixel\n"), "{ini}");
+        assert!(!platformio_ini(
+            pio_board_by_id("uno").unwrap(), &[])
+            .contains("lib_deps"));
     }
 
     #[test]
@@ -3719,4 +3728,71 @@
         }
         assert!(!ext_block_def("ext_led_on").unwrap().has_param);
         assert!(!ext_block_def("ext_led_off").unwrap().has_param);
+    }
+
+    #[test]
+    fn arduino_led_blocks_esp32s3_and_uno() {
+        let led = |kind: &str, label: &str, v: &str|
+            Block::new(kind, label, [255, 193, 7], v);
+        // ESP32-S3：点亮/熄灭走板载 RGB NeoPixel
+        let canvas = vec![chain_blocks(vec![
+            led("ext_led_on", "点亮LED", ""),
+            led("ext_led_off", "熄灭LED", ""),
+        ])];
+        let prog = arduino_program_for(&canvas,
+            pio_board_by_id("esp32-s3-devkitc-1").unwrap()).unwrap();
+        assert!(prog.code.contains(
+            "Adafruit_NeoPixel rb_led_strip(1, 48,"), "{}", prog.code);
+        assert!(prog.code.contains("rb_led_strip.begin();"),
+                "{}", prog.code);
+        assert!(prog.code.contains("rb_led_show();"), "{}", prog.code);
+        assert!(prog.code.contains("rb_led_strip.clear();"),
+                "{}", prog.code);
+        assert_eq!(prog.lib_deps,
+                   vec!["adafruit/Adafruit NeoPixel".to_string()]);
+        // 颜色解析成 RGB 分量
+        let canvas = vec![led("ext_led_color", "设置LED颜色 色值",
+                              "#00FF80")];
+        let prog = arduino_program_for(&canvas,
+            pio_board_by_id("esp32-s3-devkitc-1").unwrap()).unwrap();
+        assert!(prog.code.contains(
+            "rb_led_r = 0; rb_led_g = 255; rb_led_b = 128;"),
+            "{}", prog.code);
+        assert_eq!(prog.lib_deps.len(), 1);
+        // Uno：点亮/熄灭/亮度/闪烁/呼吸走 LED_BUILTIN，无 lib_deps
+        let canvas = vec![chain_blocks(vec![
+            led("ext_led_on", "点亮LED", ""),
+            led("ext_led_set_brightness", "设置LED亮度 亮度", "128"),
+            led("ext_led_blink", "LED闪烁 次数", "3"),
+            led("ext_led_breathe", "LED呼吸灯 速度", "50"),
+            led("ext_led_off", "熄灭LED", ""),
+        ])];
+        let prog = arduino_program_for(&canvas,
+            pio_board_by_id("uno").unwrap()).unwrap();
+        assert!(prog.code.contains("pinMode(LED_BUILTIN, OUTPUT);"),
+                "{}", prog.code);
+        assert_eq!(prog.code.matches("pinMode(LED_BUILTIN").count(), 1);
+        assert!(prog.code.contains(
+            "digitalWrite(LED_BUILTIN, HIGH);"), "{}", prog.code);
+        assert!(prog.code.contains(
+            "digitalWrite(LED_BUILTIN, LOW);"), "{}", prog.code);
+        assert!(prog.code.contains(
+            "analogWrite(LED_BUILTIN, (int)(constrain((long)(128), 0, 255)));"),
+            "{}", prog.code);
+        assert!(prog.code.contains("delay(300)"), "{}", prog.code);
+        assert!(prog.lib_deps.is_empty());
+        // Uno 颜色/彩虹/流水具名错误
+        for kind in ["ext_led_color", "ext_led_rainbow",
+                     "ext_led_flow"] {
+            let canvas = vec![led(kind, "LED", "#FF0000")];
+            let err = arduino_code_for(&canvas,
+                pio_board_by_id("uno").unwrap()).unwrap_err();
+            assert!(err.contains("没有板载 RGB LED"), "{kind}: {err}");
+        }
+        // 参数超范围真报错
+        let canvas = vec![led("ext_led_set_brightness",
+                              "设置LED亮度 亮度", "300")];
+        let err = arduino_code_for(&canvas,
+            pio_board_by_id("uno").unwrap()).unwrap_err();
+        assert!(err.contains("超出范围"), "{err}");
     }

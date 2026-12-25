@@ -569,9 +569,13 @@ impl App {
             let Some(p) = self.download_port() else { return };
             port = p;
         }
+        let mut lib_deps: Vec<String> = Vec::new();
         let code = match board {
-            Some(board) => match arduino_code_for(&self.canvas, board) {
-                Ok(code) => code,
+            Some(board) => match arduino_program_for(&self.canvas, board) {
+                Ok(program) => {
+                    lib_deps = program.lib_deps;
+                    program.code
+                }
                 Err(e) => {
                     self.download_status =
                         e.lines().next().unwrap_or(&e).to_string();
@@ -632,7 +636,7 @@ impl App {
                 std::panic::AssertUnwindSafe(|| {
                     match board {
                         Some(board) => platformio_upload(
-                            board, &code, &port, &tx)
+                            board, &code, &lib_deps, &port, &tx)
                             .map(|msg| (msg, None, baud))
                             .map_err(|e| (e, None, baud)),
                         None => {

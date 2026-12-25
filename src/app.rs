@@ -1735,7 +1735,60 @@ pub(crate) fn output_label(line: &OutputLine, extend: bool)
     } else {
         egui::Label::new(&line.text)
     };
-    if extend { label.extend() } else { label.truncate() }
+    if extend { label.extend() } else { label.wrap() }
+}
+
+/// 输出栏自适应换行虚拟滚动：按可用宽估算每行折行数
+/// 算行高，只画可见行；长行折行显示不截断、不横滚。
+/// 返回右键复制的行文本。
+pub(crate) fn output_scroll_wrap(
+    ui: &mut egui::Ui, lines: &[OutputLine],
+    id: &str, height: Option<f32>) -> Option<String> {
+    let mut copy_line: Option<String> = None;
+    let row_h = ui.text_style_height(&egui::TextStyle::Body);
+    let avail_w = ui.available_width().max(80.0);
+    // 行高估算：全角字约 14px、半角约 7px（Body 字号）
+    let heights: Vec<f32> = lines.iter().map(|line| {
+        let w: f32 = line.text.chars().map(|c|
+            if (c as u32) > 0x2e7f { 14.0 } else { 7.0 }).sum();
+        let rows = (w / (avail_w - 16.0).max(40.0)).ceil().max(1.0);
+        rows * row_h
+    }).collect();
+    let mut prefix: Vec<f32> = Vec::with_capacity(lines.len() + 1);
+    prefix.push(0.0);
+    for h in &heights {
+        prefix.push(prefix.last().unwrap() + h);
+    }
+    let total = *prefix.last().unwrap();
+    let mut area = egui::ScrollArea::vertical().id_salt(id)
+        .auto_shrink([false, false])
+        .stick_to_bottom(true);
+    if let Some(h) = height {
+        area = area.min_scrolled_height(h).max_height(h);
+    }
+    area.show_viewport(ui, |ui, viewport| {
+        ui.set_min_width(avail_w);
+        ui.set_min_height(total);
+        let start = prefix.partition_point(|&y| y < viewport.min.y)
+            .saturating_sub(1).min(lines.len());
+        let end = prefix.partition_point(|&y| y < viewport.max.y)
+            .min(lines.len());
+        if start > 0 {
+            ui.add_space(prefix[start]);
+        }
+        for line in &lines[start..end] {
+            let resp = ui.add(output_label(line, false)
+                .sense(egui::Sense::click()));
+            if resp.secondary_clicked() {
+                copy_line = Some(line.text.clone());
+            }
+        }
+        let shown_end = prefix[end.min(lines.len())];
+        if total > shown_end {
+            ui.add_space(total - shown_end);
+        }
+    });
+    copy_line
 }
 
 /// 把一段输出文本按物理行拆进输出列表：试运行 print 的文本
@@ -3142,22 +3195,8 @@ impl eframe::App for App {
             // 虚拟滚动：只布局/绘制可见的十几行。此前十万行
             // 输出每帧全量建 Label 排版，窗口直接未响应；
             // 现在行数再多每帧成本恒定，滚动/复制全部不受影响。
-            let output = &self.output;
-            let row_h = ui.text_style_height(&egui::TextStyle::Body);
-            egui::ScrollArea::vertical().id_salt("out")
-                .auto_shrink([false, false])
-                .min_scrolled_height(out_h)
-                .max_height(out_h).stick_to_bottom(true)
-                .show_rows(ui, row_h, output.len(), |ui, range| {
-                ui.set_min_width(ui.available_width());
-                for line in &output[range] {
-                    let resp = ui.add(output_label(line, false)
-                        .sense(egui::Sense::click()));
-                    if resp.secondary_clicked() {
-                        copy_line = Some(line.text.clone());
-                    }
-                }
-            });
+            copy_line = output_scroll_wrap(
+                ui, &self.output, "out", Some(out_h));
             if let Some(line) = copy_line {
                 ctx.copy_text(line);
                 self.copy_msg = if en { "Line copied".into() } else { "已复制该行".into() };
@@ -3396,24 +3435,9 @@ impl eframe::App for App {
                                 .color(egui::Color32::from_rgb(52, 199, 89)));
                         }
                     });
-                    // 与右侧小框同一虚拟滚动：只画可见行，
-                    // 长行不折行、横向滚动看全文
-                    let output = &self.output;
-                    let row_h =
-                        ui.text_style_height(&egui::TextStyle::Body);
-                    egui::ScrollArea::both().id_salt("output_full")
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show_rows(ui, row_h, output.len(),
-                                   |ui, range| {
-                            for line in &output[range] {
-                                let r = ui.add(output_label(line, true)
-                                    .sense(egui::Sense::click()));
-                                if r.secondary_clicked() {
-                                    copy_line_full = Some(line.text.clone());
-                                }
-                            }
-                        });
+                    // 自适应换行虚拟滚动，同右侧输出栏
+                    copy_line_full = output_scroll_wrap(
+                        ui, &self.output, "output_full", None);
                 });
             if let Some(line) = copy_line_full {
                 ctx.copy_text(line);

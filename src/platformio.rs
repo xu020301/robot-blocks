@@ -89,6 +89,16 @@ impl PioBoardInfo {
     pub(crate) fn wire_bus_ok(&self, bus: i64) -> bool {
         bus == 0 || (bus == 1 && self.is_esp32())
     }
+    /// 板载 RGB LED（NeoPixel）引脚白名单：只收确认过的
+    /// 板子，其余不猜——颜色/彩虹/流水在无板载 RGB 的
+    /// 板子上具名报错，不生成假代码
+    pub(crate) fn onboard_rgb_led_pin(&self) -> Option<u8> {
+        match self.id.as_str() {
+            // ESP32-S3-DevKitC-1 板载 RGB LED 在 GPIO48
+            "esp32-s3-devkitc-1" => Some(48),
+            _ => None,
+        }
+    }
 }
 
 /// 内嵌板子目录，OnceLock 只解析一次
@@ -269,10 +279,20 @@ pub(crate) fn check_arduino_board(board: &PioBoardInfo)
 /// 生成的 platformio.ini：platform/board 取自板子目录，
 /// framework 固定 arduino（下载前已校验支持），
 /// monitor_speed 与串口监视默认波特率一致
-pub(crate) fn platformio_ini(board: &PioBoardInfo) -> String {
-    format!(
+pub(crate) fn platformio_ini(board: &PioBoardInfo,
+                              lib_deps: &[String]) -> String {
+    let mut ini = format!(
         "[env:{}]\nplatform = {}\nboard = {}\nframework = arduino\nmonitor_speed = 115200\n",
-        board.env_name(), board.platform, board.id)
+        board.env_name(), board.platform, board.id);
+    // lib_deps 只在真用到库时加（如 LED 颜色的 NeoPixel），
+    // 普通下载不拉无关依赖
+    if !lib_deps.is_empty() {
+        ini += "lib_deps =\n";
+        for dep in lib_deps {
+            ini += &format!("    {dep}\n");
+        }
+    }
+    ini
 }
 
 fn home_dir() -> PathBuf {
@@ -603,13 +623,14 @@ fn ensure_platformio(tx: &Sender<DownloadEvent>)
 
 /// 写工程文件：platformio.ini + src/main.cpp。目录复用，
 /// .pio 编译缓存保留，第二次只编译改动部分。
-fn write_pio_project(board: &PioBoardInfo, code: &str)
+fn write_pio_project(board: &PioBoardInfo, code: &str,
+                     lib_deps: &[String])
     -> Result<PathBuf, String> {
     let dir = pio_project_dir(board);
     let src = dir.join("src");
     std::fs::create_dir_all(&src)
         .map_err(|e| format!("创建 PlatformIO 工程目录失败：{e}"))?;
-    std::fs::write(dir.join("platformio.ini"), platformio_ini(board))
+    std::fs::write(dir.join("platformio.ini"), platformio_ini(board, lib_deps))
         .map_err(|e| format!("写入 platformio.ini 失败：{e}"))?;
     std::fs::write(src.join("main.cpp"), code)
         .map_err(|e| format!("写入 main.cpp 失败：{e}"))?;
@@ -620,14 +641,15 @@ fn write_pio_project(board: &PioBoardInfo, code: &str)
 /// 写工程 -> pio run -t upload 编译并上传到指定端口。
 /// 串口必须已由调用方释放，pio 独占端口烧录。
 pub(crate) fn platformio_upload(board: &'static PioBoardInfo,
-                                code: &str, port: &str,
+                                code: &str, lib_deps: &[String],
+                                port: &str,
                                 tx: &Sender<DownloadEvent>)
     -> Result<String, String> {
     check_arduino_board(board)?;
     let pio = ensure_platformio(tx)?;
     let _ = tx.send(DownloadEvent::Progress(
         26, format!("生成 {} 工程", board.name)));
-    let dir = write_pio_project(board, code)?;
+    let dir = write_pio_project(board, code, lib_deps)?;
     let _ = tx.send(DownloadEvent::Progress(
         28, format!("编译并上传到 {}（{port}）", board.name)));
     let mut cmd = command_for_program(&pio);
