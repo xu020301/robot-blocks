@@ -1761,15 +1761,13 @@ pub(crate) struct App {
     pub(crate) serial_monitor_chrome: egui::Vec2,
     pub(crate) serial_monitor_resize: Option<(u8, egui::Pos2, egui::Rect)>,
     pub(crate) serial_monitor_blank: Vec<egui::Rect>,
-    pub(crate) show_flash_panel: bool, // ESP32-S3 烧录面板
-    pub(crate) flash_rx: Option<std::sync::mpsc::Receiver<FlashEvent>>,
-    pub(crate) flash_status: String,
-    pub(crate) flash_progress: Option<u8>,
-    pub(crate) flash_firmware_path: Option<std::path::PathBuf>,
-    pub(crate) flash_firmware_confirm: bool, // 固件覆盖二次确认
-    pub(crate) flash_baud: u32,
-    pub(crate) flash_reconnect_port: String,
-    pub(crate) flash_reconnect_at: Option<f64>,
+    // 通用下载：无独立面板，试运行旁「下载」一键用串口已选
+    // 端口/波特率把程序写到开发板，进度/结果显示在输出区
+    pub(crate) download_rx: Option<std::sync::mpsc::Receiver<DownloadEvent>>,
+    pub(crate) download_status: String,
+    pub(crate) download_progress: Option<u8>,
+    pub(crate) download_reconnect_port: String,
+    pub(crate) download_reconnect_at: Option<f64>,
     pub(crate) auto_update: bool,
     pub(crate) extensions: Vec<Extension>,       // 全部可用扩展（内置 + 以后外部 JSON）
     pub(crate) enabled_extensions: Vec<String>,  // 已启用扩展 id（持久化 settings）
@@ -1932,12 +1930,10 @@ impl Default for App {
                serial_monitor_chrome: egui::vec2(16.0, 16.0),
                serial_monitor_resize: None,
                serial_monitor_blank: Vec::new(),
-               show_flash_panel: false, flash_rx: None,
-               flash_status: String::new(), flash_progress: None,
-               flash_firmware_path: None,
-               flash_firmware_confirm: false, flash_baud: 460800,
-               flash_reconnect_port: String::new(),
-               flash_reconnect_at: None,
+               download_rx: None,
+               download_status: String::new(), download_progress: None,
+               download_reconnect_port: String::new(),
+               download_reconnect_at: None,
                auto_update: auto_update0,
                extensions: all_extensions(),
                enabled_extensions: enabled_ext0,
@@ -2009,7 +2005,7 @@ impl eframe::App for App {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         let now = ctx.input(|i| i.time);
         self.poll_trial(ctx);
-        self.poll_flash(ctx, now);
+        self.poll_download(ctx, now);
         self.flyout_spring.step(dt);
         self.snap_scale.step(dt);
         self.snap_hint_spring.step(dt);
@@ -2051,9 +2047,6 @@ impl eframe::App for App {
                 self.code_panel_rect = None;
             } else if self.show_soul_panel {
                 self.show_soul_panel = false;
-            } else if self.show_flash_panel {
-                self.show_flash_panel = false;
-                self.flash_firmware_confirm = false;
             } else if self.show_ai_assistant
                 && self.show_ai_conversation_list {
                 self.show_ai_conversation_list = false;
@@ -2646,16 +2639,6 @@ impl eframe::App for App {
                         ui.label(&self.serial_msg);
                     }
                 });
-                if ui.button(if en { "Flash" } else { "烧录" })
-                    .on_hover_text("ESP32-S3")
-                    .clicked() {
-                    self.show_flash_panel = !self.show_flash_panel;
-                    if self.show_flash_panel {
-                        self.refresh_serial_ports();
-                    } else {
-                        self.flash_firmware_confirm = false;
-                    }
-                }
                 ui.menu_button(if en { "About" } else { "关于" }, |ui| {
                     ui.set_min_width(270.0);
                     ui.heading("RobotBlocks");
@@ -2727,8 +2710,6 @@ impl eframe::App for App {
             });
             ui.add_space(4.0);
         });
-
-        self.draw_flash_panel(ctx, en);
 
         // 右侧搜索：按积木名/分类过滤（含变量/模块动态块），结果可点击/拖动生成、定位分类
         let search_q = self.search_query.trim().to_string();
@@ -2908,6 +2889,15 @@ impl eframe::App for App {
                 if spring_button(ui, &mut self.press_springs, if en { "Run" } else { "试运行" }, dt) {
                     self.trial_run();
                 }
+                // 下载只有一个按键：用串口菜单已选端口/波特率，
+                // 把当前程序写到开发板并运行，不开独立烧录面板
+                let download_label = if self.download_rx.is_some() {
+                    if en { "Downloading" } else { "下载中" }
+                } else if en { "Download" } else { "下载" };
+                if spring_button(ui, &mut self.press_springs, download_label, dt)
+                    && self.download_rx.is_none() {
+                    self.start_download();
+                }
                 if spring_button(ui, &mut self.press_springs, if en { "Undo" } else { "撤回" }, dt) {
                     self.undo();
                 }
@@ -2918,6 +2908,17 @@ impl eframe::App for App {
                     self.output.clear();
                 }
             });
+            if self.download_rx.is_some() || !self.download_status.is_empty() {
+                if let Some(percent) = self.download_progress {
+                    ui.add(egui::ProgressBar::new(percent as f32 / 100.0)
+                        .text(format!("{percent}%")));
+                }
+                if !self.download_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.download_status)
+                        .size(12.0)
+                        .color(ui.visuals().weak_text_color()));
+                }
+            }
             ui.separator();
             ui.label(if en { "Terminal" } else { "终端" });
             // 终端快捷三项：串口列表（真枚举）/串口监视（开关窗口）/清屏

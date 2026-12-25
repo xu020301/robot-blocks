@@ -590,9 +590,10 @@ pub(crate) fn generated_code_for(canvas: &[Block],
     code
 }
 
-/// ESP32-S3 板端驱动：把通用硬件积木的 hw.* 映射到 MicroPython
-/// machine。随 main.py 一起下发，板端不需预装 RobotBlocks 库。
-pub(crate) const ESP32S3_HW_DRIVER: &str = r##"import machine as _machine
+/// 通用 MicroPython 板端驱动：把通用硬件积木的 hw.* 映射到
+/// machine。随 main.py 一起下载，板端不需预装 RobotBlocks 库；
+/// 不绑定某块开发板，引脚按各板命名传给 machine.Pin。
+pub(crate) const MICROPYTHON_HW_DRIVER: &str = r##"import machine as _machine
 import time as _time
 
 class _RobotBlocksHW:
@@ -608,28 +609,27 @@ class _RobotBlocksHW:
         self._timer_start = {}
         self._irq_flags = {}
 
-    def _pin_number(self, pin):
+    def _pin_id(self, pin):
+        # 通用引脚标识：数字/GPIO21/D13 归一为编号；
+        # A0/PA5/P1_13 等板上命名原样交给 machine.Pin，
+        # 由具体开发板的 MicroPython 解释，不写死某块板范围。
         if isinstance(pin, bool):
-            raise ValueError('GPIO 编号不合法')
+            raise ValueError('引脚标识不合法')
         if isinstance(pin, int):
-            number = pin
-        else:
-            text = str(pin).strip().upper().replace(' ', '')
-            if text.startswith('GPIO'):
-                text = text[4:]
-            elif text.startswith('D'):
-                text = text[1:]
-            elif text.startswith('A'):
-                raise ValueError('ESP32-S3 引脚请填 GPIO 编号，如 GPIO1，不要填 A0')
-            if not text.isdigit():
-                raise ValueError('ESP32-S3 引脚请填 GPIO 编号，如 GPIO2')
-            number = int(text)
-        if number < 0 or number > 48:
-            raise ValueError('ESP32-S3 GPIO 编号须为 0 到 48')
-        return number
+            return pin
+        text = str(pin).strip().upper().replace(' ', '')
+        if text.startswith('GPIO') and text[4:].isdigit():
+            return int(text[4:])
+        if text.startswith('D') and text[1:].isdigit():
+            return int(text[1:])
+        if text.isdigit():
+            return int(text)
+        if not text:
+            raise ValueError('引脚标识不能为空')
+        return text
 
     def _pin(self, pin, mode=None, pull=None):
-        number = self._pin_number(pin)
+        number = self._pin_id(pin)
         current = self._pins.get(number)
         if current is None or (mode is not None
                 and self._pin_modes.get(number) != (mode, pull)):
@@ -648,8 +648,10 @@ class _RobotBlocksHW:
         modes = {
             'input': (_machine.Pin.IN, None),
             'output': (_machine.Pin.OUT, None),
-            'input_pullup': (_machine.Pin.IN, _machine.Pin.PULL_UP),
-            'input_pulldown': (_machine.Pin.IN, _machine.Pin.PULL_DOWN),
+            'input_pullup': (_machine.Pin.IN,
+                             getattr(_machine.Pin, 'PULL_UP', None)),
+            'input_pulldown': (_machine.Pin.IN,
+                               getattr(_machine.Pin, 'PULL_DOWN', None)),
         }
         if mode not in modes:
             raise ValueError('引脚模式不合法: ' + str(mode))
@@ -667,7 +669,7 @@ class _RobotBlocksHW:
         return self._pin(pin).value()
 
     def analog_read(self, pin):
-        number = self._pin_number(pin)
+        number = self._pin_id(pin)
         adc = self._adcs.get(number)
         if adc is None:
             adc = _machine.ADC(_machine.Pin(number))
@@ -676,20 +678,30 @@ class _RobotBlocksHW:
             except Exception:
                 pass
             self._adcs[number] = adc
-        return adc.read_u16() >> 4
+        if hasattr(adc, 'read_u16'):
+            return adc.read_u16() >> 4
+        return adc.read()
 
     def _pwm(self, pin):
-        number = self._pin_number(pin)
+        number = self._pin_id(pin)
         pwm = self._pwms.get(number)
         if pwm is None:
-            pwm = _machine.PWM(_machine.Pin(number), freq=1000, duty_u16=0)
+            try:
+                pwm = _machine.PWM(_machine.Pin(number),
+                                   freq=1000, duty_u16=0)
+            except TypeError:
+                pwm = _machine.PWM(_machine.Pin(number), freq=1000)
             self._pwms[number] = pwm
         return pwm
 
     def pwm_write(self, pin, duty):
         if duty < 0 or duty > 255:
             raise ValueError('PWM 占空比须为 0 到 255')
-        self._pwm(pin).duty_u16(int(duty) * 257)
+        pwm = self._pwm(pin)
+        if hasattr(pwm, 'duty_u16'):
+            pwm.duty_u16(int(duty) * 257)
+        else:
+            pwm.duty(int(duty) * 1023 // 255)
 
     def pwm_frequency(self, pin, frequency):
         if frequency <= 0:
@@ -732,14 +744,9 @@ class _RobotBlocksHW:
 
     def i2c_init(self, bus, frequency):
         bus = int(bus)
-        pins = {0: (9, 8), 1: (10, 11)}
-        if bus in pins:
-            scl, sda = pins[bus]
-            self._i2cs[bus] = _machine.I2C(
-                bus, scl=_machine.Pin(scl), sda=_machine.Pin(sda),
-                freq=int(frequency))
-        else:
-            self._i2cs[bus] = _machine.I2C(bus, freq=int(frequency))
+        # 不写死某块板的 SCL/SDA：用该板 MicroPython 的默认总线引脚；
+        # 需要指定引脚的板子由导入模块模板给出，不在通用驱动里猜。
+        self._i2cs[bus] = _machine.I2C(bus, freq=int(frequency))
 
     def _i2c(self, bus):
         bus = int(bus)
@@ -796,28 +803,33 @@ class _RobotBlocksHW:
 
     def interrupt_enable(self, pin, trigger):
         triggers = {
-            'rising': _machine.Pin.IRQ_RISING,
-            'falling': _machine.Pin.IRQ_FALLING,
-            'both': _machine.Pin.IRQ_RISING | _machine.Pin.IRQ_FALLING,
+            'rising': getattr(_machine.Pin, 'IRQ_RISING', None),
+            'falling': getattr(_machine.Pin, 'IRQ_FALLING', None),
+            'high': getattr(_machine.Pin, 'IRQ_HIGH_LEVEL', None),
+            'low': getattr(_machine.Pin, 'IRQ_LOW_LEVEL', None),
         }
-        if trigger not in triggers:
-            raise ValueError('ESP32-S3 中断只支持上升沿/下降沿/双边沿')
-        number = self._pin_number(pin)
+        if triggers['rising'] is not None \
+                and triggers['falling'] is not None:
+            triggers['both'] = triggers['rising'] | triggers['falling']
+        if triggers.get(trigger) is None:
+            raise ValueError('这块开发板不支持该中断触发方式: '
+                             + str(trigger))
+        number = self._pin_id(pin)
         self._irq_flags[number] = False
         def handler(_pin, number=number):
             self._irq_flags[number] = True
         self._pin(number).irq(trigger=triggers[trigger], handler=handler)
 
     def interrupt_disable(self, pin):
-        number = self._pin_number(pin)
+        number = self._pin_id(pin)
         self._pin(number).irq(handler=None)
         self._irq_flags.pop(number, None)
 
     def interrupt_triggered(self, pin):
-        return bool(self._irq_flags.get(self._pin_number(pin), False))
+        return bool(self._irq_flags.get(self._pin_id(pin), False))
 
     def interrupt_clear(self, pin):
-        self._irq_flags[self._pin_number(pin)] = False
+        self._irq_flags[self._pin_id(pin)] = False
 
     def timer_start(self, timer_id, period_ms):
         timer_id = int(timer_id)
@@ -844,19 +856,15 @@ class _RobotBlocksHW:
             return 0
         return _time.ticks_diff(_time.ticks_ms(), start)
 
-for _rb_i in range(49):
-    globals()['GPIO' + str(_rb_i)] = _rb_i
-for _rb_i in range(6):
-    globals()['A' + str(_rb_i)] = 'A' + str(_rb_i)
-del _rb_i
 hw = _RobotBlocksHW()
 
 "##;
 
-/// 生成可直接写入 ESP32-S3 main.py 的 MicroPython 程序。
-/// 停用扩展残留、没有真机驱动的示例扩展在烧录前拦下真报错，
+/// 生成可直接下载到开发板 main.py 的 MicroPython 程序（通用，
+/// 不绑定某块板）。停用扩展残留、没有真机驱动的示例扩展在
+/// 下载前拦下真报错，
 /// 不把注定 NameError 的程序写进板子装成功。
-pub(crate) fn esp32s3_micropython_code_for(
+pub(crate) fn micropython_download_code_for(
     canvas: &[Block], enabled_extensions: &[String])
     -> Result<String, String> {
     let disabled: Vec<String> = ext_kinds_in_canvas(canvas)
@@ -867,7 +875,7 @@ pub(crate) fn esp32s3_micropython_code_for(
         .collect();
     if !disabled.is_empty() {
         return Err(format!(
-            "扩展已停用，画布上残留积木 {}，请启用或删除后再烧录",
+            "扩展已停用，画布上残留积木 {}，请启用或删除后再下载",
             disabled.join("、")));
     }
     let mut code = generated_code_for(
@@ -883,7 +891,7 @@ pub(crate) fn esp32s3_micropython_code_for(
     ] {
         if code.contains(needle) {
             return Err(format!(
-                "「{name}」积木没有 ESP32-S3 真机驱动，不能烧录；请改用硬件/ESP32-S3 引脚积木，或导入带真机代码模板的模块"));
+                "「{name}」积木没有通用真机驱动，不能下载；请改用硬件引脚积木，或导入带真机代码模板的模块"));
         }
     }
     code = code.replace(
@@ -891,8 +899,8 @@ pub(crate) fn esp32s3_micropython_code_for(
         "");
     code = code.replace(
         "# 目标：MicroPython（语法子集；input/列表方法需板端支持）",
-        "# RobotBlocks ESP32-S3 main.py");
-    let mut out = String::from("# RobotBlocks ESP32-S3\n");
+        "# RobotBlocks main.py");
+    let mut out = String::from("# RobotBlocks\n");
     if code.contains("json.") && !code.contains("import json") {
         out += "import json\n";
     }
@@ -900,7 +908,7 @@ pub(crate) fn esp32s3_micropython_code_for(
         out += "import urandom as random\n";
     }
     if code.contains("hw.") {
-        out += ESP32S3_HW_DRIVER;
+        out += MICROPYTHON_HW_DRIVER;
     }
     out += &code;
     Ok(out)
@@ -911,9 +919,9 @@ impl App {
         generated_code_for(&self.canvas, &self.enabled_extensions,
                            self.target_lang)
     }
-    pub(crate) fn esp32s3_micropython_code(&self)
+    pub(crate) fn micropython_download_code(&self)
         -> Result<String, String> {
-        esp32s3_micropython_code_for(
+        micropython_download_code_for(
             &self.canvas, &self.enabled_extensions)
     }
 }

@@ -3234,71 +3234,49 @@
     }
 
     #[test]
-    fn esp32s3_flash_protocol_and_code() {
-        // SLIP 转义与命令包头
-        assert_eq!(slip_encode(&[0xc0, 0xdb, 1]),
-                   vec![0xc0, 0xdb, 0xdc, 0xdb, 0xdd, 1, 0xc0]);
-        let packet = esp_command_packet(0x08, &[1, 2], 0xef);
-        assert_eq!(&packet[..9],
-                   &[0xc0, 0, 0x08, 2, 0, 0xef, 0, 0, 0]);
-        assert_eq!(esp_data_checksum(&[1, 2, 3]), 0xef ^ 1 ^ 2 ^ 3);
-        // ROM 响应状态在倒数第 4 字节：错误不能被保留字节掩盖
-        let ok = [0x01, 0x02, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert_eq!(parse_esp_response(&ok, 0x02).unwrap(),
-                   Some((0, Vec::new())));
-        let err = [0x01, 0x02, 4, 0, 0, 0, 0, 0, 1, 0x08, 0, 0];
-        assert!(parse_esp_response(&err, 0x02).is_err());
-        assert_eq!(parse_esp_response(&ok, 0x03).unwrap(), None);
-        // 校验算法已知向量
-        assert_eq!(md5_hex(b"abc"),
-                   "900150983cd24fb0d6963f7d28e17f72");
-        assert_eq!(md5_hex(b""),
-                   "d41d8cd98f00b204e9800998ecf8427e");
+    fn generic_download_protocol_and_code() {
+        // 通用下载编码/校验已知向量（无固件 bin/SLIP 路径）
         assert_eq!(crc32(b"123456789"), 0xcbf43926);
         assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
         assert!(raw_repl_write_script("aGVsbG8=", false)
             .contains("open('main.py','wb')"));
         assert!(raw_repl_write_script("aGVsbG8=", true)
             .contains("open('main.py','ab')"));
-        // 合并固件校验：分区表/app/芯片 ID 齐全才放行
-        let mut firmware = vec![0xffu8; 0x11000];
-        firmware[0] = 0xe9;
-        firmware[3] = 0x20; // 4MB
-        firmware[12] = 9;
-        firmware[0x8000] = 0xaa;
-        firmware[0x8001] = 0x50;
-        firmware[0x10000] = 0xe9;
-        firmware[0x1000c] = 9;
-        assert_eq!(esp32s3_firmware_info(&firmware).unwrap().flash_size,
-                   4 * 1024 * 1024);
-        let mut app_only = firmware.clone();
-        app_only[0x8000] = 0;
-        assert!(esp32s3_firmware_info(&app_only).is_err());
-        let mut wrong_chip = firmware.clone();
-        wrong_chip[12] = 5;
-        assert!(esp32s3_firmware_info(&wrong_chip).is_err());
-        // ESP32-S3 程序代码注入真机 hw 驱动，不留占位接口
+        // 下载代码注入通用真机 hw 驱动，不留占位接口、不绑某块板
         let mut chain = Block::hw(
             "hw_pin_mode", "将引脚", [10, 132, 255], "GPIO2", "输出");
         chain.next = Some(Box::new(Block::hw(
             "hw_digital_write", "引脚", [10, 132, 255],
             "GPIO2", "高电平")));
-        let code = esp32s3_micropython_code_for(
+        let code = micropython_download_code_for(
             &[chain], &[]).unwrap();
         assert!(code.contains("class _RobotBlocksHW"));
         assert!(code.contains("hw = _RobotBlocksHW()"));
+        assert!(code.contains("def _pin_id(self, pin):"), "{code}");
         assert!(code.contains("hw.pin_mode(GPIO2, \"output\")")
                 || code.contains("hw.pin_mode(2, \"output\")"), "{code}");
         assert!(!code.contains("占位接口"));
-        // ESP32-S3 模块积木同样走 hw 驱动；无真机驱动的示例扩展拦截
+        assert!(!code.contains("ESP32"), "{code}");
+        assert!(!code.contains("range(49)"), "{code}");
+        // 板上命名引脚原样交给 machine.Pin（通用，不写死范围）
+        let named = Block::hw(
+            "hw_pin_mode", "将引脚", [10, 132, 255], "PA5", "输出");
+        let code = micropython_download_code_for(
+            &[named], &[]).unwrap();
+        assert!(code.contains("PA5"), "{code}");
+        // 开发板模块积木同样走 hw 驱动；无真机驱动的示例扩展拦截
         let esp_block = Block::new(
             "ext_esp32s3_pin_high", "GPIO 输出高电平",
             [198, 40, 40], "2");
-        let code = esp32s3_micropython_code_for(
+        let code = micropython_download_code_for(
             &[esp_block], &["board_esp32".into()]).unwrap();
         assert!(code.contains("hw.digital_write(2, 1)"), "{code}");
         let car = Block::new(
             "ext_car_forward", "小车前进 速度", [231, 76, 60], "50");
-        assert!(esp32s3_micropython_code_for(
+        assert!(micropython_download_code_for(
             &[car], &["smart_car".into()]).is_err());
+        // FAQ 口径：通用下载一个按键，不再有固件烧录面板
+        assert_eq!(match_faq("怎么下载程序到开发板").map(|f| f.title),
+                   Some("下载到开发板"));
     }
+}

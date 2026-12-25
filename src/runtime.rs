@@ -4842,10 +4842,6 @@ impl App {
             return;
         }
         let mut initial: Vec<String> = Vec::new();
-        if blocks.iter().any(block_has_hw) {
-            initial.push(
-                "提示：硬件积木试运行为模拟状态（引脚/串口/I2C 等非真机动作，读数为模拟值）".into());
-        }
         if !ext_kinds.is_empty() {
             let sims: Vec<String> = ext_kinds.iter()
                 .filter_map(|k| ext_block_def(k))

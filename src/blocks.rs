@@ -474,9 +474,9 @@ pub(crate) fn builtin_extensions() -> Vec<Extension> {
             "视觉开发板", "智", "K230 视觉 AI 摄像头 开发板 嘉楠",
             [106, 27, 154]),
         Extension { id: "board_esp32".into(), name: "ESP32-S3".into(),
-            description: "GPIO/PWM/模拟读与延时，顶栏「烧录」写程序和固件".into(),
+            description: "GPIO/PWM/模拟读与延时，试运行旁「下载」写程序到开发板".into(),
             category: "通用开发板".into(), icon: "芯".into(),
-            tags: "ESP32-S3 ESP32 GPIO PWM MicroPython 烧录 开发板 乐鑫".into(),
+            tags: "ESP32-S3 ESP32 GPIO PWM MicroPython 下载 开发板 乐鑫".into(),
             available: true, colour: [198, 40, 40], sections: vec![
             ExtensionSection { title: "GPIO".into(), blocks: vec![
                 ExtensionBlock::stmt("ext_esp32s3_pin_output",
