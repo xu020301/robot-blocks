@@ -3279,4 +3279,41 @@
         assert_eq!(match_faq("怎么下载程序到开发板").map(|f| f.title),
                    Some("下载到开发板"));
     }
+
+    #[test]
+    fn raw_repl_buffered_and_diagnosis() {
+        // 横幅和提示符同包到达：取横幅后提示符留在缓冲，
+        // 不能丢弃再等一个不会再来的提示符
+        let mut buf = b"\r\nraw REPL; CTRL-B to exit\r\n>".to_vec();
+        assert!(take_until_needle(&mut buf, b"raw REPL; CTRL-B to exit")
+            .is_some());
+        assert_eq!(buf, b"\r\n>".to_vec());
+        assert!(take_until_needle(&mut buf, b">").is_some());
+        // OK 与输出同包：取 OK 后输出帧完整保留
+        let mut buf = b"OKRB_OK\r\n\x04\x04>".to_vec();
+        assert!(take_until_needle(&mut buf, b"OK").is_some());
+        assert_eq!(buf, b"RB_OK\r\n\x04\x04>".to_vec());
+        // ESP-IDF 日志：串口通、不是 MicroPython，不换波特率重试
+        let log = b"I (7799) wifi: Wait for next scan\r\n\
+                    I (15319) AudioCodec: Set output enable to false\r\n";
+        assert!(is_esp_idf_log(&String::from_utf8_lossy(log)));
+        let (msg, retry) = repl_failure(log, "COM5", 115200);
+        assert!(msg.contains("串口通信正常"), "{msg}");
+        assert!(msg.contains("ESP-IDF"), "{msg}");
+        assert!(!retry);
+        // 无响应/乱码才换 115200 重试；可读但非 REPL 不换
+        let (msg, retry) = repl_failure(b"", "COM5", 9600);
+        assert!(msg.contains("无响应"), "{msg}");
+        assert!(retry);
+        let (_, retry) = repl_failure(&[0xff, 0x00, 0xfe, 0x01, 0x80],
+                                      "COM5", 9600);
+        assert!(retry);
+        let (msg, retry) = repl_failure(b"hello board\r\n", "COM5", 115200);
+        assert!(msg.contains("hello board"), "{msg}");
+        assert!(!retry);
+        assert!(!is_esp_idf_log("MicroPython v1.24\r\n>>> "));
+        // ESP32 跑 MicroPython 的 ROM 启动日志不算 ESP-IDF
+        assert!(!is_esp_idf_log(
+            "ESP-ROM:esp32s3-20210327\r\nrst:0x1 (POWERON),boot:0x8\r\n"));
+    }
 }

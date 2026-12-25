@@ -2619,6 +2619,7 @@ impl eframe::App for App {
                         } else {
                             match serialport::new(&self.serial_selected, self.serial_baud)
                                 .timeout(std::time::Duration::from_millis(10))
+                                .dtr_on_open(true)
                                 .open() {
                                 Ok(conn) => {
                                     self.serial_msg = format!(
