@@ -1818,10 +1818,16 @@ pub(crate) struct App {
     // 选择器过滤缓存：(分类, 搜索词) 不变不重算
     pub(crate) board_picker_cache_key: Option<(Option<String>, String)>,
     pub(crate) board_picker_filtered: Vec<usize>,
-    // 选择器上一帧外框尺寸：内容高按它算（扣标题/搜索行），
-    // 不用 available_height 填满——填满会反撑窗口只能放大
-    // 缩不回去（同模块面板实测教训）
+    // 选择器与模块面板同一套自管拖动/八向缩放（原生 Window
+    // 缩放与内容尺寸反馈脱节，用户实测不能往下扩展）：
+    // size 是自管目标外框，内容尺寸从它直接算
+    pub(crate) board_picker_pos: Option<egui::Pos2>,
+    pub(crate) board_picker_drag: Option<egui::Vec2>,
     pub(crate) board_picker_size: egui::Vec2,
+    pub(crate) board_picker_chrome: egui::Vec2,
+    pub(crate) board_picker_chrome_calibrated: bool,
+    pub(crate) board_picker_resize: Option<(u8, egui::Pos2, egui::Rect)>,
+    pub(crate) board_picker_blank: Vec<egui::Rect>,
     pub(crate) board_picker_rect: Option<egui::Rect>,
     pub(crate) board_picker_just_opened: bool,
     pub(crate) download_reopen_serial: bool, // PlatformIO 下载结束需重开串口监视
@@ -2016,7 +2022,12 @@ impl Default for App {
                board_picker_category: None,
                board_picker_cache_key: None,
                board_picker_filtered: vec![],
+               board_picker_pos: None, board_picker_drag: None,
                board_picker_size: egui::vec2(780.0, 560.0),
+               board_picker_chrome: egui::vec2(16.0, 16.0),
+               board_picker_chrome_calibrated: false,
+               board_picker_resize: None,
+               board_picker_blank: Vec::new(),
                board_picker_rect: None,
                board_picker_just_opened: false,
                download_reopen_serial: false,
@@ -2161,7 +2172,10 @@ impl eframe::App for App {
                 // 开发板选择器排在串口监视之前：它由串口菜单
                 // 打开、常叠在监视窗口上，先关上层
                 self.show_board_picker = false;
+                self.board_picker_drag = None;
+                self.board_picker_resize = None;
                 self.board_picker_rect = None;
+                self.board_picker_blank.clear();
             } else if self.show_serial_monitor {
                 self.show_serial_monitor = false;
                 self.serial_monitor_drag = None;
@@ -7429,7 +7443,14 @@ impl App {
     pub(crate) fn board_picker_window(&mut self,
                                       ctx: &egui::Context,
                                       en: bool) {
-        if !self.show_board_picker { return; }
+        if !self.show_board_picker {
+            // 未显示时不留旧矩形屏蔽画布（位置/尺寸保留，重开恢复）
+            self.board_picker_drag = None;
+            self.board_picker_resize = None;
+            self.board_picker_rect = None;
+            self.board_picker_blank.clear();
+            return;
+        }
         // 过滤缓存：分类/搜索词不变不重算
         let key = (self.board_picker_category.clone(),
                    self.board_picker_search.clone());
@@ -7448,20 +7469,113 @@ impl App {
         let mut category = self.board_picker_category.clone();
         let mut chosen: Option<DownloadTarget> = None;
         let mut open = true;
-        // 内容尺寸按上一帧外框算并留余量，内容最小尺寸恒
-        // 小于外框，拖角缩放双向都跟手；用 available 填满
-        // 会反撑（只能放大、缩不回去）
-        let win_size = self.board_picker_size;
-        let body_h = (win_size.y - 120.0).max(120.0);
-        let right_w = (win_size.x - 260.0).max(200.0);
+        // 与模块面板同一套自管拖动/八向缩放：原生 Window 缩放
+        // 与内容尺寸反馈/屏幕钳制脱节（不能往下扩展），故
+        // movable(false)+current_pos+fixed_size，尺寸位置自管
+        let screen = ctx.screen_rect();
+        if self.board_picker_pos.is_none() {
+            self.board_picker_pos = Some(egui::pos2(
+                (screen.center().x - self.board_picker_size.x / 2.0)
+                    .max(screen.left() + 8.0),
+                (screen.center().y - self.board_picker_size.y / 2.0)
+                    .max(screen.top() + 8.0)));
+        }
+        // 边缘缩放优先于拖动（同模块面板）：左/上缩放同步改位置，
+        // current_pos 每帧覆盖使原生左/上缩放失效，故尺寸自管
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            if let (Some(pointer), Some(rect)) = (
+                ctx.pointer_latest_pos(), self.board_picker_rect) {
+                // 串口监视/模块面板后绘制在上层：指针落在它们
+                // 矩形内时选择器不抢拖动/缩放，各窗状态独立
+                let covered = [self.serial_monitor_rect,
+                               self.ext_panel_rect].iter()
+                    .any(|r| r.map(|r| r.contains(pointer))
+                         .unwrap_or(false));
+                let dirs = if covered { 0 } else {
+                    ext_panel_resize_dirs(pointer, rect)
+                };
+                if dirs != 0 {
+                    self.board_picker_resize =
+                        Some((dirs, pointer, rect));
+                    self.board_picker_drag = None;
+                } else if !covered && ext_panel_drag_zone(
+                    pointer, rect, &self.board_picker_blank) {
+                    self.board_picker_drag =
+                        Some(pointer - rect.min);
+                }
+            }
+        }
+        if let Some((dirs, start_pointer, start_rect)) =
+            self.board_picker_resize {
+            if ctx.input(|i| i.pointer.primary_down()) {
+                if let Some(pointer) = ctx.pointer_latest_pos() {
+                    let r = panel_resized_rect(start_rect, dirs,
+                        pointer - start_pointer,
+                        egui::vec2(480.0, 320.0));
+                    self.board_picker_pos = Some(r.min);
+                    self.board_picker_size = r.size();
+                }
+                ctx.request_repaint();
+            }
+            if ctx.input(|i| i.pointer.primary_released()) {
+                self.board_picker_resize = None;
+            }
+        }
+        if let (Some(pointer), Some(rect)) =
+            (ctx.pointer_latest_pos(), self.board_picker_rect) {
+            let dirs = self.board_picker_resize.map(|(d, _, _)| d)
+                .unwrap_or_else(|| ext_panel_resize_dirs(pointer, rect));
+            let icon = match dirs {
+                1 | 2 => Some(egui::CursorIcon::ResizeHorizontal),
+                4 | 8 => Some(egui::CursorIcon::ResizeVertical),
+                5 | 10 => Some(egui::CursorIcon::ResizeNwSe),
+                9 | 6 => Some(egui::CursorIcon::ResizeNeSw),
+                _ => None,
+            };
+            if let Some(icon) = icon { ctx.set_cursor_icon(icon); }
+        }
+        if let Some(grab) = self.board_picker_drag {
+            if ctx.input(|i| i.pointer.primary_down()) {
+                if let Some(pointer) = ctx.pointer_latest_pos() {
+                    let size = self.board_picker_rect
+                        .map(|r| r.size())
+                        .unwrap_or(self.board_picker_size);
+                    self.board_picker_pos = Some(clamp_ext_panel_pos(
+                        pointer - grab, size, screen));
+                }
+                ctx.request_repaint();
+            }
+            if ctx.input(|i| i.pointer.primary_released()) {
+                self.board_picker_drag = None;
+            }
+        }
+        // 几何单源 + 整像素（同模块面板）：位置/尺寸只由
+        // 初始化/拖动/缩放改，量化后写回状态；实测矩形不回写
+        let panel_pos = ext_panel_snap_pos(self.board_picker_pos.unwrap());
+        let panel_size = ext_panel_snap_size(self.board_picker_size);
+        self.board_picker_pos = Some(panel_pos);
+        self.board_picker_size = panel_size;
+        let panel_fixed = ext_panel_fixed_size(
+            panel_size, self.board_picker_chrome);
+        // 内容尺寸从自管外框直接算：扣搜索行/分隔，列表吃剩余
+        let body_h = (panel_fixed.y - 44.0).max(120.0);
+        let right_w = (panel_fixed.x - 232.0).max(200.0);
+        let mut blank_rects: Vec<egui::Rect> = Vec::new();
         let resp = egui::Window::new(if en { "Boards" } else { "开发板" })
             .id(egui::Id::new("board_picker"))
             .open(&mut open)
             .order(egui::Order::Foreground)
-            .default_size([780.0, 560.0])
-            .min_size([480.0, 320.0])
-            .resizable(true).movable(true)
+            .movable(false)
+            .constrain(false) // 自管钳制；egui 默认屏幕钳制会让上下拖动差一截
+            .current_pos(panel_pos)
+            .resizable(false)
+            .fixed_size(panel_fixed)
             .show(ctx, |ui| {
+                // 内容区钉死为 panel_fixed（min=max，同模块面板）：
+                // 内容再宽再高也只能在框内滚动/裁剪，不反撑外框
+                ui.set_min_size(panel_fixed);
+                ui.set_max_width(panel_fixed.x);
+                ui.set_max_height(panel_fixed.y);
                 ui.add(egui::TextEdit::singleline(&mut search)
                     .hint_text(if en { "Search" } else { "搜索" })
                     .desired_width(f32::INFINITY));
@@ -7538,15 +7652,33 @@ impl App {
                             });
                     });
                 });
+                // 内容下方剩余空白作拖动区（同模块面板）
+                let rest = ui.available_size();
+                if rest.y > 12.0 {
+                    let (rest_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(rest.x.max(0.0), rest.y - 8.0),
+                        egui::Sense::hover());
+                    blank_rects.push(rest_rect);
+                }
             });
         if let Some(resp) = resp {
-            self.board_picker_size = resp.response.rect.size();
-            self.board_picker_rect = Some(resp.response.rect);
+            // chrome 首帧校准一次后冻结（同模块面板），
+            // 矩形用状态几何不用实测矩形
+            let (chrome, calibrated) = ext_panel_calibrate_chrome(
+                self.board_picker_chrome,
+                self.board_picker_chrome_calibrated,
+                resp.response.rect.size(), panel_fixed);
+            self.board_picker_chrome = chrome;
+            self.board_picker_chrome_calibrated = calibrated;
+            self.board_picker_rect = Some(egui::Rect::from_min_size(
+                panel_pos, panel_size));
         }
+        self.board_picker_blank = blank_rects;
         self.board_picker_search = search;
         self.board_picker_category = category;
         // 选板只持久化+高亮，窗口保持打开可连续选；只有
-        // 关闭键、点窗外空白、右键窗外、Esc 才关（同属性框）
+        // 关闭键、点窗外空白、右键窗外、Esc 才关（同属性框）。
+        // 拖动/缩放按下在窗内，点外判定不会误关
         if let Some(target) = chosen {
             self.download_target = target;
             self.save_all_settings();
@@ -7556,7 +7688,10 @@ impl App {
         } else if !open || self.window_cancelled_outside(
             ctx, self.board_picker_rect) {
             self.show_board_picker = false;
+            self.board_picker_drag = None;
+            self.board_picker_resize = None;
             self.board_picker_rect = None;
+            self.board_picker_blank.clear();
         }
     }
     pub(crate) fn save_all_settings(&self) {

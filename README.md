@@ -115,7 +115,7 @@ git push origin v0.30
 
 
 ## 进度更新（2026-12-25，v0.99）
-- 窗口关闭逻辑统一（同右键属性框）：代码预览/代码反向生成/输出/记事本/开发板选择器/串口监视/AI 悬浮面板窗内点击保持打开可连续操作，点窗外空白、右键窗外、Esc 或关闭键才关（选开发板不再选完就关）；模块面板不真关，取消动作自动缩小成小条，点小条/展开按钮/模块入口恢复全尺寸
+- 窗口关闭逻辑统一（同右键属性框）：代码预览/代码反向生成/输出/记事本/开发板选择器/串口监视/AI 悬浮面板窗内点击保持打开可连续操作，点窗外空白、右键窗外、Esc 或关闭键才关（选开发板不再选完就关）；模块面板不真关，取消动作自动缩小成小条，点小条/展开按钮/模块入口恢复全尺寸；开发板选择器拖动/八向缩放与模块面板同一套自管逻辑（movable/constrain/resizable 关、current_pos+fixed_size、chrome 校准），不用 egui 原生 Window 缩放
 - PlatformIO 下载后端：串口菜单点当前板子名打开开发板选择器，精选 55 块常用板（全部支持 Arduino 框架）按 Arduino/ESP32/ESP8266/STM32/Raspberry Pi/其他 6 个分类，带搜索，另有 MicroPython 选项；选择持久化 settings.json（旧 esp32-s3/arduino-uno 值自动迁移），默认 MicroPython 原有行为不变，下载仍只有一个按键。选开发板时积木生成 Arduino C++（程序开始链进 setup()、loop() 留空、变量 double 全局量、自定义模块生成函数、中文变量名映射并注释原名），29 个通用硬件积木映射 Arduino API（引脚/PWM/串口/I2C/SPI/延时/中断/软件定时）；板子没有的能力（按 platform/mcu 推导：AVR 下拉输入、非 ESP32 PWM 频率/多串口、ATmega328 高电平中断与非 D2/D3 中断引脚等）和不支持的积木（列表/字典/文本方法/扩展/input/py_* 等）在下载前收集全部、一次性真报错点名，不启动下载。PlatformIO 已装（VS Code 插件的 ~/.platformio 也算）直接共用工具链缓存；没装时找 Python 3.9+ 下载官方 get-platformio.py 自动安装，找不到 Python 真报错说明先装 Python 或 VS Code PlatformIO 插件。工程固定在 ~/.robotblocks/platformio/projects/<板子 id>/ 复用编译缓存，pio 输出逐行进进度/状态，失败最后 30 行进输出区。PlatformIO 下载期间串口释放给 pio 独占，结束（成功/失败/中断）以原波特率重开监视，成功开 resync 过滤重启启动字节，ESP32-S3 原生 USB 重枚举时自动重试重连约 10 秒
 
 ## 进度更新（2026-12-25，v0.98）
