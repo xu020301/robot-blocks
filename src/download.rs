@@ -1,6 +1,6 @@
 //! 通用下载：一个「下载」按键按串口菜单选的下载目标分发——
 //! MicroPython 经串口 raw REPL 写入开发板 main.py 并重启
-//! 运行；ESP32-S3/Arduino Uno 走 PlatformIO 后端编译上传
+//! 运行；板子目录里选的开发板走 PlatformIO 后端编译上传
 //! Arduino 程序。不是独立烧录软件：不选文件、不写固件
 //! bin，只用串口菜单已选的端口/波特率一键下载。
 
@@ -20,45 +20,49 @@ pub(crate) enum DownloadEvent {
 }
 
 /// 下载目标（串口菜单里选，持久化 settings.json）：
-/// 默认 MicroPython 保持原有行为；选开发板则走
-/// PlatformIO 后端，下载按钮仍只有一个。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// 默认 MicroPython 保持原有行为；选开发板（存板子目录
+/// 的 board id）则走 PlatformIO 后端，下载按钮仍只有一个。
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum DownloadTarget {
     MicroPython,
-    Esp32S3,
-    ArduinoUno,
+    Pio(String),
 }
 
 impl DownloadTarget {
-    pub(crate) fn id(&self) -> &'static str {
+    pub(crate) fn id(&self) -> &str {
         match self {
             DownloadTarget::MicroPython => "micropython",
-            DownloadTarget::Esp32S3 => "esp32-s3",
-            DownloadTarget::ArduinoUno => "arduino-uno",
+            DownloadTarget::Pio(id) => id,
         }
     }
-    /// settings 里读回：旧 settings 无此字段/坏值都回默认
-    /// MicroPython，不影响老用户
+    /// settings 里读回：旧值 esp32-s3/arduino-uno 迁移到
+    /// 目录 id；目录里没有的 id/坏值回默认 MicroPython，
+    /// 不影响老用户
     pub(crate) fn from_id(id: &str) -> Self {
         match id {
-            "esp32-s3" => DownloadTarget::Esp32S3,
-            "arduino-uno" => DownloadTarget::ArduinoUno,
+            "esp32-s3" => DownloadTarget::Pio(
+                "esp32-s3-devkitc-1".into()),
+            "arduino-uno" => DownloadTarget::Pio("uno".into()),
+            _ if pio_board_by_id(id).is_some() =>
+                DownloadTarget::Pio(id.to_string()),
             _ => DownloadTarget::MicroPython,
         }
     }
-    pub(crate) fn label(&self, en: bool) -> &'static str {
-        match (self, en) {
-            (DownloadTarget::MicroPython, false) => "MicroPython（通用）",
-            (DownloadTarget::MicroPython, true) => "MicroPython",
-            (DownloadTarget::Esp32S3, _) => "ESP32-S3（PlatformIO）",
-            (DownloadTarget::ArduinoUno, _) => "Arduino Uno（PlatformIO）",
+    /// 串口菜单按钮名：板子目录里的 name，无括号注释；
+    /// 目录里找不到（不应发生）显示 id 本身
+    pub(crate) fn label(&self) -> String {
+        match self {
+            DownloadTarget::MicroPython => "MicroPython".into(),
+            DownloadTarget::Pio(id) => pio_board_by_id(id)
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| id.clone()),
         }
     }
-    pub(crate) fn pio_board(&self) -> Option<PioBoard> {
+    pub(crate) fn pio_board(&self)
+        -> Option<&'static PioBoardInfo> {
         match self {
             DownloadTarget::MicroPython => None,
-            DownloadTarget::Esp32S3 => Some(PioBoard::Esp32S3),
-            DownloadTarget::ArduinoUno => Some(PioBoard::ArduinoUno),
+            DownloadTarget::Pio(id) => pio_board_by_id(id),
         }
     }
 }
@@ -547,6 +551,17 @@ impl App {
         // PlatformIO 目标先生成 Arduino 代码，不支持积木
         // 在这里真报错点名、不启动线程、不碰串口
         let board = self.download_target.pio_board();
+        // 不支持 arduino 框架的板子（选择器里灰显，旧
+        // settings 残留也可能选到）下载前真报错点名，
+        // 不生成代码、不启动线程、不碰串口
+        if let Some(board) = board {
+            if let Err(e) = check_arduino_board(board) {
+                self.download_status =
+                    e.lines().next().unwrap_or(&e).to_string();
+                self.output.push(format!("错误：{e}").into());
+                return;
+            }
+        }
         // MicroPython 保持原顺序（先端口后代码）；PlatformIO
         // 先生成代码报错点名，再选端口
         let mut port = String::new();

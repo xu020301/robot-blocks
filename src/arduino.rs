@@ -4,8 +4,9 @@
 //! （无帽子时全部顶层链按序）进 setup()，loop() 留空，
 //! 自定义模块生成函数，变量是 double 全局量。29 个通用
 //! 硬件积木映射到 Arduino API（pinMode/digitalWrite/Wire/
-//! SPI 等）；板子没有的能力（Uno 下拉输入、PWM 频率、多
-//! 串口等）和不支持的积木（列表/字典/扩展/input/py_* 等）
+//! SPI 等）；板子没有的能力（按板子目录的 platform/mcu
+//! 推导：AVR 下拉输入、非 ESP32 PWM 频率、多串口等）和
+//! 不支持的积木（列表/字典/扩展/input/py_* 等）
 //! 在下载前收集全部、一次性真报错点名，不生成注定编译
 //! 不过或语义不对的代码装样子。
 
@@ -13,7 +14,8 @@ use crate::*;
 
 /// 生成可直接交给 PlatformIO 编译的 Arduino 程序。
 /// 不支持项全部收集后一次报错，错误里逐个点名。
-pub(crate) fn arduino_code_for(canvas: &[Block], board: PioBoard)
+pub(crate) fn arduino_code_for(canvas: &[Block],
+                               board: &'static PioBoardInfo)
     -> Result<String, String> {
     let mut gen = ArduinoGen::new(board);
     gen.collect(canvas);
@@ -24,12 +26,12 @@ pub(crate) fn arduino_code_for(canvas: &[Block], board: PioBoard)
     if !gen.errors.is_empty() {
         return Err(format!(
             "以下积木不能下载到 {}：{}",
-            board.config().display_name,
+            board.name,
             gen.errors.join("；")));
     }
     let mut out = String::new();
     out += &format!("// RobotBlocks Arduino 程序（{}）\n",
-                    board.config().display_name);
+                    board.name);
     out += "#include <Arduino.h>\n";
     if gen.use_wire {
         out += "#include <Wire.h>\n";
@@ -89,7 +91,7 @@ struct ModuleInfo {
 }
 
 struct ArduinoGen {
-    board: PioBoard,
+    board: &'static PioBoardInfo,
     errors: Vec<String>,
     vars: Vec<(String, String)>,        // (原名, C++ 名) 保序
     var_map: Vec<(String, String)>,     // 变量/参数原名 -> C++ 名
@@ -116,7 +118,7 @@ struct ArduinoGen {
 }
 
 impl ArduinoGen {
-    fn new(board: PioBoard) -> Self {
+    fn new(board: &'static PioBoardInfo) -> Self {
         Self {
             board,
             errors: Vec::new(),
@@ -1169,12 +1171,12 @@ impl ArduinoGen {
                         Some("output") => "OUTPUT".into(),
                         Some("input_pullup") => "INPUT_PULLUP".into(),
                         Some("input_pulldown") => {
-                            if self.board.is_esp32() {
+                            if self.board.supports_pulldown() {
                                 "INPUT_PULLDOWN".into()
                             } else {
                                 self.err(block, format!(
                                     "{} 不支持下拉输入，改用上拉输入或外接下拉电阻",
-                                    self.board.config().display_name));
+                                    self.board.name));
                                 "INPUT".into()
                             }
                         }
@@ -1189,12 +1191,12 @@ impl ArduinoGen {
                         Some("falling") => "FALLING".into(),
                         Some("both") => "CHANGE".into(),
                         Some("high") => {
-                            if self.board.is_esp32() {
+                            if !self.board.is_atmega328() {
                                 "HIGH".into()
                             } else {
                                 self.err(block, format!(
                                     "{} 不支持高电平中断触发，改用上升沿/下降沿/双边沿/低电平",
-                                    self.board.config().display_name));
+                                    self.board.name));
                                 "RISING".into()
                             }
                         }
@@ -1242,8 +1244,9 @@ impl ArduinoGen {
 impl ArduinoGen {
     // ---------- 硬件积木 -> Arduino API ----------
 
-    /// 串口对象名：总线 0 是 Serial；ESP32-S3 还有
-    /// Serial1/Serial2，Uno 只有一路，非 0 真报错点名
+    /// 串口对象名：总线 0 是 Serial；已知有 Serial1/2 的
+    /// 平台（ESP32/STM32/Pico 等）生成 Serial1/Serial2，
+    /// 其余非 0 真报错点名
     fn serial_object(&mut self, arg: &HwArg,
                      block: &Block) -> Option<String> {
         let Some(bus) = self.arg_literal(arg) else {
@@ -1252,12 +1255,13 @@ impl ArduinoGen {
         };
         let obj = match bus {
             0 => "Serial".to_string(),
-            1 | 2 if self.board.is_esp32() => format!("Serial{bus}"),
+            1 | 2 if self.board.serial_bus_ok(bus) =>
+                format!("Serial{bus}"),
             _ => {
                 self.err(block, format!(
                     "{} 没有串口 {bus}，{}",
-                    self.board.config().display_name,
-                    if self.board.is_esp32() {
+                    self.board.name,
+                    if self.board.serial_bus_ok(1) {
                         "可用串口 0/1/2"
                     } else {
                         "只有串口 0"
@@ -1271,7 +1275,8 @@ impl ArduinoGen {
         Some(obj)
     }
 
-    /// I2C 对象名：总线 0 是 Wire；ESP32-S3 还有 Wire1
+    /// I2C 对象名：总线 0 是 Wire；ESP32 还有 Wire1，
+    /// 其余平台保守报错点名
     fn wire_object(&mut self, arg: &HwArg,
                    block: &Block) -> Option<String> {
         let Some(bus) = self.arg_literal(arg) else {
@@ -1280,12 +1285,12 @@ impl ArduinoGen {
         };
         let obj = match bus {
             0 => "Wire".to_string(),
-            1 if self.board.is_esp32() => "Wire1".to_string(),
+            1 if self.board.wire_bus_ok(1) => "Wire1".to_string(),
             _ => {
                 self.err(block, format!(
                     "{} 没有 I2C 总线 {bus}，{}",
-                    self.board.config().display_name,
-                    if self.board.is_esp32() {
+                    self.board.name,
+                    if self.board.wire_bus_ok(1) {
                         "可用总线 0/1"
                     } else {
                         "只有总线 0"
@@ -1311,7 +1316,7 @@ impl ArduinoGen {
             Some(bus) => {
                 self.err(block, format!(
                     "{} 的 Arduino 后端只支持 SPI 总线 0，没有总线 {bus}",
-                    self.board.config().display_name));
+                    self.board.name));
                 false
             }
             None => {
@@ -1431,13 +1436,13 @@ impl ArduinoGen {
             "hw_pwm_frequency" => {
                 let pin = self.hw_arg_code(&args[0], block);
                 let freq = self.hw_arg_code(&args[1], block);
-                if self.board.is_esp32() {
+                if self.board.supports_pwm_frequency() {
                     line(format!(
                         "analogWriteFrequency({pin}, (uint32_t)({freq}))"))
                 } else {
                     self.err(block, format!(
-                        "{} 不支持 PWM 频率设置（频率由定时器固定），请删除这块或换 ESP32-S3",
-                        self.board.config().display_name));
+                        "{} 不支持 PWM 频率设置（频率由定时器固定），请删除这块或换支持的开发板",
+                        self.board.name));
                     String::new()
                 }
             }
@@ -1521,17 +1526,18 @@ impl ArduinoGen {
                 self.use_irq = true;
                 let trigger = self.hw_arg_code(&args[1], block);
                 // 中断服务函数按引脚在编译期生成，引脚须固定；
-                // Uno 外部中断只有 D2/D3，其它引脚 attach 了
-                // 也不会触发，必须提前点名而不是装成功
+                // ATmega328 外部中断只有 D2/D3，其它引脚
+                // attach 了也不会触发，必须提前点名而不是装成功
                 let Some(pin_num) = self.arg_literal(&args[0]) else {
                     self.err(block,
                         "中断引脚须为固定引脚（下拉里选 D2/D3 等），不能用变量");
                     return String::new();
                 };
-                if !self.board.is_esp32() && !matches!(pin_num, 2 | 3) {
+                if self.board.is_atmega328()
+                    && !matches!(pin_num, 2 | 3) {
                     self.err(block, format!(
                         "{} 只有 D2/D3 能做外部中断，引脚 {pin_num} 不行",
-                        self.board.config().display_name));
+                        self.board.name));
                     return String::new();
                 }
                 if !(0..64).contains(&pin_num) {

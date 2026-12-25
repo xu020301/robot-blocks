@@ -1527,7 +1527,7 @@ pub(crate) fn save_settings(auto_update: bool, enabled_extensions: &[String],
                  lang_en: bool, flyout_width: f32,
                  conversations: &[AiConversation],
                  active_conversation: u64, next_conversation_id: u64,
-                 download_target: DownloadTarget) {
+                 download_target: &DownloadTarget) {
     let path = settings_path();
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
     let _ = std::fs::write(&path, serde_json::json!({
@@ -1780,6 +1780,12 @@ pub(crate) struct App {
     pub(crate) download_progress: Option<u8>,
     pub(crate) download_port_name: String, // 下载用的端口（连接本身与监视共用、线程还回）
     pub(crate) download_target: DownloadTarget, // 下载目标（串口菜单选，持久化）
+    pub(crate) show_board_picker: bool, // 开发板选择器窗口开关
+    pub(crate) board_picker_search: String, // 选择器搜索词
+    pub(crate) board_picker_category: Option<String>, // 选择器分类（None=全部）
+    // 选择器过滤缓存：(分类, 搜索词) 不变不重算
+    pub(crate) board_picker_cache_key: Option<(Option<String>, String)>,
+    pub(crate) board_picker_filtered: Vec<usize>,
     pub(crate) download_reopen_serial: bool, // PlatformIO 下载结束需重开串口监视
     // 下载后重连串口重试队列：(波特率, 成功开 resync, 已重试次数, 下次时间)
     pub(crate) download_reopen: Option<(u32, bool, u8, f64)>,
@@ -1950,6 +1956,11 @@ impl Default for App {
                download_status: String::new(), download_progress: None,
                download_port_name: String::new(),
                download_target: download_target0,
+               show_board_picker: false,
+               board_picker_search: String::new(),
+               board_picker_category: None,
+               board_picker_cache_key: None,
+               board_picker_filtered: vec![],
                download_reopen_serial: false,
                download_reopen: None,
                auto_update: auto_update0,
@@ -2624,26 +2635,19 @@ impl eframe::App for App {
                             self.serial_baud = baud;
                         }
                     }
-                    // 下载目标同波特率用 egui 原生子菜单，
-                    // 选完立即持久化；界面不加解释文字
-                    let current_target = self.download_target;
-                    let mut chosen_target: Option<DownloadTarget> = None;
-                    ui.menu_button(format!("{} {}",
-                        if en { "Download target" } else { "下载目标" },
-                        current_target.label(en)), |ui| {
-                        for target in [DownloadTarget::MicroPython,
-                                       DownloadTarget::Esp32S3,
-                                       DownloadTarget::ArduinoUno] {
-                            if ui.selectable_label(
-                                current_target == target,
-                                target.label(en)).clicked() {
-                                chosen_target = Some(target);
-                            }
-                        }
-                    });
-                    if let Some(target) = chosen_target {
-                        self.download_target = target;
-                        self.save_all_settings();
+                    // 当前板子名按钮：点开开发板选择器（精选
+                    // 板子按家族分类+搜索），界面不加解释文字
+                    if ui.button(self.download_target.label())
+                        .clicked() {
+                        self.show_board_picker = true;
+                        self.board_picker_search.clear();
+                        // 打开时定位到当前板子的分类，
+                        // MicroPython 则看全部
+                        self.board_picker_category =
+                            self.download_target.pio_board()
+                                .map(|b| pio_board_category(&b.id)
+                                    .to_string());
+                        ui.close_menu();
                     }
                     ui.separator();
                     if self.serial_conn.is_some() {
@@ -3192,6 +3196,9 @@ impl eframe::App for App {
                 self.output_panel_rect = None;
             }
         }
+
+        // 开发板选择器：串口菜单板子名按钮打开
+        self.board_picker_window(ctx, en);
 
         // 右键记事本：注释不在积木栏，右键积木点「记事本」打开；
         // 内容直接写积木 note，随项目/自动保存，生成代码时写成
@@ -7184,6 +7191,127 @@ impl App {
         self.ai_next_conversation_id = next;
         self.save_all_settings();
     }
+    /// 开发板选择器：左侧分类（MicroPython 置顶 + 全部 +
+    /// Arduino/ESP32/ESP8266/STM32/Raspberry Pi/其他带
+    /// 数量），右侧精选板子列表虚拟滚动（只画可见行，
+    /// 学输出区 show_rows），顶部搜索跨分类过滤。
+    /// 全部支持 arduino 框架、都可点选；选完关窗并持久化。
+    pub(crate) fn board_picker_window(&mut self,
+                                      ctx: &egui::Context,
+                                      en: bool) {
+        if !self.show_board_picker { return; }
+        // 过滤缓存：分类/搜索词不变不重算
+        let key = (self.board_picker_category.clone(),
+                   self.board_picker_search.clone());
+        if self.board_picker_cache_key.as_ref() != Some(&key) {
+            self.board_picker_filtered = pio_filter_boards(
+                key.0.as_deref(), &key.1);
+            self.board_picker_cache_key = Some(key);
+        }
+        let filtered = self.board_picker_filtered.clone();
+        let current = self.download_target.clone();
+        let current_id = match &current {
+            DownloadTarget::Pio(id) => Some(id.clone()),
+            DownloadTarget::MicroPython => None,
+        };
+        let mut search = self.board_picker_search.clone();
+        let mut category = self.board_picker_category.clone();
+        let mut chosen: Option<DownloadTarget> = None;
+        let mut open = true;
+        egui::Window::new(if en { "Boards" } else { "开发板" })
+            .id(egui::Id::new("board_picker"))
+            .open(&mut open)
+            .order(egui::Order::Foreground)
+            .default_size([780.0, 560.0])
+            .min_size([560.0, 380.0])
+            .resizable(true).movable(true)
+            .show(ctx, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut search)
+                    .hint_text(if en { "Search" } else { "搜索" })
+                    .desired_width(f32::INFINITY));
+                ui.separator();
+                let body_h = ui.available_height().max(120.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(200.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("board_picker_cats")
+                            .auto_shrink([false, false])
+                            .max_height(body_h)
+                            .show(ui, |ui| {
+                                if ui.selectable_label(
+                                    current
+                                        == DownloadTarget::MicroPython,
+                                    "MicroPython").clicked() {
+                                    chosen = Some(
+                                        DownloadTarget::MicroPython);
+                                }
+                                if ui.selectable_label(
+                                    category.is_none(),
+                                    format!("{} ({})",
+                                        if en { "All" }
+                                        else { "全部" },
+                                        pio_boards().len()))
+                                    .clicked() {
+                                    category = None;
+                                }
+                                for cat in pio_board_categories() {
+                                    if ui.selectable_label(
+                                        category.as_deref()
+                                            == Some(cat.name),
+                                        format!("{} ({})",
+                                            cat.name, cat.count))
+                                        .clicked() {
+                                        category =
+                                            Some(cat.name.to_string());
+                                    }
+                                }
+                            });
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        let row_h = ui.text_style_height(
+                            &egui::TextStyle::Body) + 4.0;
+                        egui::ScrollArea::vertical()
+                            .id_salt("board_picker_boards")
+                            .auto_shrink([false, false])
+                            .max_height(body_h)
+                            .show_rows(ui, row_h, filtered.len(),
+                                       |ui, range| {
+                                ui.set_min_width(
+                                    ui.available_width());
+                                for &idx in &filtered[range] {
+                                    let board = &pio_boards()[idx];
+                                    let selected = current_id
+                                        .as_deref()
+                                        == Some(board.id.as_str());
+                                    let text = format!(
+                                        "{}  {}  {}", board.name,
+                                        board.mcu,
+                                        board.frameworks.join(", "));
+                                    let resp = ui.add(
+                                        egui::SelectableLabel::new(
+                                            selected, text));
+                                    if resp.clicked() {
+                                        chosen = Some(
+                                            DownloadTarget::Pio(
+                                                board.id.clone()));
+                                    }
+                                }
+                            });
+                    });
+                });
+            });
+        self.board_picker_search = search;
+        self.board_picker_category = category;
+        if let Some(target) = chosen {
+            self.download_target = target;
+            self.save_all_settings();
+            self.show_board_picker = false;
+        } else if !open {
+            self.show_board_picker = false;
+        }
+    }
     pub(crate) fn save_all_settings(&self) {
         save_settings(self.auto_update, &self.enabled_extensions,
                       &self.favorite_extensions, &self.recent_extensions,
@@ -7192,7 +7320,7 @@ impl App {
                       &self.ai_conversations,
                       self.ai_active_conversation,
                       self.ai_next_conversation_id,
-                      self.download_target);
+                      &self.download_target);
     }
     /// 导入校验用的已有模块：剔除已导入自定义模块，
     /// 重复导入同 id 视为更新；内置模块撞 id 仍拒绝。

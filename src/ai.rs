@@ -313,7 +313,7 @@ pub(crate) const FAQ: &[Faq] = &[
         answer: "开发板在分类栏底部的模块面板里，应用面板式图标网格，点格子导入/停用；ESP32-S3 已开通 GPIO/PWM/模拟读/延时积木，OpenMV/K230 等仍是「未开通」。独立模块把 GitHub 链接粘到面板顶部导入框即可导入（仓库根目录放 robotblocks-extension.json），也可以点应用面板末尾加号格选择本地 .json 模块文件导入，导入后功能列表新增分类，试运行是模拟值。" },
     Faq { title: "下载到开发板", core: &["下载程序", "下载到开发板", "main.py", "怎么下载"],
         keys: &["下载", "开发板", "串口", "烧录"],
-        answer: "先在顶栏「串口」里选好开发板的端口、波特率和「下载目标」，再点右侧「试运行」旁的「下载」。下载目标选 MicroPython（通用）时，积木生成 MicroPython 经串口写成板端 main.py、校验后重启运行，板子需已运行 MicroPython；选 ESP32-S3（PlatformIO）或 Arduino Uno（PlatformIO）时，积木生成 Arduino 程序由 PlatformIO 编译上传（没装 PlatformIO 会自动安装，需要 Python 3.9+ 或 VS Code PlatformIO 插件）。进度和结果显示在输出区，完成后自动打开串口监视看输出。下载是软件配套功能，只有一个按键，不写固件 .bin。若 MicroPython 目标报检测到 ESP-IDF 日志，说明串口通信正常、只是板子运行的不是 MicroPython，需先给板子装 MicroPython 固件一次，或改选对应的 PlatformIO 下载目标。没检测到串口先检查 USB 线和驱动。" },
+        answer: "先在顶栏「串口」里选好开发板的端口、波特率和开发板，再点右侧「试运行」旁的「下载」。选 MicroPython 时，积木生成 MicroPython 经串口写成板端 main.py、校验后重启运行，板子需已运行 MicroPython；点板子名打开选择器，按 Arduino/ESP32/ESP8266/STM32/Raspberry Pi/其他分类或搜索选精选常用板（55 块）时，积木生成 Arduino 程序由 PlatformIO 编译上传（没装 PlatformIO 会自动安装，需要 Python 3.9+ 或 VS Code PlatformIO 插件）。进度和结果显示在输出区，完成后自动打开串口监视看输出。下载是软件配套功能，只有一个按键，不写固件 .bin。若 MicroPython 目标报检测到 ESP-IDF 日志，说明串口通信正常、只是板子运行的不是 MicroPython，需先给板子装 MicroPython 固件一次，或改选对应的开发板。没检测到串口先检查 USB 线和驱动。" },
     Faq { title: "模块面板", core: &["模块面板", "扩展面板"],
         keys: &["打开", "在哪", "芯片"],
         answer: "点分类栏最底部的芯片图标打开模块面板，里面有模块、AI 助手配置、代码反向生成三个页签，面板可以拖动和缩放。AI 助手默认关闭，启动开关只在「AI 助手配置」页签里；开启后右下角显示悬浮助手，悬浮与配置页共用模型和功能，可对话、查错和生成代码；悬浮面板标题行可新建对话、打开对话列表切换或删除对话，各对话历史和草稿互不串，重启后仍保留。" },

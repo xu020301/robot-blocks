@@ -3388,30 +3388,109 @@
     }
 
     #[test]
-    fn platformio_ini_both_boards() {
-        assert_eq!(platformio_ini(PioBoard::Esp32S3),
-            "[env:esp32-s3]\nplatform = espressif32\nboard = esp32-s3-devkitc-1\nframework = arduino\nmonitor_speed = 115200\n");
-        assert_eq!(platformio_ini(PioBoard::ArduinoUno),
-            "[env:arduino-uno]\nplatform = atmelavr\nboard = uno\nframework = arduino\nmonitor_speed = 115200\n");
+    fn pio_board_catalog() {
+        // 精选目录：55 块常用板、6 个家族分类、全部支持 arduino
+        assert_eq!(pio_boards().len(), 55);
+        let cats = pio_board_categories();
+        assert_eq!(cats.len(), 6);
+        assert_eq!(cats.iter().map(|c| c.count).sum::<usize>(),
+                   55);
+        assert_eq!(cats.iter().map(|c| c.count)
+            .collect::<Vec<_>>(), vec![15, 20, 4, 9, 1, 6]);
+        assert!(pio_boards().iter()
+            .all(|b| b.supports_arduino()));
+        let uno = pio_board_by_id("uno").unwrap();
+        assert_eq!(uno.name, "Arduino Uno");
+        assert_eq!(uno.platform, "atmelavr");
+        assert_eq!(uno.mcu, "ATMEGA328P");
+        assert!(uno.supports_arduino());
+        let s3 = pio_board_by_id("esp32-s3-devkitc-1").unwrap();
+        assert_eq!(s3.platform, "espressif32");
+        assert!(s3.supports_arduino());
+        // 分类显示名映射 + 未映射回原名
+        assert_eq!(pio_platform_display_name("espressif32"),
+                   "Espressif 32");
+        assert_eq!(pio_platform_display_name("atmelavr"),
+                   "Atmel AVR");
+        assert_eq!(pio_platform_display_name("no_such_platform"),
+                   "no_such_platform");
+        // 搜索：name/id/mcu/vendor/platform 不分大小写
+        assert!(pio_board_matches(uno, "uno"));
+        assert!(pio_board_matches(uno, "ATMEGA328"));
+        assert!(pio_board_matches(s3, "esp32s3"));
+        let pico = pio_board_by_id("pico").unwrap();
+        assert!(pio_board_matches(pico, "raspberry"));
+        assert!(!pio_board_matches(uno, "esp32"));
+        // 分类 + 搜索同时生效
+        assert_eq!(pio_board_category("uno"), "Arduino");
+        assert_eq!(pio_board_category("esp32-s3-devkitc-1"),
+                   "ESP32");
+        assert_eq!(pio_board_category("pico"), "Raspberry Pi");
+        assert_eq!(pio_board_category("teensy40"), "其他");
+        assert_eq!(pio_filter_boards(Some("Raspberry Pi"), "")
+            .len(), 1);
+        assert_eq!(pio_filter_boards(Some("ESP32"), "xiao")
+            .len(), 3);
+        assert_eq!(pio_filter_boards(None, "").len(), 55);
+    }
+
+    #[test]
+    fn platformio_ini_boards() {
+        assert_eq!(platformio_ini(
+                pio_board_by_id("esp32-s3-devkitc-1").unwrap()),
+            "[env:esp32-s3-devkitc-1]\nplatform = espressif32\nboard = esp32-s3-devkitc-1\nframework = arduino\nmonitor_speed = 115200\n");
+        assert_eq!(platformio_ini(pio_board_by_id("uno").unwrap()),
+            "[env:uno]\nplatform = atmelavr\nboard = uno\nframework = arduino\nmonitor_speed = 115200\n");
+        // 通用板子同样按目录生成
+        assert_eq!(platformio_ini(pio_board_by_id("pico").unwrap()),
+            "[env:pico]\nplatform = raspberrypi\nboard = pico\nframework = arduino\nmonitor_speed = 115200\n");
+        // env 名清洗：+ 和 . 换 -（精选表外 id 构造验证）
+        let mut odd = pio_board_by_id("uno").unwrap().clone();
+        odd.id = "STC89C516RD+".into();
+        assert_eq!(odd.env_name(), "STC89C516RD-");
+        odd.id = "t102-v1.1".into();
+        assert_eq!(odd.env_name(), "t102-v1-1");
     }
 
     #[test]
     fn download_target_settings_roundtrip() {
         for target in [DownloadTarget::MicroPython,
-                       DownloadTarget::Esp32S3,
-                       DownloadTarget::ArduinoUno] {
+                       DownloadTarget::Pio("uno".into()),
+                       DownloadTarget::Pio(
+                           "esp32-s3-devkitc-1".into())] {
             assert_eq!(DownloadTarget::from_id(target.id()), target);
         }
-        // 旧 settings 无字段/坏值回默认 MicroPython
+        // 旧 settings 值迁移到目录 id
+        assert_eq!(DownloadTarget::from_id("esp32-s3"),
+            DownloadTarget::Pio("esp32-s3-devkitc-1".into()));
+        assert_eq!(DownloadTarget::from_id("arduino-uno"),
+            DownloadTarget::Pio("uno".into()));
+        // 旧 settings 无字段/坏值/目录外 id 回默认 MicroPython
         assert_eq!(DownloadTarget::from_id(""),
                    DownloadTarget::MicroPython);
         assert_eq!(DownloadTarget::from_id("unknown"),
                    DownloadTarget::MicroPython);
         assert_eq!(DownloadTarget::MicroPython.pio_board(), None);
-        assert_eq!(DownloadTarget::Esp32S3.pio_board(),
-                   Some(PioBoard::Esp32S3));
-        assert!(DownloadTarget::ArduinoUno.label(false)
+        assert_eq!(DownloadTarget::from_id("uno").pio_board()
+            .map(|b| b.id.as_str()), Some("uno"));
+        // 标签只显示板子名，无括号注释
+        assert_eq!(DownloadTarget::MicroPython.label(),
+                   "MicroPython");
+        assert_eq!(DownloadTarget::from_id("uno").label(),
+                   "Arduino Uno");
+        assert!(!DownloadTarget::from_id("esp32-s3").label()
             .contains("PlatformIO"));
+        // 不支持 arduino 的板子下载前真报错点名（精选表
+        // 全支持，构造数据测兜底校验函数）
+        let mut board = pio_board_by_id("uno").unwrap().clone();
+        board.name = "1Bitsy".into();
+        board.frameworks = vec!["libopencm3".into()];
+        assert!(!board.supports_arduino());
+        let err = check_arduino_board(&board).unwrap_err();
+        assert!(err.contains("1Bitsy"), "{err}");
+        assert!(err.contains("不支持 Arduino"), "{err}");
+        assert!(check_arduino_board(
+            pio_board_by_id("uno").unwrap()).is_ok());
     }
 
     #[test]
@@ -3432,7 +3511,7 @@
                       "D13", "输出"),
             repeat,
         ])];
-        let code = arduino_code_for(&canvas, PioBoard::ArduinoUno)
+        let code = arduino_code_for(&canvas, pio_board_by_id("uno").unwrap())
             .unwrap();
         assert!(code.contains("#include <Arduino.h>"), "{code}");
         assert!(code.contains("void setup() {"), "{code}");
@@ -3447,7 +3526,7 @@
             "delay((unsigned long)max(0.0, (double)(500)));"), "{code}");
         assert!(code.contains("void loop() {}"), "{code}");
         // ESP32-S3 同一程序同样生成
-        let code = arduino_code_for(&canvas, PioBoard::Esp32S3)
+        let code = arduino_code_for(&canvas, pio_board_by_id("esp32-s3-devkitc-1").unwrap())
             .unwrap();
         assert!(code.contains("pinMode(13, OUTPUT);"), "{code}");
     }
@@ -3464,7 +3543,7 @@
             Block::var_block("var_change", "A 增加".into(),
                              [255, 55, 95], "1", "A"),
         ])];
-        let code = arduino_code_for(&canvas, PioBoard::ArduinoUno)
+        let code = arduino_code_for(&canvas, pio_board_by_id("uno").unwrap())
             .unwrap();
         assert!(code.contains("double A = 0;"), "{code}");
         assert!(code.contains("  A = 0;"), "{code}");
@@ -3481,7 +3560,7 @@
                              [255, 55, 95], "10", "速度"),
             print,
         ])];
-        let code = arduino_code_for(&canvas, PioBoard::Esp32S3)
+        let code = arduino_code_for(&canvas, pio_board_by_id("esp32-s3-devkitc-1").unwrap())
             .unwrap();
         assert!(code.contains("double rb_var_1 = 0; // 速度"), "{code}");
         assert!(code.contains("  rb_var_1 = 10;"), "{code}");
@@ -3501,7 +3580,7 @@
             "", "加倍");
         call.left_text = "21".into();
         set_a.input = Some(Box::new(call));
-        let code = arduino_code_for(&[def, set_a], PioBoard::ArduinoUno)
+        let code = arduino_code_for(&[def, set_a], pio_board_by_id("uno").unwrap())
             .unwrap();
         assert!(code.contains("double rb_func_1(double x) {"), "{code}");
         assert!(code.contains("  return x * 2;"), "{code}");
@@ -3521,7 +3600,7 @@
         let car = Block::new("ext_car_forward", "小车前进 速度",
                              [231, 76, 60], "50");
         let canvas = vec![chain_blocks(vec![set_a, print, car])];
-        let err = arduino_code_for(&canvas, PioBoard::Esp32S3)
+        let err = arduino_code_for(&canvas, pio_board_by_id("esp32-s3-devkitc-1").unwrap())
             .unwrap_err();
         // 全部不支持项一次性点名，不只报第一个
         assert!(err.contains("list_create"), "{err}");
@@ -3530,7 +3609,7 @@
         // 空参数真报错，不生成 None
         let canvas = vec![Block::new("text_print", "输出",
                                      [255, 159, 10], "")];
-        let err = arduino_code_for(&canvas, PioBoard::ArduinoUno)
+        let err = arduino_code_for(&canvas, pio_board_by_id("uno").unwrap())
             .unwrap_err();
         assert!(err.contains("为空"), "{err}");
     }
@@ -3545,12 +3624,12 @@
             Block::hw("hw_serial_init", "串口", [10, 132, 255],
                       "1", "115200"),
         ])];
-        let err = arduino_code_for(&canvas, PioBoard::ArduinoUno)
+        let err = arduino_code_for(&canvas, pio_board_by_id("uno").unwrap())
             .unwrap_err();
         assert!(err.contains("不支持下拉输入"), "{err}");
         assert!(err.contains("不支持 PWM 频率"), "{err}");
         assert!(err.contains("没有串口 1"), "{err}");
-        let code = arduino_code_for(&canvas, PioBoard::Esp32S3)
+        let code = arduino_code_for(&canvas, pio_board_by_id("esp32-s3-devkitc-1").unwrap())
             .unwrap();
         assert!(code.contains("pinMode(13, INPUT_PULLDOWN);"), "{code}");
         assert!(code.contains(
@@ -3560,13 +3639,13 @@
         let canvas = vec![Block::hw(
             "hw_interrupt_enable", "引脚", [10, 132, 255],
             "D13", "上升沿")];
-        let err = arduino_code_for(&canvas, PioBoard::ArduinoUno)
+        let err = arduino_code_for(&canvas, pio_board_by_id("uno").unwrap())
             .unwrap_err();
         assert!(err.contains("只有 D2/D3"), "{err}");
         let canvas = vec![Block::hw(
             "hw_interrupt_enable", "引脚", [10, 132, 255],
             "D2", "上升沿")];
-        let code = arduino_code_for(&canvas, PioBoard::ArduinoUno)
+        let code = arduino_code_for(&canvas, pio_board_by_id("uno").unwrap())
             .unwrap();
         assert!(code.contains(
             "attachInterrupt(digitalPinToInterrupt(2), rb_isr_2, RISING);"),

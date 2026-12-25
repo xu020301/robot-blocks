@@ -22,7 +22,7 @@ cargo run
 - `blocks.rs`：积木模型、分类/扩展、吸附与绘制
 - `codegen.rs`：积木生成 Python/MicroPython 代码
 - `arduino.rs`：积木生成 Arduino C++ 代码（PlatformIO 后端）
-- `platformio.rs`：PlatformIO 检测/自动安装、工程生成、编译上传
+- `platformio.rs`：精选常用板子目录（55 块，assets/pio-boards.json）、PlatformIO 检测/自动安装、工程生成、编译上传
 - `runtime.rs`：试运行求值与执行
 - `parser.rs`：Python 代码反向生成积木
 - `serial.rs`：串口连接/监视
@@ -115,7 +115,7 @@ git push origin v0.30
 
 
 ## 进度更新（2026-12-25，v0.99）
-- PlatformIO 下载后端：串口菜单新增「下载目标」子菜单（MicroPython（通用）/ ESP32-S3（PlatformIO）/ Arduino Uno（PlatformIO），选择持久化 settings.json，默认 MicroPython 原有行为不变），下载仍只有一个按键。选开发板时积木生成 Arduino C++（程序开始链进 setup()、loop() 留空、变量 double 全局量、自定义模块生成函数、中文变量名映射并注释原名），29 个通用硬件积木映射 Arduino API（引脚/PWM/串口/I2C/SPI/延时/中断/软件定时）；板子没有的能力（Uno 下拉输入/PWM 频率/多串口、高电平中断、非 D2/D3 中断引脚等）和不支持的积木（列表/字典/文本方法/扩展/input/py_* 等）在下载前收集全部、一次性真报错点名，不启动下载。PlatformIO 已装（VS Code 插件的 ~/.platformio 也算）直接共用工具链缓存；没装时找 Python 3.9+ 下载官方 get-platformio.py 自动安装，找不到 Python 真报错说明先装 Python 或 VS Code PlatformIO 插件。工程固定在 ~/.robotblocks/platformio/projects/<板子>/ 复用编译缓存，pio 输出逐行进进度/状态，失败最后 30 行进输出区。PlatformIO 下载期间串口释放给 pio 独占，结束（成功/失败/中断）以原波特率重开监视，成功开 resync 过滤重启启动字节，ESP32-S3 原生 USB 重枚举时自动重试重连约 10 秒
+- PlatformIO 下载后端：串口菜单点当前板子名打开开发板选择器，精选 55 块常用板（全部支持 Arduino 框架）按 Arduino/ESP32/ESP8266/STM32/Raspberry Pi/其他 6 个分类，带搜索，另有 MicroPython 选项；选择持久化 settings.json（旧 esp32-s3/arduino-uno 值自动迁移），默认 MicroPython 原有行为不变，下载仍只有一个按键。选开发板时积木生成 Arduino C++（程序开始链进 setup()、loop() 留空、变量 double 全局量、自定义模块生成函数、中文变量名映射并注释原名），29 个通用硬件积木映射 Arduino API（引脚/PWM/串口/I2C/SPI/延时/中断/软件定时）；板子没有的能力（按 platform/mcu 推导：AVR 下拉输入、非 ESP32 PWM 频率/多串口、ATmega328 高电平中断与非 D2/D3 中断引脚等）和不支持的积木（列表/字典/文本方法/扩展/input/py_* 等）在下载前收集全部、一次性真报错点名，不启动下载。PlatformIO 已装（VS Code 插件的 ~/.platformio 也算）直接共用工具链缓存；没装时找 Python 3.9+ 下载官方 get-platformio.py 自动安装，找不到 Python 真报错说明先装 Python 或 VS Code PlatformIO 插件。工程固定在 ~/.robotblocks/platformio/projects/<板子 id>/ 复用编译缓存，pio 输出逐行进进度/状态，失败最后 30 行进输出区。PlatformIO 下载期间串口释放给 pio 独占，结束（成功/失败/中断）以原波特率重开监视，成功开 resync 过滤重启启动字节，ESP32-S3 原生 USB 重枚举时自动重试重连约 10 秒
 
 ## 进度更新（2026-12-25，v0.98）
 - 串口监视乱码修复：连接/下载后重连监视时曾置位 DTR，触发 ESP 板自动复位，启动阶段非监视波特率的字节解码成一串乱码紧贴在第一行正常日志前面（如 `��}}�...I (5369) wifi: ...`，后续日志本身正常）。现监视与下载共用同一条串口连接（下载线程用完原样还回监视），全程不关/重开串口、不翻转 DTR/RTS 控制线，板子不被重启，直接显示单片机当前输出；下载打开串口同样保持打开前 DTR 状态，仅 115200 下无响应/乱码（少数 USB CDC 板没 DTR 不回 REPL）时才兜底置位一次，已收到可读日志的板子永不碰控制线；接收端再加重同步兜底：连接后先丢弃启动乱码段，认到整行干净文本/ESP 日志行/MicroPython 提示符才开始显示，正常日志一字不改；ANSI 颜色码、控制字节与非法字节不再进日志（不显示 �/方框），中文跨包拼接不变。乱码预算耗尽仍无可信文本时恢复显示，便于判断波特率是否真不对
