@@ -436,27 +436,20 @@
 
     #[test]
     fn extension_system() {
-        // 开发板六卡（ESP32-S3 已开通）+ 已开通功能示例九个，id 唯一
+        // 已开通功能模块九个，id 唯一；开发板 app 六卡已去掉
         let exts = builtin_extensions();
-        assert_eq!(exts.len(), 15);
+        assert_eq!(exts.len(), 9);
         let ids: Vec<&str> = exts.iter().map(|e| e.id.as_str()).collect();
-        for id in ["board_openmv", "board_k230", "board_esp32",
-                   "board_arduino", "board_pico", "board_smart_car",
-                   "smart_car", "sensors", "servo", "led", "buzzer",
+        for id in ["smart_car", "sensors", "servo", "led", "buzzer",
                    "motor", "display", "joystick", "wifi"] {
             assert!(ids.contains(&id), "缺扩展 {id}");
         }
-        // ESP32-S3 已开通基础 GPIO；其它开发板未开通、无积木
+        for id in ["board_openmv", "board_k230", "board_esp32",
+                   "board_arduino", "board_pico", "board_smart_car"] {
+            assert!(!ids.contains(&id), "开发板 app {id} 应已去掉");
+        }
         for ext in &exts {
-            if ext.id == "board_esp32" {
-                assert!(ext.available && ext.block_count() > 0);
-                assert_eq!(ext.name, "ESP32-S3");
-            } else if ext.id.starts_with("board_") {
-                assert!(!ext.available && ext.block_count() == 0,
-                        "开发板 {} 应未开通且无积木", ext.id);
-            } else {
-                assert!(ext.available, "示例 {} 应已开通", ext.id);
-            }
+            assert!(ext.available, "模块 {} 应已开通", ext.id);
         }
         for ext in &exts {
             assert!(!ext.category.is_empty() && !ext.icon.is_empty(),
@@ -566,8 +559,8 @@
         // 扩展定义可 JSON 往返（外部扩展接口）
         let json = serde_json::to_string(&exts[0]).unwrap();
         let back: Extension = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.id, "board_openmv");
-        assert!(!back.available);
+        assert_eq!(back.id, "smart_car");
+        assert!(back.available);
         assert_eq!(back.block_count(), exts[0].block_count());
         // 旧 JSON 无 available 字段默认已开通（兼容）
         let old: Extension = serde_json::from_str(
@@ -3352,13 +3345,7 @@
         let code = micropython_download_code_for(
             &[named], &[]).unwrap();
         assert!(code.contains("PA5"), "{code}");
-        // 开发板模块积木同样走 hw 驱动；无真机驱动的示例扩展拦截
-        let esp_block = Block::new(
-            "ext_esp32s3_pin_high", "GPIO 输出高电平",
-            [198, 40, 40], "2");
-        let code = micropython_download_code_for(
-            &[esp_block], &["board_esp32".into()]).unwrap();
-        assert!(code.contains("hw.digital_write(2, 1)"), "{code}");
+        // 无真机驱动的示例扩展下载拦截
         let car = Block::new(
             "ext_car_forward", "小车前进 速度", [231, 76, 60], "50");
         assert!(micropython_download_code_for(

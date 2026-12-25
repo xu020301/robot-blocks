@@ -449,81 +449,13 @@ pub(crate) struct Extension {
     pub(crate) sections: Vec<ExtensionSection>,
 }
 
-/// 未开通开发板卡片：仅展示规划（无积木、不可启用），
-/// 将来开通时填 sections 并置 available=true 即可复用全部逻辑。
-pub(crate) fn board_extension(id: &str, name: &str, description: &str,
-                   category: &str, icon: &str, tags: &str,
-                   colour: [u8; 3]) -> Extension {
-    Extension { id: id.into(), name: name.into(),
-        description: description.into(), category: category.into(),
-        icon: icon.into(), tags: tags.into(), available: false,
-        colour, sections: Vec::new() }
-}
-
-/// 内置扩展：开发板/硬件平台（未开通）+ 已开通功能示例。
-/// 已有智能小车/传感器等保留为已开通示例，不破坏旧存档与已启用状态；
-/// 将来归入对应开发板时，积木 kind 不变即可平滑迁移。
+/// 内置扩展：已开通功能模块（智能小车/传感器/舵机等）。
+/// 开发板不再做模块 app（OpenMV/K230/ESP32-S3/Arduino/Pico/
+/// 智能小车主控六卡已去掉，2026-12-25）：板子在串口菜单
+/// 开发板选择器里选，硬件积木走通用硬件分类。
 pub(crate) fn builtin_extensions() -> Vec<Extension> {
-    let mut exts = vec![
-        board_extension("board_openmv", "OpenMV",
-            "机器视觉开发板：摄像头、色块/线条识别（规划中）",
-            "视觉开发板", "眼", "OpenMV 视觉 摄像头 机器视觉 开发板",
-            [0, 121, 107]),
-        board_extension("board_k230", "K230",
-            "AI 视觉开发板：摄像头与模型推理（规划中）",
-            "视觉开发板", "智", "K230 视觉 AI 摄像头 开发板 嘉楠",
-            [106, 27, 154]),
-        Extension { id: "board_esp32".into(), name: "ESP32-S3".into(),
-            description: "GPIO/PWM/模拟读与延时，试运行旁「下载」写程序到开发板".into(),
-            category: "通用开发板".into(), icon: "芯".into(),
-            tags: "ESP32-S3 ESP32 GPIO PWM MicroPython 下载 开发板 乐鑫".into(),
-            available: true, colour: [198, 40, 40], sections: vec![
-            ExtensionSection { title: "GPIO".into(), blocks: vec![
-                ExtensionBlock::stmt("ext_esp32s3_pin_output",
-                    "设置 GPIO 输出", "hw.pin_mode({param}, \"output\")")
-                    .with_default("2"),
-                ExtensionBlock::stmt("ext_esp32s3_pin_input",
-                    "设置 GPIO 输入", "hw.pin_mode({param}, \"input\")")
-                    .with_default("2"),
-                ExtensionBlock::stmt("ext_esp32s3_pin_high",
-                    "GPIO 输出高电平", "hw.digital_write({param}, 1)")
-                    .with_default("2"),
-                ExtensionBlock::stmt("ext_esp32s3_pin_low",
-                    "GPIO 输出低电平", "hw.digital_write({param}, 0)")
-                    .with_default("2"),
-                ExtensionBlock::stmt("ext_esp32s3_pin_toggle",
-                    "翻转 GPIO", "hw.pin_toggle({param})")
-                    .with_default("2"),
-                ExtensionBlock::sensor("ext_esp32s3_pin_read",
-                    "读取 GPIO", "hw.digital_read({param})", 0.0)
-                    .with_param().with_default("2"),
-                ExtensionBlock::sensor("ext_esp32s3_analog_read",
-                    "模拟读取 GPIO", "hw.analog_read({param})", 0.0)
-                    .with_param().with_default("1"),
-            ]},
-            ExtensionSection { title: "PWM 与延时".into(), blocks: vec![
-                ExtensionBlock::stmt("ext_esp32s3_pwm_duty",
-                    "GPIO2 PWM 占空比", "hw.pwm_write(2, {param})")
-                    .with_default("128"),
-                ExtensionBlock::stmt("ext_esp32s3_delay_ms",
-                    "延时毫秒", "hw.delay_ms({param})")
-                    .with_default("1000"),
-            ]},
-        ]},
-        board_extension("board_arduino", "Arduino",
-            "通用开发板：数字/模拟引脚、串口与电机驱动（规划中）",
-            "通用开发板", "板", "Arduino Uno Nano 引脚 开发板",
-            [0, 137, 123]),
-        board_extension("board_pico", "树莓派 Pico",
-            "RP2040 开发板：GPIO、PWM 与传感器（规划中）",
-            "通用开发板", "派", "树莓派 Pico RP2040 Raspberry 开发板",
-            [173, 20, 87]),
-        board_extension("board_smart_car", "智能小车主控",
-            "智能小车主控板：电机、巡线、超声波一体（规划中）",
-            "机器人主控", "车", "智能小车 主控 电机 巡线 超声波 开发板",
-            [230, 81, 0]),
-    ];
-    exts.extend(vec![
+    vec![
+
         Extension { id: "smart_car".into(), name: "智能小车".into(),
             description: "小车移动控制（car 驱动）".into(), category: "运动控制".into(), icon: "车".into(), tags: "小车 移动 前进 转弯 car".into(),
             available: true, colour: [231, 76, 60], sections: vec![
@@ -642,8 +574,7 @@ pub(crate) fn builtin_extensions() -> Vec<Extension> {
                 ExtensionBlock::sensor("ext_wifi_received_count", "收到消息数", "wifi.received_count()", 0.0),
             ]},
         ]},
-    ]);
-    exts
+    ]
 }
 
 /// AI/外部导入的自定义扩展（动态注册，持久化在 settings.json）。
@@ -655,7 +586,7 @@ pub(crate) fn custom_extensions_store()
     STORE.get_or_init(|| RwLock::new(Vec::new()))
 }
 
-/// 全部扩展：内置（含未开通开发板）+ AI/外部导入的自定义扩展。
+/// 全部扩展：内置功能模块 + AI/外部导入的自定义扩展。
 pub(crate) fn all_extensions() -> Vec<Extension> {
     let mut exts = builtin_extensions();
     if let Ok(custom) = custom_extensions_store().read() {

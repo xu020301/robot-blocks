@@ -1838,13 +1838,13 @@ pub(crate) struct App {
     pub(crate) enabled_extensions: Vec<String>,  // 已启用扩展 id（持久化 settings）
     pub(crate) show_extension_manager: bool,
     // 模块面板不真关：取消动作（点外/右键/Esc/关闭键/入口）
-    // 自动缩小成小条，点小条/展开/入口恢复；缩小前位置尺寸
-    // 存 restore_*，小条位置单独存（拖小条不改恢复位置）
+    // 自动缩小成原面板头部条，点头部/页签/入口恢复；缩小前
+    // 位置尺寸存 restore_*，条位置单独存（拖条不改恢复位置）
     pub(crate) ext_panel_minimized: bool,
     pub(crate) ext_panel_restore_pos: Option<egui::Pos2>,
     pub(crate) ext_panel_restore_size: egui::Vec2,
     pub(crate) ext_panel_min_pos: Option<egui::Pos2>,
-    // 缩小条拖动：(按下指针, 按下时小条位置)，松开位移小=点击恢复
+    // 缩小条拖动：(按下指针, 按下时条位置)，松开位移小=点击恢复
     pub(crate) ext_panel_min_drag: Option<(egui::Pos2, egui::Pos2)>,
     pub(crate) ext_panel_just_opened: bool, // 打开当帧跳过点外关闭，防入口点击同帧误关
     pub(crate) ext_panel_pos: Option<egui::Pos2>,       // 模块面板位置（自管，拖动绝对跟随）
@@ -2166,7 +2166,7 @@ impl eframe::App for App {
                 self.save_all_settings();
             } else if self.show_extension_manager
                 && !self.ext_panel_minimized {
-                // 模块面板 Esc 不真关，自动缩小成小条
+                // 模块面板 Esc 不真关，自动缩小成头部条
                 self.ext_panel_minimize(ctx.screen_rect());
             } else if self.show_board_picker {
                 // 开发板选择器排在串口监视之前：它由串口菜单
@@ -4031,43 +4031,55 @@ impl eframe::App for App {
         // 模块面板（模块列表 / AI 助手配置 / 代码反向生成三页签）
         if self.ext_tab == "ai" { self.ext_tab = "code".into(); }
         if self.show_extension_manager && self.ext_panel_minimized {
-            // 缩小条：内容/页签隐藏、边缘缩放禁用；点条或
-            // 展开按钮恢复全尺寸，拖动只移小条不改恢复位置；
-            // 点条外不重复处理（已是缩小状态）
+            // 缩小条：单层胶囊「▶ 模块面板 ×」（用户定样式，
+            // 不套面板头部）。点条恢复全尺寸，拖动移条，
+            // × 真关面板，点条外不处理。
             let screen = ctx.screen_rect();
-            let bar_size = egui::vec2(260.0, 48.0);
-            let bar_pos = clamp_ext_panel_pos(
+            let bar_size = egui::vec2(210.0, 46.0);
+            let bar_pos = ext_panel_snap_pos(clamp_ext_panel_pos(
                 self.ext_panel_min_pos.unwrap_or(screen.min),
-                bar_size, screen);
+                bar_size, screen));
             self.ext_panel_min_pos = Some(bar_pos);
             let mut restore = false;
-            let mut expand_rect = egui::Rect::NOTHING;
+            let mut close = false;
+            let mut close_rect = egui::Rect::NOTHING;
             let bar = egui::Area::new(egui::Id::new("ext_panel_min_bar"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(bar_pos)
                 .show(ctx, |ui| {
-                    egui::Frame::window(ui.style()).show(ui, |ui| {
-                        ui.set_min_size(bar_size);
-                        ui.set_max_size(bar_size);
-                        ui.horizontal_centered(|ui| {
-                            ui.label(if en { "Modules" }
-                                     else { "模块" });
-                            let btn = ui.button(if en { "Expand" }
-                                                else { "展开" });
-                            expand_rect = btn.rect;
-                            if btn.clicked() { restore = true; }
+                    egui::Frame::window(ui.style())
+                        .rounding(14.0)
+                        .show(ui, |ui| {
+                            ui.set_min_size(bar_size
+                                - egui::vec2(24.0, 16.0));
+                            ui.set_max_size(bar_size
+                                - egui::vec2(24.0, 16.0));
+                            ui.horizontal_centered(|ui| {
+                                ui.label("▶");
+                                ui.label(if en { "Modules" }
+                                         else { "模块面板" });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(
+                                        egui::Align::Center),
+                                    |ui| {
+                                        let btn = ui.button("×");
+                                        close_rect = btn.rect;
+                                        if btn.clicked() {
+                                            close = true;
+                                        }
+                                    });
+                            });
                         });
-                    });
                 });
-            self.ext_panel_rect = Some(bar.response.rect);
-            self.ext_panel_blank.clear();
-            // 小条拖动/点击自管（同面板拖动做法）：按下记
-            // 起点，拖动移条，松开位移小视为点击恢复；
-            // 展开按钮区域不参与拖动判定
+            let bar_rect = bar.response.rect;
+            self.ext_panel_rect = Some(bar_rect);
+            self.ext_panel_blank = vec![bar_rect];
+            // 拖动/点击自管：按下记起点，拖动移条，松开
+            // 位移小视为点击恢复；× 区域不参与拖动
             if ctx.input(|i| i.pointer.primary_pressed()) {
                 if let Some(pointer) = ctx.pointer_latest_pos() {
-                    if bar.response.rect.contains(pointer)
-                        && !expand_rect.contains(pointer) {
+                    if bar_rect.contains(pointer)
+                        && !close_rect.contains(pointer) {
                         self.ext_panel_min_drag =
                             Some((pointer, bar_pos));
                     }
@@ -4092,7 +4104,17 @@ impl eframe::App for App {
                     }
                 }
             }
-            if restore { self.ext_panel_restore(); }
+            if close {
+                self.show_extension_manager = false;
+                self.ext_panel_minimized = false;
+                self.ext_panel_drag = None;
+                self.ext_panel_resize = None;
+                self.ext_panel_rect = None;
+                self.ext_panel_blank.clear();
+                self.show_soul_panel = false;
+            } else if restore {
+                self.ext_panel_restore();
+            }
         } else if self.show_extension_manager {
             let ext_list = self.extensions.clone();
             let enabled = self.enabled_extensions.clone();
@@ -4727,7 +4749,7 @@ impl eframe::App for App {
                 }
             }
             // 模块面板不真关：标题栏关闭键、左/右键点窗外
-            // 都自动缩小成小条（同属性框取消样式，动作换缩小）
+            // 都自动缩小成头部条（同属性框取消样式，动作换缩小）
             if !open {
                 self.ext_panel_minimize(ctx.screen_rect());
             }
@@ -7413,14 +7435,15 @@ impl App {
         }
         cancelled
     }
-    /// 模块面板缩小成小条：存恢复位置/尺寸，小条落在面板
-    /// 左上角并钳制屏内；SOUL 展开区随之收起，恢复时不
-    /// 自动展开。show_extension_manager 保持 true。
+    /// 模块面板缩小成头部条：存恢复位置/尺寸，条落在面板
+    /// 左上角并钳制屏内（宽=恢复宽，高=头部内容 82+chrome）；
+    /// SOUL 展开区随之收起，恢复时不自动展开。
+    /// show_extension_manager 保持 true。
     pub(crate) fn ext_panel_minimize(&mut self, screen: egui::Rect) {
         if self.ext_panel_minimized { return; }
         self.ext_panel_restore_pos = self.ext_panel_pos;
         self.ext_panel_restore_size = self.ext_panel_size;
-        let bar = egui::vec2(260.0, 48.0);
+        let bar = egui::vec2(210.0, 46.0);
         let pos = self.ext_panel_pos.unwrap_or(screen.min);
         self.ext_panel_min_pos = Some(clamp_ext_panel_pos(
             pos, bar, screen));
@@ -7430,7 +7453,7 @@ impl App {
         self.ext_panel_blank.clear();
         self.show_soul_panel = false;
     }
-    /// 模块面板从小条恢复全尺寸（原位置原尺寸原页签）：
+    /// 模块面板从胶囊条恢复全尺寸（原位置原尺寸原页签）：
     /// just_opened 守卫防恢复点击同帧被点外判定再缩小。
     pub(crate) fn ext_panel_restore(&mut self) {
         self.ext_panel_minimized = false;
@@ -7586,6 +7609,10 @@ impl App {
                         egui::ScrollArea::vertical()
                             .id_salt("board_picker_cats")
                             .auto_shrink([false, false])
+                            // min+max 同设才吃满高度（同模块面板）：
+                            // 只设 max 在横向布局里塌成内容高，
+                            // 窗口再高列表也不长
+                            .min_scrolled_height(body_h)
                             .max_height(body_h)
                             .show(ui, |ui| {
                                 if ui.selectable_label(
@@ -7624,6 +7651,7 @@ impl App {
                         egui::ScrollArea::vertical()
                             .id_salt("board_picker_boards")
                             .auto_shrink([false, false])
+                            .min_scrolled_height(body_h)
                             .max_height(body_h)
                             .max_width(right_w)
                             .show_rows(ui, row_h, filtered.len(),
