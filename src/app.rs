@@ -2729,10 +2729,15 @@ impl eframe::App for App {
                 });
                 ui.menu_button(if en { "Serial" } else { "串口" }, |ui| {
                     if ui.checkbox(&mut self.show_serial_monitor,
-                        if en { "Serial monitor" } else { "串口监视窗口" }).changed()
-                        && self.show_serial_monitor {
-                        self.serial_monitor_minimized = false;
-                        self.serial_monitor_just_opened = true;
+                        if en { "Serial monitor" } else { "串口监视窗口" }).changed() {
+                        if self.serial_monitor_minimized {
+                            // 收起时点菜单展开，不关闭
+                            self.show_serial_monitor = true;
+                            self.serial_monitor_minimized = false;
+                            self.serial_monitor_just_opened = true;
+                        } else if self.show_serial_monitor {
+                            self.serial_monitor_just_opened = true;
+                        }
                     }
                     ui.separator();
                     if ui.button(if en { "Refresh ports" } else { "刷新端口" }).clicked() {
@@ -3099,9 +3104,17 @@ impl eframe::App for App {
             // 终端快捷两项：串口监视（开关窗口，内含端口选择/刷新/连接）/清屏
             ui.horizontal(|ui| {
                 if ui.button(if en { "Serial monitor" } else { "串口监视" }).clicked() {
-                    (self.show_serial_monitor,
-                     self.serial_monitor_just_opened) =
-                        serial_monitor_toggle(self.show_serial_monitor);
+                    if self.show_serial_monitor
+                        && self.serial_monitor_minimized {
+                        // 收起时点入口展开，不关闭
+                        self.serial_monitor_minimized = false;
+                        self.serial_monitor_just_opened = true;
+                    } else {
+                        (self.show_serial_monitor,
+                         self.serial_monitor_just_opened) =
+                            serial_monitor_toggle(
+                                self.show_serial_monitor);
+                    }
                 }
                 if ui.button(if en { "Clear" } else { "清屏" }).clicked() {
                     self.output.clear();
