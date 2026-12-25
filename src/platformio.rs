@@ -375,6 +375,20 @@ fn decode_process_line(bytes: &[u8]) -> String {
 /// 用输出原行（真实阶段），百分比只是粗略进度。
 fn pio_progress_percent(line: &str, current: u8) -> u8 {
     let lower = line.to_lowercase();
+    // 真实百分比：pio 下载/上传行带 "30%"，映射到对应阶段区间
+    if let Some(pct) = parse_percent_number(&lower) {
+        let mapped = if lower.contains("downloading")
+            || lower.contains("installing") {
+            30 + pct / 5 // 30..50
+        } else if lower.contains("writing")
+            || lower.contains("uploading")
+            || lower.contains("avrdude") {
+            90 + pct / 12 // 90..98
+        } else {
+            current
+        };
+        return mapped.max(current).min(98);
+    }
     let stage = if lower.contains("success") {
         98
     } else if lower.contains("uploading") || lower.contains("writing at")
@@ -398,6 +412,26 @@ fn pio_progress_percent(line: &str, current: u8) -> u8 {
         current
     };
     stage.max(current).min(98)
+}
+
+/// 从行里解析最后一个 "N%" 的 N（0-100）
+fn parse_percent_number(line: &str) -> Option<u8> {
+    let mut result = None;
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'%' && i > 0 {
+            let mut j = i;
+            while j > 0 && bytes[j - 1].is_ascii_digit() {
+                j -= 1;
+            }
+            if j < i {
+                if let Ok(n) = line[j..i].parse::<u32>() {
+                    result = Some(n.min(100) as u8);
+                }
+            }
+        }
+    }
+    result
 }
 
 /// 给子进程命令做通用设置：不弹控制台黑窗（Windows GUI
@@ -436,6 +470,31 @@ fn command_for_program(program: &Path) -> Command {
 /// 每行发 Progress（百分比按关键词粗分、状态文字为原行），
 /// 同时留最后 30 行，失败时进输出区看真实报错。
 /// 返回 Ok(全部尾行) / Err(失败说明 + 尾行)。
+fn read_until_cr_or_lf(reader: &mut impl std::io::BufRead,
+                       buf: &mut Vec<u8>) -> std::io::Result<usize> {
+    let mut total = 0;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(total);
+        }
+        let pos = chunk.iter().position(|&b| b == b'\n' || b == b'\r');
+        match pos {
+            Some(i) => {
+                buf.extend_from_slice(&chunk[..=i]);
+                reader.consume(i + 1);
+                return Ok(total + i + 1);
+            }
+            None => {
+                let n = chunk.len();
+                buf.extend_from_slice(chunk);
+                reader.consume(n);
+                total += n;
+            }
+        }
+    }
+}
+
 fn run_streaming(mut cmd: Command, tx: &Sender<DownloadEvent>,
                  start_percent: u8, max_percent: u8, stage: &str)
     -> Result<Vec<String>, String> {
@@ -450,7 +509,8 @@ fn run_streaming(mut cmd: Command, tx: &Sender<DownloadEvent>,
             let mut reader = BufReader::new(out);
             loop {
                 let mut buf = Vec::new();
-                match reader.read_until(b'\n', &mut buf) {
+                // pio 下载/上传进度用 \r 刷新不换行，按 \r 也切分
+                match read_until_cr_or_lf(&mut reader, &mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         if line_tx.send(buf).is_err() { break; }
@@ -465,7 +525,7 @@ fn run_streaming(mut cmd: Command, tx: &Sender<DownloadEvent>,
             let mut reader = BufReader::new(err);
             loop {
                 let mut buf = Vec::new();
-                match reader.read_until(b'\n', &mut buf) {
+                match read_until_cr_or_lf(&mut reader, &mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         if line_tx.send(buf).is_err() { break; }
