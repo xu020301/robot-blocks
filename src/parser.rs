@@ -799,15 +799,25 @@ pub(crate) fn py_expr(src: &str, line: usize) -> Result<Block, String> {
     // 内置聚合 sum/min/max/sorted/reversed/any/all
     for fname in ["sum", "min", "max", "sorted", "reversed", "any", "all"] {
         if let Some(args) = py_call_args(s, fname) {
-            // sorted(x, reverse=True) / sum(x, start) 特殊支持
+            // sorted(x, reverse=True) / sum(x, start) /
+            // sorted/min/max(x, key=函数名) 特殊支持（key 可为
+            // str/len 等内置或用户模块，试运行按函数引用调用）
             let mut value = fname.to_string();
             let mut positional: Vec<String> = Vec::new();
             for a in &args {
                 let a = a.trim();
                 if fname == "sorted" && a.starts_with("reverse=") {
                     if a["reverse=".len()..].trim() == "True" {
-                        value = "sorted:rev".into();
+                        value.push_str(":rev");
                     }
+                } else if matches!(fname, "sorted" | "min" | "max")
+                    && a.starts_with("key=") {
+                    let key = a["key=".len()..].trim();
+                    if !py_is_ident(key) {
+                        return Err(py_err(line, &format!(
+                            "{fname} key= 只支持函数名（如 key=len）")));
+                    }
+                    value.push_str(&format!(":key={key}"));
                 } else if a.contains('=') && !a.contains("==")
                     && py_find_assign(a, "=")
                         .map(|i| py_is_ident(a[..i].trim()))

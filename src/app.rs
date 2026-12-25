@@ -2,7 +2,13 @@
 
 use crate::*;
 
-pub(crate) const VERSION: &str = "0.95";
+pub(crate) const VERSION: &str = "0.96";
+
+/// AI 悬浮助手与模块面板共用启动开关：开启后显示右下角入口，
+/// 对话、查错与代码生成均与「AI 助手配置」使用同一模型和流程。
+pub(crate) fn ai_floating_assistant_visible(assistant_on: bool) -> bool {
+    assistant_on
+}
 
 /// AI 助手 / AI 生成代码的输入框固定尺寸：
 /// 框体不随内容行数、最长行或面板拉宽而无限延长，长内容
@@ -726,8 +732,23 @@ pub(crate) fn ai_assistant_switch(ui: &mut egui::Ui, on: bool,
 }
 
 /// 聊天气泡最大宽：面板内容宽的 78%，左右对齐留出呼吸感。
+/// 这是含左右内边距的外宽，文字宽须再扣内边距；此前直接把
+/// 78% 当文字宽，气泡实际占到内容宽的八成多、贴边显挤。
 pub(crate) fn ai_bubble_max_width(content_w: f32) -> f32 {
     (content_w.max(0.0) * 0.78).max(80.0)
+}
+
+/// 气泡左右内边距合计（每侧 12px）。
+pub(crate) const AI_BUBBLE_PADDING_X: f32 = 24.0;
+
+/// 气泡文字宽：短消息按最长行收窄，长消息封顶到
+/// 「气泡外宽上限 − 内边距」，外宽恒不超过内容宽 78%。
+pub(crate) fn ai_bubble_text_width(longest: f32,
+                                    chat_content_w: f32) -> f32 {
+    longest
+        .min((ai_bubble_max_width(chat_content_w)
+            - AI_BUBBLE_PADDING_X).max(24.0))
+        .max(24.0)
 }
 
 /// AI 聊天面板像网页助手一样固定 404x620：消息再多也只在
@@ -753,16 +774,53 @@ pub(crate) fn ai_chat_input_width(content_w: f32) -> f32 {
     fixed_input_length(content_w - 48.0, AI_CHAT_INPUT_WIDTH)
 }
 
-/// 气泡文字宽度估算（与气泡收窄判定同一把尺）。
+/// 气泡文字宽度估算（与气泡收窄判定同一把尺），按气泡
+/// 14px 字号：汉字/全角标点实际步进 14px，估 14.2 留余量
+/// 防 Label 二次换行；此前汉字估 15px、ASCII 一律 8px，
+/// 每行实际都比气泡窄一截、右缘参差。ASCII 按窄/宽分档，
+/// 空格实际只有约 4px，不再按 8px 把行提前挤断。
 pub(crate) fn ai_char_width(c: char) -> f32 {
-    if (c as u32) > 127 { 15.0 } else { 8.0 }
+    match c {
+        ' ' => 4.5,
+        '\t' => 28.0,
+        'i' | 'l' | 'j' | '.' | ',' | ':' | ';' | '\'' | '!'
+        | '|' | '/' | '\\' | '`' => 4.0,
+        'M' | 'W' | '@' | '%' => 11.0,
+        'A'..='Z' => 9.0,
+        '0'..='9' => 7.8,
+        _ if (c as u32) >= 0x1F300 => 18.0,
+        _ if (c as u32) > 127 => 14.2,
+        _ => 7.6,
+    }
+}
+
+/// 不能落在行首的收尾标点（句号、逗号、右括号/引号等）。
+fn ai_no_line_start(c: char) -> bool {
+    matches!(c, '。' | '，' | '、' | '；' | '：' | '？' | '！'
+        | '）' | '」' | '』' | '】' | '》' | '〉' | '”' | '’' | '%'
+        | '.' | ',' | ';' | ':' | '?' | '!' | ')' | ']' | '}')
+}
+
+/// 不能落在行尾的开括号/开引号。
+fn ai_no_line_end(c: char) -> bool {
+    matches!(c, '（' | '「' | '『' | '【' | '《' | '〈' | '“' | '‘'
+        | '(' | '[' | '{')
 }
 
 /// 气泡文字预换行：按气泡宽硬换行，长代码/链接等不可断的
 /// 长行也断开。egui Label 默认不在长单词中间断行，不预换行
 /// 时一整行长文本会把气泡、聊天区、面板一路撑宽占满屏；
 /// 预换行后每行估算宽都不超过气泡宽，内容只能在框内长高
-/// 并由聊天区滚动。优先在空格处断，断行处空格去掉。
+/// 并由聊天区滚动。
+///
+/// 断行排版（长中文曾长短行参差、句号落行首）：
+/// - 空格只在靠近行尾（≥72% 行宽）或整段以英文为主时才
+///   优先断。中文里空格稀疏（只在 AI 等英文词旁），无条件
+///   退回上一个空格会把一行截得只剩六成、下一行又挤满；
+///   中文可逐字断，直接在行尾断行长才均匀。空格后是英文
+///   词且已过半行时仍在空格断，不劈开英文词。
+/// - 收尾标点不落行首：行满时把上一字一起带到下一行。
+/// - 开括号不落行尾：跟下一字一起移到下一行。
 pub(crate) fn ai_wrap_bubble_text(text: &str, bubble_w: f32) -> String {
     let limit = bubble_w.max(24.0);
     let mut out = String::new();
@@ -773,18 +831,73 @@ pub(crate) fn ai_wrap_bubble_text(text: &str, bubble_w: f32) -> String {
         for c in line.chars() {
             let cw = ai_char_width(c);
             if seg_w + cw > limit && !seg.is_empty() {
-                if let Some(sp) = seg.iter().rposition(|&x| x == ' ') {
-                    if sp > 0 {
-                        let rest: Vec<char> = seg.split_off(sp + 1);
-                        seg.pop();
+                if ai_no_line_start(c) && seg.len() > 1 {
+                    // 句号等不落行首：上一字陪它下移一行
+                    let last = seg.pop().unwrap();
+                    if last == ' ' {
                         out.extend(seg.iter());
                         out.push('\n');
-                        seg = rest;
-                        seg_w = seg.iter().map(|&x| ai_char_width(x))
-                            .sum();
+                        seg = vec![c];
+                        seg_w = cw;
+                    } else {
+                        out.extend(seg.iter());
+                        out.push('\n');
+                        seg = vec![last, c];
+                        seg_w = ai_char_width(last) + cw;
                     }
+                    continue;
                 }
-                if seg_w + cw > limit && !seg.is_empty() {
+                if ai_no_line_end(seg[seg.len() - 1])
+                    && seg.len() > 1 {
+                    // 开括号不落行尾：移到下一行开头
+                    let last = seg.pop().unwrap();
+                    out.extend(seg.iter());
+                    out.push('\n');
+                    seg = vec![last];
+                    seg_w = ai_char_width(last);
+                    if seg_w + cw > limit {
+                        out.extend(seg.iter());
+                        out.push('\n');
+                        seg.clear();
+                        seg_w = 0.0;
+                    }
+                } else if let Some(sp) =
+                    seg.iter().rposition(|&x| x == ' ') {
+                    let before_w: f32 = seg[..sp].iter()
+                        .map(|&x| ai_char_width(x)).sum();
+                    let cjk = seg.iter()
+                        .filter(|&&x| (x as u32) > 127).count();
+                    let after_word = sp + 1 < seg.len()
+                        && seg[sp + 1..].iter().all(|&x|
+                            x.is_ascii_alphanumeric()
+                                || x == '-' || x == '_');
+                    let use_space = sp > 0
+                        && (before_w >= limit * 0.72
+                            || cjk < 4
+                            || (before_w >= limit * 0.5
+                                && after_word
+                                && c.is_ascii_alphanumeric()));
+                    if use_space {
+                        let rest: Vec<char> =
+                            seg[sp + 1..].to_vec();
+                        out.extend(seg[..sp].iter());
+                        out.push('\n');
+                        seg = rest;
+                        seg_w = seg.iter()
+                            .map(|&x| ai_char_width(x)).sum();
+                        if seg_w + cw > limit && !seg.is_empty() {
+                            out.extend(seg.iter());
+                            out.push('\n');
+                            seg.clear();
+                            seg_w = 0.0;
+                        }
+                    } else {
+                        out.extend(seg.iter());
+                        out.push('\n');
+                        seg.clear();
+                        seg_w = 0.0;
+                    }
+                } else {
                     out.extend(seg.iter());
                     out.push('\n');
                     seg.clear();
@@ -1139,7 +1252,7 @@ pub(crate) fn load_settings() -> (bool, Vec<String>, Vec<String>, Vec<String>,
             }
         }
     }
-    // 配置不完整不影响启动开关：悬浮入口照常显示，发送时再校验模型，
+    // 配置不完整不影响启动开关：生成代码时再校验模型，
     // 不会误发请求。
     (auto, list("enabled_extensions"), list("favorite_extensions"),
      list("recent_extensions"), ai, custom_ext, lang_en, flyout_width)
@@ -1370,6 +1483,7 @@ pub(crate) struct App {
     pub(crate) ai_blocks_prompt: String,
     pub(crate) ai_blocks_msg: String,
     pub(crate) ai_blocks_rx: Option<std::sync::mpsc::Receiver<Result<AiReply, String>>>,
+    pub(crate) ai_blocks_from_floating: bool, // 本次生成是否由悬浮助手发起，结果回写聊天记录
     pub(crate) ai_blocks_pending_cache_key: Option<String>,
     pub(crate) ai_blocks_input_tokens: usize,
     pub(crate) trial_rx: Option<std::sync::mpsc::Receiver<TrialEvent>>,
@@ -1519,6 +1633,7 @@ impl Default for App {
                code_reverse_msg: String::new(),
                ai_blocks_prompt: String::new(),
                ai_blocks_msg: String::new(), ai_blocks_rx: None,
+               ai_blocks_from_floating: false,
                ai_blocks_pending_cache_key: None, ai_blocks_input_tokens: 0,
                trial_rx: None, trial_reply_tx: None, trial_prompt: None,
                trial_input_text: String::new(), trial_input_focus: false,
@@ -1861,11 +1976,21 @@ impl eframe::App for App {
                 Ok(Err(err)) => {
                     self.ai_blocks_pending_cache_key = None;
                     self.set_ai_blocks_error(format!("错误：{err}"));
+                    if self.ai_blocks_from_floating {
+                        self.ai_messages.push((false,
+                            self.ai_blocks_msg.clone()));
+                        self.ai_blocks_from_floating = false;
+                    }
                     self.ai_blocks_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.set_ai_blocks_error(
                         "错误：AI 生成代码线程异常结束，请重试。".into());
+                    if self.ai_blocks_from_floating {
+                        self.ai_messages.push((false,
+                            self.ai_blocks_msg.clone()));
+                        self.ai_blocks_from_floating = false;
+                    }
                     self.ai_blocks_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -3929,7 +4054,7 @@ impl eframe::App for App {
             }
             if ai_generate_request {
                 let prompt = self.ai_blocks_prompt.clone();
-                self.start_ai_blocks_generation(prompt);
+                self.start_ai_blocks_generation(prompt, false);
             }
             if import_request && self.ext_import_rx.is_none() {
                 let url = self.ext_import_url.trim().to_string();
@@ -5577,9 +5702,9 @@ impl eframe::App for App {
             }
         }
 
-        // AI 助手悬浮层：右下角圆形图标入口 + 圆角聊天面板。
-        // 默认关闭：只在模块面板手动开启后才显示入口和面板。
-        if self.ai_settings.assistant_on {
+        // AI 助手悬浮层：与模块面板共用启动开关，开启后显示
+        // 右下角入口和聊天面板，功能与配置页一致。
+        if ai_floating_assistant_visible(self.ai_settings.assistant_on) {
             let screen = ctx.screen_rect();
             let panel_size = ai_panel_size(screen.size());
             let (panel_w, panel_h) = (panel_size.x, panel_size.y);
@@ -5704,16 +5829,17 @@ impl eframe::App for App {
                                                     egui::Align::TOP)
                                             };
                                             // 短消息气泡按最长行收窄，
-                                            // 长消息封顶 78% 后换行
+                                            // 长消息外宽封顶 78% 后换行
+                                            // （文字宽扣左右内边距）
                                             let longest = text.lines()
                                                 .map(|line| line.chars()
                                                     .map(ai_char_width)
                                                     .sum::<f32>())
                                                 .fold(0.0_f32, f32::max);
-                                            let bubble_w = longest
-                                                .min(ai_bubble_max_width(
-                                                    chat_content_w))
-                                                .max(24.0);
+                                            let bubble_w =
+                                                ai_bubble_text_width(
+                                                    longest,
+                                                    chat_content_w);
                                             // 预换行：长代码/链接等不可断
                                             // 长行也断在气泡宽内，不撑面板
                                             let wrapped =
@@ -5731,8 +5857,8 @@ impl eframe::App for App {
                                                     .rounding(14.0)
                                                     .inner_margin(
                                                         egui::Margin {
-                                                            left: 12.0,
-                                                            right: 12.0,
+                                                            left: AI_BUBBLE_PADDING_X / 2.0,
+                                                            right: AI_BUBBLE_PADDING_X / 2.0,
                                                             top: 9.0,
                                                             bottom: 9.0,
                                                         })
@@ -5740,9 +5866,12 @@ impl eframe::App for App {
                                                         ui.set_width(bubble_w);
                                                         ui.set_max_width(
                                                             bubble_w);
+                                                        // 字号钉 14px，
+                                                        // 与字宽估算同一把尺
                                                         ui.label(
                                                             egui::RichText::new(
                                                                 &wrapped)
+                                                            .size(14.0)
                                                             .color(
                                                                 if is_user {
                                                                     egui::Color32::WHITE
@@ -5754,7 +5883,7 @@ impl eframe::App for App {
                                             });
                                             ui.add_space(8.0);
                                         }
-                                        if self.ai_rx.is_some() {
+                                        if self.ai_rx.is_some() || self.ai_blocks_rx.is_some() {
                                             ui.with_layout(
                                                 egui::Layout::left_to_right(
                                                     egui::Align::TOP), |ui| {
@@ -5840,6 +5969,7 @@ impl eframe::App for App {
                                     ui.vertical(|ui| {
                                         ui.add_space(8.0);
                                         let can_send = self.ai_rx.is_none()
+                                            && self.ai_blocks_rx.is_none()
                                             && !self.ai_input.trim()
                                                 .is_empty();
                                         send_clicked = ai_send_button(
@@ -5847,6 +5977,7 @@ impl eframe::App for App {
                                     });
                                 });
                                 let can_send = self.ai_rx.is_none()
+                                    && self.ai_blocks_rx.is_none()
                                     && !self.ai_input.trim().is_empty();
                                 if can_send && (send_clicked || ctrl_enter) {
                                     let prompt =
@@ -5861,7 +5992,9 @@ impl eframe::App for App {
                 .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -18.0))
                 .show(ctx, |ui| {
                     if ai_assistant_launcher(ui, self.show_ai_assistant,
-                                             self.ai_rx.is_some(), en) {
+                                             self.ai_rx.is_some()
+                                                 || self.ai_blocks_rx.is_some(),
+                                             en) {
                         self.show_ai_assistant = !self.show_ai_assistant;
                     }
                 });
@@ -6086,28 +6219,31 @@ impl App {
         self.ai_blocks_msg = msg;
     }
 
-    /// AI 生成代码：输入框在模块面板「AI 助手配置」页签，描述需求
-    /// -> AI 生成受限 Python -> 写入代码反向输入框。
+    /// AI 生成代码：模块面板「AI 助手配置」与悬浮助手共用同一流程，
+    /// 描述需求 -> AI 生成 Python -> 写入代码反向输入框并弹出窗口。
     /// 默认关闭：未开启/未配置/空描述如实报错，不发请求。
-    pub(crate) fn start_ai_blocks_generation(&mut self, prompt: String) {
-        if self.ai_blocks_rx.is_some() { return; }
+    /// 返回是否已启动请求或已用缓存完成生成。
+    pub(crate) fn start_ai_blocks_generation(&mut self, prompt: String,
+                                              from_floating: bool) -> bool {
+        if self.ai_blocks_rx.is_some() { return false; }
+        self.ai_blocks_from_floating = from_floating;
         if !self.ai_settings.assistant_on {
             self.set_ai_blocks_error(
                 "错误：AI 助手未启动，请先在「AI 助手配置」页签启动。".into());
-            return;
+            return false;
         }
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() {
             self.set_ai_blocks_error(
                 "错误：先描述想要的程序，如「重复 5 次输出计数」".into());
-            return;
+            return false;
         }
         let (provider, model) = match self.ai_settings.active() {
             Ok(active) => active,
             Err(e) => {
                 self.set_ai_blocks_error(format!(
                     "错误：AI 模型未配置（{e}）。请先在模块面板「AI 助手配置」页签选服务商、拉取/手填模型、勾选启用并选默认模型。"));
-                return;
+                return false;
             }
         };
         // 省 token：默认生成新链不带现有代码；明确说修改/接着现有程序才带
@@ -6127,7 +6263,7 @@ impl App {
                 "本次用量：缓存命中，0 token（未发请求）".into();
             self.apply_ai_blocks_answer(&cached,
                 "（缓存复用，未发请求）");
-            return;
+            return true;
         }
         let messages = ai_blocks_messages(&prompt, &context);
         self.ai_blocks_input_tokens = estimate_messages_tokens(&messages);
@@ -6141,6 +6277,7 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(ai_chat(provider, model, messages, max_tokens));
         });
+        true
     }
     pub(crate) fn snapshot(&mut self) {
         self.undo_stack.push((self.canvas.clone(),

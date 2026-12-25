@@ -1271,8 +1271,254 @@ pub(crate) fn call_module(name: &str, args: Vec<(Option<String>, Value)>, vars: 
     if name == "object" && args.is_empty() {
         return Ok(Value::Object("object".into(), Vec::new()));
     }
+    // 内置函数当函数引用传参（map(str, xs)/filter(int, xs) 等）：
+    // 无同名用户模块时按内置语义求值，不报「模块 str 未定义」；
+    // 用户自己 def str(...) 时上面的模块查找优先，不被截胡
+    if !modules.contains_key(name) {
+        if let Some(r) = call_builtin_by_name(name, args.clone(), out) {
+            return r;
+        }
+    }
     call_module_inner(name, args, vars, out, modules, depth, None)
         .map(|(v, _)| v)
+}
+
+/// 按名字调用内置函数（函数引用场景：map/filter 的第一参数、
+/// 模块调用块填了 str/int 等）。非内置名返回 None 走模块查找报错；
+/// 语义与 py_convert/py_builtin 直接调用保持一致
+pub(crate) fn call_builtin_by_name(name: &str,
+        args: Vec<(Option<String>, Value)>, out: &mut Vec<String>)
+    -> Option<Result<Value, String>> {
+    if !matches!(name, "str" | "int" | "float" | "bool" | "list"
+            | "tuple" | "set" | "dict" | "chr" | "ord" | "bin" | "hex"
+            | "oct" | "type" | "repr" | "abs" | "len" | "round"
+            | "sorted" | "reversed" | "sum" | "min" | "max" | "any"
+            | "all" | "print") {
+        return None;
+    }
+    let mut positional: Vec<Value> = Vec::new();
+    let mut reverse = false;
+    let mut sep = " ".to_string();
+    for (k, v) in args {
+        match k.as_deref() {
+            None => positional.push(v),
+            Some("reverse") if name == "sorted" => reverse = py_truthy(&v),
+            Some("sep") if name == "print" => sep = v.display(),
+            Some(kw) => return Some(Err(format!(
+                "{name} 不支持关键字参数 {kw}"))),
+        }
+    }
+    let one = |positional: &Vec<Value>| -> Result<Value, String> {
+        match positional.len() {
+            0 => Ok(Value::None),
+            1 => Ok(positional[0].clone()),
+            n => Err(format!("{name} 只支持单参数，实际 {n} 个")),
+        }
+    };
+    let result = (|| -> Result<Value, String> {
+        match name {
+            "print" => {
+                out.push(positional.iter().map(|v| v.display())
+                    .collect::<Vec<_>>().join(&sep));
+                Ok(Value::None)
+            }
+            "min" | "max" => {
+                let items = if positional.len() == 1 {
+                    py_iter_items(positional[0].clone())?
+                } else if positional.is_empty() {
+                    return Err(format!("{name} 需要参数"));
+                } else {
+                    positional.clone()
+                };
+                let mut best: Option<Value> = None;
+                for it in items {
+                    best = Some(match best {
+                        None => it,
+                        Some(b) => {
+                            let less = match (it.as_num(), b.as_num()) {
+                                (Some(x), Some(y)) => x < y,
+                                _ => it.display() < b.display(),
+                            };
+                            if (name == "min") == less { it } else { b }
+                        }
+                    });
+                }
+                best.ok_or_else(|| "空序列没有最小/最大值".to_string())
+            }
+            "sum" => {
+                if positional.is_empty() || positional.len() > 2 {
+                    return Err("sum 需要 1~2 个参数".into());
+                }
+                let mut total = if positional.len() == 2 {
+                    positional[1].as_num()
+                        .ok_or("空值：sum 起点不是数值")?
+                } else { 0.0 };
+                for it in py_iter_items(positional[0].clone())? {
+                    total += it.as_num()
+                        .ok_or("空值：sum 元素不是数值")?;
+                }
+                Ok(Value::Num(total))
+            }
+            "round" => {
+                if positional.is_empty() || positional.len() > 2 {
+                    return Err("round 需要 1~2 个参数".into());
+                }
+                let n = positional[0].as_num()
+                    .ok_or("空值：round 操作数不是数值")?;
+                if positional.len() == 2 {
+                    let digits = positional[1].as_num()
+                        .ok_or("空值：round 位数不是数值")? as i32;
+                    let f = 10f64.powi(digits);
+                    Ok(Value::Num((n * f).round() / f))
+                } else {
+                    Ok(Value::Num(n.round()))
+                }
+            }
+            _ => {
+                let v = one(&positional)?;
+                match name {
+                    "str" => Ok(Value::Str(
+                        if positional.is_empty() { String::new() }
+                        else { v.display() })),
+                    "int" => match &v {
+                        Value::None if positional.is_empty() =>
+                            Ok(Value::Num(0.0)),
+                        Value::Str(t) => t.trim().parse::<f64>()
+                            .map(|n| Value::Num(n.trunc()))
+                            .map_err(|_| format!(
+                                "无法把文本「{t}」转成整数")),
+                        _ => v.as_num().map(|n| Value::Num(n.trunc()))
+                            .ok_or_else(|| "空值：int 操作数不是数值"
+                                .to_string()),
+                    },
+                    "float" => match &v {
+                        Value::None if positional.is_empty() =>
+                            Ok(Value::Num(0.0)),
+                        Value::Str(t) => t.trim().parse::<f64>()
+                            .map(Value::Num)
+                            .map_err(|_| format!(
+                                "无法把文本「{t}」转成小数")),
+                        _ => v.as_num().map(Value::Num)
+                            .ok_or_else(|| "空值：float 操作数不是数值"
+                                .to_string()),
+                    },
+                    "bool" => Ok(Value::Bool(
+                        !positional.is_empty() && py_truthy(&v))),
+                    "list" => Ok(Value::List(
+                        if positional.is_empty() { Vec::new() }
+                        else { py_iter_items(v)? })),
+                    "tuple" => Ok(Value::Tuple(
+                        if positional.is_empty() { Vec::new() }
+                        else { py_iter_items(v)? })),
+                    "set" => {
+                        let mut uniq: Vec<Value> = Vec::new();
+                        if !positional.is_empty() {
+                            for it in py_iter_items(v)? {
+                                if !uniq.contains(&it) { uniq.push(it); }
+                            }
+                        }
+                        Ok(Value::Set(uniq))
+                    }
+                    "dict" => match &v {
+                        Value::None if positional.is_empty() =>
+                            Ok(Value::Dict(Vec::new())),
+                        Value::Dict(pairs) =>
+                            Ok(Value::Dict(pairs.clone())),
+                        _ => {
+                            let mut pairs: Vec<(Value, Value)> =
+                                Vec::new();
+                            for item in py_iter_items(v.clone())? {
+                                let kv = py_iter_items(item)?;
+                                if kv.len() != 2 {
+                                    return Err(
+                                        "dict 键值对须为二元组".into());
+                                }
+                                pairs.push((kv[0].clone(),
+                                            kv[1].clone()));
+                            }
+                            Ok(Value::Dict(pairs))
+                        }
+                    },
+                    "chr" => {
+                        let n = v.as_num()
+                            .ok_or("空值：chr 操作数不是数值")? as u32;
+                        char::from_u32(n)
+                            .map(|c| Value::Str(c.to_string()))
+                            .ok_or_else(|| "chr 编码不合法".to_string())
+                    }
+                    "ord" => match &v {
+                        Value::Str(t) if t.chars().count() == 1 =>
+                            Ok(Value::Num(
+                                t.chars().next().unwrap() as u32 as f64)),
+                        _ => Err("ord 需要单个字符".into()),
+                    },
+                    "bin" | "hex" | "oct" => {
+                        let n = v.as_num()
+                            .ok_or("空值：进制转换操作数不是数值")? as i64;
+                        Ok(Value::Str(match name {
+                            "bin" => format!("{n:#b}"),
+                            "hex" => format!("{n:#x}"),
+                            _ => format!("{n:#o}"),
+                        }))
+                    }
+                    "type" => Ok(Value::Str(format!("<class '{}'>",
+                        match &v {
+                            Value::Num(n) if n.fract() == 0.0 => "int",
+                            Value::Num(_) => "float",
+                            Value::Bool(_) => "bool",
+                            Value::Str(_) => "str",
+                            Value::List(_) => "list",
+                            Value::Tuple(_) => "tuple",
+                            Value::Set(_) => "set",
+                            Value::Dict(_) => "dict",
+                            Value::Object(class, _) => class.as_str(),
+                            Value::None => "NoneType",
+                        }))),
+                    "repr" => Ok(Value::Str(match &v {
+                        Value::Str(t) => format!("'{t}'"),
+                        other => other.display(),
+                    })),
+                    "abs" => v.as_num().map(|n| Value::Num(n.abs()))
+                        .ok_or_else(|| "空值：abs 操作数不是数值"
+                            .to_string()),
+                    "len" => match &v {
+                        Value::Str(t) =>
+                            Ok(Value::Num(t.chars().count() as f64)),
+                        Value::List(items) | Value::Tuple(items)
+                        | Value::Set(items) =>
+                            Ok(Value::Num(items.len() as f64)),
+                        Value::Dict(pairs) =>
+                            Ok(Value::Num(pairs.len() as f64)),
+                        _ => Err("len 需要列表/文本/字典".into()),
+                    },
+                    "sorted" => {
+                        let mut items = py_iter_items(v)?;
+                        items.sort_by(|a, b| {
+                            match (a.as_num(), b.as_num()) {
+                                (Some(x), Some(y)) => x.partial_cmp(&y)
+                                    .unwrap_or(
+                                        std::cmp::Ordering::Equal),
+                                _ => a.display().cmp(&b.display()),
+                            }
+                        });
+                        if reverse { items.reverse(); }
+                        Ok(Value::List(items))
+                    }
+                    "reversed" => {
+                        let mut items = py_iter_items(v)?;
+                        items.reverse();
+                        Ok(Value::List(items))
+                    }
+                    "any" => Ok(Value::Bool(
+                        py_iter_items(v)?.iter().any(py_truthy))),
+                    "all" => Ok(Value::Bool(
+                        py_iter_items(v)?.iter().all(py_truthy))),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    })();
+    Some(result)
 }
 
 /// 内置异常类名（ValueError("x") 等可直接造异常对象）
@@ -2284,6 +2530,12 @@ impl Block {
                 };
                 let mut result = Vec::new();
                 for item in py_iter_items(iter)? {
+                    // filter(None, xs)：按真值过滤，不找名为 None 的模块
+                    if self.label == "filter"
+                        && self.value.trim() == "None" {
+                        if py_truthy(&item) { result.push(item); }
+                        continue;
+                    }
                     let v = call_module(self.value.trim(), vec![(None, item.clone())],
                                         vars, out, modules, depth)?;
                     if self.label == "filter" {
@@ -2565,7 +2817,30 @@ impl Block {
             "py_builtin" => {
                 let v = self.eval_operand(vars, out, modules, depth)?;
                 let items = py_iter_items(v)?;
-                match self.value.trim() {
+                // value 编码：名[:rev][:key=函数名]（sorted/min/max）
+                let raw = self.value.trim().to_string();
+                let mut parts = raw.split(':');
+                let base = parts.next().unwrap_or("").to_string();
+                let mut rev = false;
+                let mut key_fn: Option<String> = None;
+                for p in parts {
+                    if p == "rev" { rev = true; }
+                    else if let Some(k) = p.strip_prefix("key=") {
+                        key_fn = Some(k.to_string());
+                    }
+                }
+                // key 函数逐项求比较键（内置 str/len 或用户模块）
+                let mut keyed: Vec<(Value, Value)> = Vec::new();
+                for it in &items {
+                    let k = match &key_fn {
+                        Some(f) => call_module(f,
+                            vec![(None, it.clone())],
+                            vars, out, modules, depth)?,
+                        None => it.clone(),
+                    };
+                    keyed.push((k, it.clone()));
+                }
+                match base.as_str() {
                     "sum" => {
                         let mut total = if self.right_text.trim().is_empty() {
                             0.0
@@ -2581,33 +2856,37 @@ impl Block {
                         Ok(Value::Num(total))
                     }
                     "min" | "max" => {
-                        let mut best: Option<Value> = None;
-                        for it in &items {
+                        let mut best: Option<(Value, Value)> = None;
+                        for (k, it) in keyed {
                             best = Some(match best {
-                                None => it.clone(),
-                                Some(b) => {
-                                    let less = match (it.as_num(), b.as_num()) {
+                                None => (k, it),
+                                Some((bk, b)) => {
+                                    let less = match (k.as_num(),
+                                                      bk.as_num()) {
                                         (Some(x), Some(y)) => x < y,
-                                        _ => it.display() < b.display(),
+                                        _ => k.display() < bk.display(),
                                     };
-                                    if (self.value.trim() == "min") == less {
-                                        it.clone()
-                                    } else { b }
+                                    if (base == "min") == less {
+                                        (k, it)
+                                    } else { (bk, b) }
                                 }
                             });
                         }
-                        best.ok_or_else(||
+                        best.map(|(_, v)| v).ok_or_else(||
                             "空序列没有最小/最大值".to_string())
                     }
-                    "sorted" | "sorted:rev" => {
-                        let mut v = items;
-                        v.sort_by(|a, b| match (a.as_num(), b.as_num()) {
-                            (Some(x), Some(y)) => x.partial_cmp(&y)
-                                .unwrap_or(std::cmp::Ordering::Equal),
-                            _ => a.display().cmp(&b.display()),
+                    "sorted" => {
+                        let mut v = keyed;
+                        v.sort_by(|a, b| {
+                            match (a.0.as_num(), b.0.as_num()) {
+                                (Some(x), Some(y)) => x.partial_cmp(&y)
+                                    .unwrap_or(std::cmp::Ordering::Equal),
+                                _ => a.0.display().cmp(&b.0.display()),
+                            }
                         });
-                        if self.value.trim() == "sorted:rev" { v.reverse(); }
-                        Ok(Value::List(v))
+                        if rev { v.reverse(); }
+                        Ok(Value::List(
+                            v.into_iter().map(|(_, it)| it).collect()))
                     }
                     "reversed" => {
                         let mut v = items; v.reverse();

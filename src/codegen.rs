@@ -147,8 +147,22 @@ impl Block {
                             } else if v == "format" {
                                 format!("format({inner}, {})",
                                         self.right_text.trim())
-                            } else if v == "sorted:rev" {
-                                format!("sorted({inner}, reverse=True)")
+                            } else if v.contains(":rev")
+                                || v.contains(":key=") {
+                                // sorted/min/max 的 :rev / :key=函数名编码
+                                let mut seg = v.split(':');
+                                let base = seg.next().unwrap_or(v);
+                                let mut extra = String::new();
+                                for p in seg {
+                                    if p == "rev" {
+                                        extra.push_str(", reverse=True");
+                                    } else if let Some(k) =
+                                        p.strip_prefix("key=") {
+                                        extra.push_str(
+                                            &format!(", key={k}"));
+                                    }
+                                }
+                                format!("{base}({inner}{extra})")
                             } else if v == "json_dumps" {
                                 format!("json.dumps({inner})")
                             } else if v == "json_loads" {

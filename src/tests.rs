@@ -1479,27 +1479,24 @@
         assert!(match_faq("帮我查错，为什么报错").is_none());
         assert!(match_faq("帮我做一个循环程序").is_none());
         assert!(match_faq("今天天气怎么样").is_none());
-        // 悬浮助手按终端输出匹配 FAQ：空值报错对应空值条目
+        // 按终端输出匹配 FAQ：空值报错对应空值条目
         assert_eq!(match_faq_terminal("终端报错什么意思",
             &[OutputLine::new("错误：空值：输出框没有填".into())])
             .map(|f| f.title), Some("空值报错"));
         assert!(match_faq_terminal("什么是循环",
             &[OutputLine::new("错误：空值".into())]).is_none());
-        // 悬浮助手只做帮助：生成/代写类请求固定话术拦截，
-        // 问功能/故障/概念不误拦
+        // 悬浮生成类需求路由到与模块面板相同的代码生成流程；
+        // 问功能/故障/概念仍走普通对话
         for ask in ["帮我写一个循迹程序", "生成代码", "给我写个 PID 算法",
                     "做一个猜数字游戏", "把完整代码发我",
                     "write code for a robot"] {
-            assert!(is_code_generation_request(ask), "{ask}");
+            assert!(ai_prompt_wants_code_generation(ask), "{ask}");
         }
         for ask in ["AI 生成代码在哪", "生成代码怎么用",
                     "AI 生成代码解析失败怎么办", "什么是 PID",
                     "循环怎么写", "终端报错什么意思"] {
-            assert!(!is_code_generation_request(ask), "{ask}");
+            assert!(!ai_prompt_wants_code_generation(ask), "{ask}");
         }
-        assert!(AI_HELP_ONLY_REPLY.contains("只做帮助"));
-        assert!(AI_HELP_ONLY_REPLY.contains("AI 助手配置"));
-        assert!(AI_HELP_ONLY_REPLY.contains("AI 生成代码"));
         // token 估算与历史摘要
         assert!(estimate_tokens("你好世界") >= 4);
         assert!(estimate_tokens("hello world hello") < 6);
@@ -2355,6 +2352,19 @@
     }
 
     #[test]
+    fn ai_floating_assistant_restored_unrestricted() {
+        // 悬浮入口恢复：与模块面板共用启动开关，开启即显示；
+        // 默认仍关闭，开启后对话与代码生成功能一致、无生成拦截
+        assert!(!ai_floating_assistant_visible(false));
+        assert!(ai_floating_assistant_visible(true));
+        let mut settings = AiSettings::default();
+        assert!(!settings.assistant_on);
+        assert!(!ai_floating_assistant_visible(settings.assistant_on));
+        settings.assistant_on = true;
+        assert!(ai_floating_assistant_visible(settings.assistant_on));
+    }
+
+    #[test]
     fn ai_assistant_user_configured() {
         // AI 显示在模块面板、默认关闭、服务商齐全、无模型预置启用
         let mut settings = AiSettings::default();
@@ -2773,10 +2783,16 @@
         assert_eq!(shaft[1].x, c.x);
         assert!(head[1].y < head[0].y && head[1].y < head[2].y);
         assert_eq!(head[0].x + head[2].x, 2.0 * c.x);
-        // 气泡最宽 78%，小面板也有下限不挤成一条
+        // 气泡外宽最宽 78%（含左右内边距），小面板也有下限
         assert!((ai_bubble_max_width(362.0) - 282.36).abs() < 0.01);
         assert_eq!(ai_bubble_max_width(50.0), 80.0);
         assert_eq!(ai_bubble_max_width(-10.0), 80.0);
+        // 文字宽扣内边距：长消息外宽恒不超 78%，短消息收窄
+        let text_w = ai_bubble_text_width(1000.0, 362.0);
+        assert!(text_w + AI_BUBBLE_PADDING_X
+            <= ai_bubble_max_width(362.0) + 0.01);
+        assert_eq!(ai_bubble_text_width(100.0, 362.0), 100.0);
+        assert_eq!(ai_bubble_text_width(1.0, 362.0), 24.0);
     }
 
     #[test]
@@ -2825,6 +2841,32 @@
         assert_eq!(wrapped.replace('\n', " ").split_whitespace()
             .collect::<Vec<_>>(),
             sentence.split_whitespace().collect::<Vec<_>>());
+        // 长中文气泡排版：中文里空格稀疏，旧算法无条件退回
+        // 上一个空格断行，行长参差且标点落行首；现逐字断行
+        // 行长均匀、收尾标点不落行首、开括号不落行尾
+        let reply = "机器人沿黑线行驶时需要不断修正方向，并根据传感器读数调整左右电机速度。"
+            .repeat(3);
+        let longest = reply.chars().map(ai_char_width).sum::<f32>();
+        let bubble_w = ai_bubble_text_width(longest, 362.0);
+        let wrapped = ai_wrap_bubble_text(&reply, bubble_w);
+        assert_eq!(wrapped.replace('\n', ""), reply);
+        for line in wrapped.lines() {
+            let w: f32 = line.chars().map(ai_char_width).sum();
+            assert!(w <= bubble_w, "行宽 {w} 超气泡宽 {bubble_w}");
+            let first = line.chars().next().unwrap();
+            assert!(!matches!(first, '。' | '，' | '、' | '」'),
+                "收尾标点落行首：{line}");
+            let last = line.chars().last().unwrap();
+            assert!(!matches!(last, '「' | '（' | '“'),
+                "开括号落行尾：{line}");
+        }
+        // 除最后一行外每行都接近满宽，不再出现六成短行
+        let lines: Vec<&str> = wrapped.lines().collect();
+        for line in &lines[..lines.len() - 1] {
+            let w: f32 = line.chars().map(ai_char_width).sum();
+            assert!(w >= bubble_w * 0.85,
+                "行太短排版参差：{line}（{w}/{bubble_w}）");
+        }
     }
 
     #[test]
@@ -2864,4 +2906,38 @@
             .unwrap().as_num(), Some(255.0));
         assert_eq!(clamp_range_text((0, 255), "0xff"), "255");
         assert_eq!(clamp_range_text((0, 255), "0x1ff"), "255");
+    }
+
+    #[test]
+    fn builtin_function_reference_map_str() {
+        // map(str, xs) 输出内容此前报「模块 str 未定义」：
+        // 内置函数当函数引用传参须按内置语义求值
+        let (chain, _, _) = parse_python_to_blocks(
+            "nums = [1, 22, 333]\n\
+             print(' '.join(map(str, nums)))\n\
+             print(list(map(int, ['4', '5'])))\n\
+             print(list(filter(None, [0, 1, '', 'x'])))\n\
+             print(sorted(['bbb', 'a', 'cc'], key=len))\n\
+             print(max(['bbb', 'a'], key=len))\n\
+             print(sorted([10, 2, 30], key=str))\n").unwrap();
+        let mut out = Vec::new();
+        chain.run(&mut HashMap::new(), &mut out, &HashMap::new(),
+                  0, 0, 0);
+        assert_eq!(out, vec!["1 22 333".to_string(),
+                             "[4, 5]".to_string(),
+                             "[1, 'x']".to_string(),
+                             "['a', 'cc', 'bbb']".to_string(),
+                             "bbb".to_string(),
+                             "[10, 2, 30]".to_string()]);
+        assert!(chain.code(0).contains("key=len"),
+                "{}", chain.code(0));
+        // 用户自定同名函数优先于内置，不被 str 兜底截胡
+        let (chain, _, _) = parse_python_to_blocks(
+            "def str(x):\n    return 'U'\n\
+             print(list(map(str, [1, 2])))\n").unwrap();
+        let mut map = HashMap::new();
+        collect_modules(&chain, &mut map);
+        let mut out = Vec::new();
+        chain.run(&mut HashMap::new(), &mut out, &map, 0, 0, 0);
+        assert_eq!(out, vec!["['U', 'U']".to_string()]);
     }

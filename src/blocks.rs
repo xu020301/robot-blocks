@@ -3248,7 +3248,16 @@ impl Block {
             "module_call_expr" => format!("{} {}", tr("调用", "call"), self.var()),
             "list_slice" => format!("{}[{}]", tr("切片", "slice"), self.value),
             "enumerate" => tr("枚举", "enumerate").into(),
-            "py_convert" | "py_builtin" => self.value.clone(),
+            "py_convert" => self.value.clone(),
+            "py_builtin" => {
+                // value 编码 名[:rev][:key=函数名]，标签只显名与 key
+                let v = self.value.trim();
+                match v.split(':').find_map(|p| p.strip_prefix("key=")) {
+                    Some(k) => format!("{} key={k}",
+                        v.split(':').next().unwrap_or(v)),
+                    None => v.split(':').next().unwrap_or(v).to_string(),
+                }
+            }
             "py_method" => format!(".{}()", self.value),
             "hw_digital_read" => tr("引脚", "pin").into(),
             "hw_analog_read" => tr("模拟引脚", "analog pin").into(),

@@ -147,7 +147,7 @@ pub(crate) fn ai_blocks_messages(prompt: &str, context: &str)
 /// + 拉取/手填模型列表 + 勾选启用模型 + 选默认模型。
 /// AI 功能保留并显示在模块面板「AI 助手配置」页签，默认关闭不开启；
 /// 不预置启用任何模型，
-/// 未配置模型时只显示入口、不能对话。Key 只存本地 settings.json，
+/// 未配置模型时不能生成代码。Key 只存本地 settings.json，
 /// 界面密码框遮罩、不回显明文。
 #[derive(Clone)]
 pub(crate) struct AiProviderConfig {
@@ -165,7 +165,7 @@ pub(crate) const DEFAULT_SOUL: &str = include_str!("../SOUL.md");
 
 #[derive(Clone)]
 pub(crate) struct AiSettings {
-    pub(crate) assistant_on: bool, // 启动开关只在「AI 助手配置」页签，默认关闭；关时无悬浮助手
+    pub(crate) assistant_on: bool, // 启动开关只在「AI 助手配置」页签，默认关闭；悬浮助手与配置页共用此开关
     pub(crate) soul: String,
     pub(crate) selected_provider: String,
     pub(crate) providers: Vec<AiProviderConfig>,
@@ -313,7 +313,7 @@ pub(crate) const FAQ: &[Faq] = &[
         answer: "开发板在分类栏底部的模块面板里，应用面板式图标网格，点格子导入/停用；目前 OpenMV/K230/ESP32 等还是「未开通」，只能看不能装。独立模块把 GitHub 链接粘到面板顶部导入框即可导入（仓库根目录放 robotblocks-extension.json），也可以点应用面板末尾加号格选择本地 .json 模块文件导入，导入后功能列表新增分类，试运行是模拟值。" },
     Faq { title: "模块面板", core: &["模块面板", "扩展面板"],
         keys: &["打开", "在哪", "芯片"],
-        answer: "点分类栏最底部的芯片图标打开模块面板，里面有模块、AI 助手配置、代码反向生成三个页签，面板可以拖动和缩放。AI 助手默认关闭，启动开关只在「AI 助手配置」页签里，手动开启后右下角才出现圆形四角星悬浮入口；悬浮助手只做帮助（讲概念、看终端输出和报错、说软件怎么用），不生成代码，生成去「AI 助手配置」页签的「AI 生成代码」。" },
+        answer: "点分类栏最底部的芯片图标打开模块面板，里面有模块、AI 助手配置、代码反向生成三个页签，面板可以拖动和缩放。AI 助手默认关闭，启动开关只在「AI 助手配置」页签里；开启后右下角显示悬浮助手，悬浮与配置页共用模型和功能，可对话、查错和生成代码。" },
     Faq { title: "AI 模型配置", core: &["模型配置", "配置ai", "配置模型", "连通测试", "闪电", "api key", "apikey"],
         keys: &["ai", "模型", "连接", "测试"],
         answer: "模块面板「AI 助手配置」页签：选服务商→拉取模型列表（或手填）→勾选启用→选默认模型。模型行尾的小闪电可以单独测这个模型通不通，显示延迟或失败原因。助教推荐非推理的免费模型。" },
@@ -325,7 +325,7 @@ pub(crate) const FAQ: &[Faq] = &[
         answer: "SOUL 是 AI 助教的人格说明，默认收起，在模块面板「AI 助手配置」里点「查看 SOUL」展开后可以改、单独保存，也能打开/导出 SOUL.md 文件，改乱了可以重置为默认。" },
     Faq { title: "AI 生成代码", core: &["生成代码模式", "ai生成代码", "生成积木模式", "描述生成"],
         keys: &["ai", "生成", "程序"],
-        answer: "悬浮助手只做帮助，不生成代码。要生成，去模块面板「AI 助手配置」页签的「AI 生成代码」里描述需求；生成后会弹出代码反向生成窗口，检查后点「解析并生成积木」。" },
+        answer: "悬浮助手和模块面板「AI 助手配置」都能生成代码：直接描述想要的程序，生成后会弹出代码反向生成窗口，检查后点「解析并生成积木」。" },
     Faq { title: "代码反向生成", core: &["反向生成", "代码变积木", "粘贴代码"],
         keys: &["python", "解析"],
         answer: "右侧「查看代码」旁点「反向生成」（或模块面板「代码反向生成」页签）粘贴 Python 代码，点解析就生成积木链。代码框不固定，填满面板，滚动条吸附右侧边栏，长代码双向滚动、超长行不换行。支持基础语法（print/赋值/if/for/while/def 等）、三引号文档字符串、常见库 import（无操作/模拟），超出范围会报行号、整段不生成，改掉那行再试。" },
@@ -466,18 +466,13 @@ pub(crate) fn match_faq(prompt: &str) -> Option<&'static Faq> {
     faq_score_match(&q)
 }
 
-/// 悬浮助手固定话术：只做帮助，不生成代码/积木。
-/// 生成类请求本地直答这句（0 token、不发请求），
-/// 系统提示里也原样带上，漏检时模型只能照此回复。
-pub(crate) const AI_HELP_ONLY_REPLY: &str = "我这里只做帮助：讲概念、看终端输出和报错、说软件怎么用，不生成代码或积木。要生成，去模块面板「AI 助手配置」页签的「AI 生成代码」里描述需求，生成后会弹出代码反向生成窗口。";
-
-/// 是否在要求悬浮助手生成/代写代码、程序或积木。
-/// 只拦明确的产出请求；问功能在哪、为什么失败、概念怎么理解
-/// 属于帮助，照常走 FAQ/AI，不误拦。
-pub(crate) fn is_code_generation_request(prompt: &str) -> bool {
+/// 是否把悬浮输入路由到与模块面板相同的代码生成流程。
+/// 明确要求产出代码/程序/积木时直接生成并弹出反向窗口；
+/// 问功能在哪、为什么失败、概念怎么理解仍走普通对话。
+pub(crate) fn ai_prompt_wants_code_generation(prompt: &str) -> bool {
     let q = normalize_faq_text(prompt);
     if q.is_empty() { return false; }
-    // 问功能本身/故障/位置：是帮助问题，不是让它产出
+    // 问功能本身/故障/位置：走普通对话，不触发生成
     const ABOUT_FEATURE: &[&str] = &["生成代码在哪", "生成代码怎么用",
         "生成代码入口", "生成失败", "解析失败", "为什么不能生成",
         "生成不了", "生成不出来", "在哪生成", "哪里生成",
@@ -503,7 +498,7 @@ pub(crate) fn is_code_generation_request(prompt: &str) -> bool {
         && OBJECTS.iter().any(|o| q.contains(o))
 }
 
-/// 悬浮助手只识别终端输出：用户问输出/报错/结果时，
+/// 按终端输出匹配 FAQ：用户问输出/报错/结果时，
 /// 先拿最近终端输出去 FAQ 库里匹配对应条目（如空值/死循环），
 /// 命中本地直答；未命中才把终端输出（不带积木代码）发给 AI 得出结果。
 pub(crate) fn match_faq_terminal(prompt: &str, output: &[OutputLine])
@@ -1114,22 +1109,9 @@ impl App {
                 else { enabled.join("、") },
             selected)
     }
-    /// 悬浮助手专用上下文：只带最近终端输出，不带积木/代码/选中链。
-    pub(crate) fn ai_terminal_context(&self, reasoning: bool) -> String {
-        let (out_max, out_lines) =
-            if reasoning { (400, 8) } else { (1000, 12) };
-        let recent = self.output.iter().rev().take(out_lines)
-            .collect::<Vec<_>>().into_iter().rev()
-            .map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
-        if recent.is_empty() {
-            "终端输出：（暂无输出）".into()
-        } else {
-            format!("终端输出：\n{}", truncate_chars(&recent, out_max))
-        }
-    }
     /// AI 助手整体配置（模块面板「AI 助手配置」页签）：
     /// 服务商 / Base URL / API Key / 模型拉取与筛选 / 默认模型 /
-    /// 连通测试 / SOUL。悬浮助手只保留聊天框，不再放配置区。
+    /// 连通测试 / SOUL。悬浮助手与配置页共用同一模型和功能。
     pub(crate) fn ai_config_ui(&mut self, ui: &mut egui::Ui, width: f32) {
                                     ui.add_space(6.0);
                                     egui::Frame::none()
@@ -1146,13 +1128,13 @@ impl App {
                                         if let Err(e) =
                                                 self.ai_settings.validate() {
                                             ui.label(egui::RichText::new(
-                                                format!("还不能对话：{e}"))
+                                                format!("模型未就绪：{e}"))
                                                 .size(11.0)
                                                 .color(egui::Color32::from_rgb(
                                                     255, 149, 0)));
                                         } else {
                                             ui.label(egui::RichText::new(
-                                                "模型已就绪，可以开始对话。")
+                                                "模型已就绪。")
                                                 .size(11.0)
                                                 .color(egui::Color32::from_rgb(
                                                     52, 199, 89)));
@@ -1285,7 +1267,7 @@ impl App {
                                                         Ok(()) =>
                                                             "配置已保存到本地。".into(),
                                                         Err(e) => format!(
-                                                            "配置已保存到本地（还不能对话：{e}）"),
+                                                            "配置已保存到本地（模型未就绪：{e}）"),
                                                     };
                                             }
                                         });
@@ -1688,17 +1670,26 @@ impl App {
     pub(crate) fn send_ai_message(&mut self, prompt: String) {
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() { return; }
-        if !self.ai_settings.assistant_on {
-            // 启动开关关闭时悬浮助手不显示，正常到不了这里
+        if !ai_floating_assistant_visible(self.ai_settings.assistant_on) {
             return;
         }
-        // 悬浮助手只做帮助：生成/代写类请求固定话术直答，
-        // 不发请求、不生成代码，引导去配置页的代码生成
-        if is_code_generation_request(&prompt) {
-            self.ai_messages.push((true, prompt));
-            self.ai_messages.push((false, AI_HELP_ONLY_REPLY.into()));
-            self.ai_last_usage =
-                "本次用量：固定回复，0 token（未发请求）".into();
+        if self.ai_rx.is_some() || self.ai_blocks_rx.is_some() { return; }
+        // 与模块面板功能一致：生成类需求直接走同一代码生成流程，
+        // 生成后弹出代码反向生成窗口，不再拦截或引导去别处
+        if ai_prompt_wants_code_generation(&prompt) {
+            self.ai_messages.push((true, prompt.clone()));
+            if self.start_ai_blocks_generation(prompt, true) {
+                if self.ai_blocks_rx.is_some() {
+                    self.ai_messages.push((false,
+                        "正在生成代码…".into()));
+                }
+            } else {
+                self.ai_blocks_from_floating = false;
+                if !self.ai_blocks_msg.is_empty() {
+                    self.ai_messages.push((false,
+                        self.ai_blocks_msg.clone()));
+                }
+            }
             return;
         }
         // 常见问题先本地匹配：先按提问、再按终端输出匹配 FAQ 库，
@@ -1713,7 +1704,6 @@ impl App {
                 faq.title);
             return;
         }
-        if self.ai_rx.is_some() { return; }
         if let Err(e) = self.ai_settings.validate() {
             self.ai_config_msg = format!("AI 配置不完整：{e}");
             self.show_extension_manager = true;
@@ -1729,11 +1719,15 @@ impl App {
                 return;
             }
         };
-        // 悬浮助手只识别终端输出：上下文只带最近终端输出，
-        // 不带积木代码/选中链；生成代码只在「AI 助手配置」页签，悬浮只做帮助
+        // 与配置页一致的完整上下文分级：涉及当前程序/报错带代码、
+        // 选中积木与最近输出，概念问题带轻量信息，寒暄不带
         let reasoning = model_is_reasoning(&model);
         let level = classify_ai_context(&prompt, !self.canvas.is_empty());
-        let context = self.ai_terminal_context(reasoning);
+        let context = match level {
+            AiContextLevel::Full => self.ai_context(reasoning),
+            AiContextLevel::Light => self.ai_context_light(),
+            AiContextLevel::None => "（无程序上下文）".into(),
+        };
         // 缓存：相同问题 + 同模型 + 同上下文直接复用，0 token 不发请求
         let cache_key = ai_cache_key(&model, &prompt, &context);
         if let Some(cached) = self.ai_answer_cache.get(&cache_key).cloned() {
@@ -1766,7 +1760,7 @@ impl App {
             reasoning || level == AiContextLevel::None);
         let mut system = soul;
         system.push_str(&format!(
-            "\n\n你是悬浮帮助助手，只做帮助：讲概念、根据下面终端输出得出结果或对应常见问题、说软件怎么用。不生成或代写代码、程序、积木，不贴可直接照抄的完整代码；解释时只点名积木和一小步方向。用户要求生成/代写时，只原样回复这一句、不加别的内容：「{AI_HELP_ONLY_REPLY}」\n{context}"));
+            "\n\n你与模块面板「AI 助手配置」共用同一模型和功能：可以正常对话、解释、查错、生成或修改代码与积木。明确的生成需求由软件走代码生成流程并弹出代码反向生成窗口。\n{context}"));
         if !summary.is_empty() {
             system.push_str(&format!("\n\n更早对话摘要：{summary}"));
         }
@@ -1806,6 +1800,11 @@ impl App {
         // 入口同一窗口），状态同步到窗口里；关掉模块面板，
         // 不再切到模块面板里的代码反向页签绕一圈。
         self.code_reverse_msg = self.ai_blocks_msg.clone();
+        if self.ai_blocks_from_floating {
+            self.ai_messages.push((false, self.ai_blocks_msg.clone()));
+            self.ai_blocks_from_floating = false;
+        }
+        self.show_ai_assistant = false;
         self.show_extension_manager = false;
         self.ext_panel_just_opened = false;
         self.show_reverse_panel = true;
