@@ -1765,6 +1765,9 @@ pub(crate) struct App {
     pub(crate) show_serial_monitor: bool, // 串口监视窗口开关（可关，串口菜单可重开）
     pub(crate) serial_monitor_rect: Option<egui::Rect>,
     pub(crate) serial_monitor_just_opened: bool, // 打开当帧跳过点外关闭，防菜单点击同帧误关
+    // 上一帧有下拉弹窗开着：点选端口/波特率选项在窗口外，
+    // 不能误判成点外关闭监视窗口
+    pub(crate) serial_monitor_popup_open: bool,
     // 串口监视与模块面板同一套自管拖动/八向缩放（原生 Window 缩放
     // 与内容固定高脱节：放大日志区不长、滑动条不贴右缘）
     pub(crate) serial_monitor_pos: Option<egui::Pos2>,
@@ -1786,6 +1789,10 @@ pub(crate) struct App {
     // 选择器过滤缓存：(分类, 搜索词) 不变不重算
     pub(crate) board_picker_cache_key: Option<(Option<String>, String)>,
     pub(crate) board_picker_filtered: Vec<usize>,
+    // 选择器上一帧外框尺寸：内容高按它算（扣标题/搜索行），
+    // 不用 available_height 填满——填满会反撑窗口只能放大
+    // 缩不回去（同模块面板实测教训）
+    pub(crate) board_picker_size: egui::Vec2,
     pub(crate) download_reopen_serial: bool, // PlatformIO 下载结束需重开串口监视
     // 下载后重连串口重试队列：(波特率, 成功开 resync, 已重试次数, 下次时间)
     pub(crate) download_reopen: Option<(u32, bool, u8, f64)>,
@@ -1945,8 +1952,9 @@ impl Default for App {
                serial_skip_lf: false,
                serial_rx_resync: 0, serial_rx_ansi: 0,
                serial_send: String::new(), serial_msg: String::new(),
-               show_serial_monitor: true, serial_monitor_rect: None,
+               show_serial_monitor: false, serial_monitor_rect: None,
                serial_monitor_just_opened: false,
+               serial_monitor_popup_open: false,
                serial_monitor_pos: None, serial_monitor_drag: None,
                serial_monitor_size: egui::vec2(420.0, 380.0),
                serial_monitor_chrome: egui::vec2(16.0, 16.0),
@@ -1961,6 +1969,7 @@ impl Default for App {
                board_picker_category: None,
                board_picker_cache_key: None,
                board_picker_filtered: vec![],
+               board_picker_size: egui::vec2(780.0, 560.0),
                download_reopen_serial: false,
                download_reopen: None,
                auto_update: auto_update0,
@@ -2656,41 +2665,7 @@ impl eframe::App for App {
                             self.serial_disconnect("串口已断开".into());
                         }
                     } else if ui.button(if en { "Connect" } else { "连接" }).clicked() {
-                        if self.serial_selected.is_empty() {
-                            self.refresh_serial_ports();
-                        }
-                        if self.serial_selected.is_empty() {
-                            self.serial_msg = "无可用串口，先接设备再刷新".into();
-                        } else {
-                            // 监视连接不置位 DTR：置位会触发 ESP 板
-                            // 自动复位，启动阶段非监视波特率的字节
-                            // 变成一串乱码贴在正常日志前面。保持
-                            // 打开前状态，直接显示单片机当前输出；
-                            // 下载复用这条连接，仅无响应时才兜底
-                            // 置位 DTR（download.rs）。
-                            match serialport::new(&self.serial_selected, self.serial_baud)
-                                .timeout(std::time::Duration::from_millis(10))
-                                .preserve_dtr_on_open()
-                                .open() {
-                                Ok(conn) => {
-                                    self.serial_msg = format!(
-                                        "已连接 {} @ {}", self.serial_selected, self.serial_baud);
-                                    self.serial_connected_port =
-                                        self.serial_selected.clone();
-                                    self.serial_missing_checks = 0;
-                                    self.serial_last_check = now;
-                                    self.serial_partial.clear();
-                                    self.serial_rx_pending.clear();
-                                    self.serial_skip_lf = false;
-                                    self.serial_rx_resync = 2048;
-                                    self.serial_rx_ansi = 0;
-                                    self.serial_conn = Some(conn);
-                                    self.show_serial_monitor = true;
-                                    self.serial_monitor_just_opened = true;
-                                }
-                                Err(e) => self.serial_msg = format!("连接失败：{e}"),
-                            }
-                        }
+                        self.serial_connect(now);
                     }
                     if !self.serial_msg.is_empty() {
                         ui.label(&self.serial_msg);
@@ -2978,21 +2953,8 @@ impl eframe::App for App {
             }
             ui.separator();
             ui.label(if en { "Terminal" } else { "终端" });
-            // 终端快捷三项：串口列表（真枚举）/串口监视（开关窗口）/清屏
+            // 终端快捷两项：串口监视（开关窗口，内含端口选择/刷新/连接）/清屏
             ui.horizontal(|ui| {
-                if ui.button(if en { "Serial ports" } else { "串口列表" }).clicked() {
-                    self.refresh_serial_ports();
-                    if self.serial_ports.is_empty() {
-                        self.output.push(OutputLine::new(if en {
-                            "No serial device".to_string()
-                        } else { "未检测到串口设备".to_string() }));
-                    } else {
-                        let ports = self.serial_ports.join(", ");
-                        self.output.push(if en {
-                            format!("Serial ports: {ports}")
-                        } else { format!("串口列表：{ports}") }.into());
-                    }
-                }
                 if ui.button(if en { "Serial monitor" } else { "串口监视" }).clicked() {
                     (self.show_serial_monitor,
                      self.serial_monitor_just_opened) =
@@ -3291,8 +3253,12 @@ impl eframe::App for App {
         // 缩小内容溢出，ScrollArea 宽度随内容收缩、滑动条不贴右缘。
         // 现 fixed_size(实测 chrome 校准) 定外框，内容填满可用区，
         // 日志区吃剩余高度，滑动条常显并吸附右侧边栏。
-        if self.show_serial_monitor
-            && (self.serial_conn.is_some() || !self.serial_log.is_empty() || !self.serial_connected_port.is_empty()) {
+        // 打开即显示（未连接也能在窗口内选端口/刷新/连接）
+        if self.show_serial_monitor {
+            if self.serial_monitor_just_opened
+                && self.serial_conn.is_none() {
+                self.refresh_serial_ports();
+            }
             let screen = ctx.screen_rect();
             if self.serial_monitor_pos.is_none() {
                 self.serial_monitor_pos = Some(egui::pos2(
@@ -3386,14 +3352,69 @@ impl eframe::App for App {
                     avail.x.clamp(200.0, panel_size.x),
                     avail.y.clamp(160.0, panel_size.y)));
                 ui.set_max_width(avail.x.clamp(200.0, panel_size.x));
-                blank_rects.push(ui.label(format!("{} {} @ {}",
-                    if self.serial_conn.is_some() {
+                // 端口行：选端口/波特率、刷新、连接/断开都在
+                // 监视窗口内完成，不必回顶栏串口菜单；连接
+                // 期间端口与波特率锁定，防显示与实际不一致
+                let connected = self.serial_conn.is_some();
+                let port_row = ui.horizontal(|ui| {
+                    let port_text = if connected {
+                        self.serial_connected_port.clone()
+                    } else if self.serial_selected.is_empty() {
+                        if en { "No port".to_string() }
+                        else { "无端口".to_string() }
+                    } else { self.serial_selected.clone() };
+                    ui.add_enabled_ui(!connected, |ui| {
+                        egui::ComboBox::from_id_salt(
+                            "serial_monitor_port")
+                            .selected_text(port_text)
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                if self.serial_ports.is_empty() {
+                                    ui.label(if en {
+                                        "No serial device"
+                                    } else { "未检测到串口设备" });
+                                }
+                                for port in self.serial_ports.clone() {
+                                    ui.selectable_value(
+                                        &mut self.serial_selected,
+                                        port.clone(), &port);
+                                }
+                            });
+                        egui::ComboBox::from_id_salt(
+                            "serial_monitor_baud")
+                            .selected_text(
+                                self.serial_baud.to_string())
+                            .width(90.0)
+                            .show_ui(ui, |ui| {
+                                for baud in [9600u32, 57600,
+                                             115200, 230400,
+                                             460800, 921600] {
+                                    ui.selectable_value(
+                                        &mut self.serial_baud,
+                                        baud, baud.to_string());
+                                }
+                            });
+                    });
+                    if ui.button(if en { "Refresh" }
+                                 else { "刷新" }).clicked() {
+                        self.refresh_serial_ports();
+                    }
+                    if connected {
+                        if ui.button(if en { "Disconnect" }
+                                     else { "断开" }).clicked() {
+                            self.serial_disconnect(
+                                "串口已断开".into());
+                        }
+                    } else if ui.button(if en { "Connect" }
+                                        else { "连接" }).clicked() {
+                        self.serial_connect(now);
+                    }
+                    ui.label(if connected {
                         if en { "Connected" } else { "已连接" }
-                    } else if en { "Disconnected" } else { "已断开" },
-                    if self.serial_connected_port.is_empty() {
-                        &self.serial_selected
-                    } else { &self.serial_connected_port },
-                    self.serial_baud)).rect);
+                    } else if en { "Disconnected" }
+                    else { "已断开" });
+                });
+                blank_rects.push(port_row.response.rect);
                 if self.serial_conn.is_none() && !self.serial_msg.is_empty() {
                     blank_rects.push(ui.label(&self.serial_msg).rect);
                 }
@@ -3405,7 +3426,7 @@ impl eframe::App for App {
                 let mut serial_text =
                     serial_log_text(&self.serial_log, &self.serial_partial);
                 let log_w = ui.available_width();
-                let log_h = (ui.available_height() - 44.0).max(80.0);
+                let log_h = (ui.available_height() - 56.0).max(80.0);
                 let log_rows = ((log_h / 18.0).ceil() as usize).max(3);
                 egui::ScrollArea::vertical().id_salt("serial_log")
                     .auto_shrink([false, false])
@@ -3484,8 +3505,10 @@ impl eframe::App for App {
                 self.serial_monitor_just_opened = false;
             } else if !serial_open {
                 self.show_serial_monitor = false;
-            } else if ctx.input(|i| i.pointer.primary_clicked()) {
-                // 点窗口外关闭（按下也须在窗外，防窗内拖选文本拖出误关）
+            } else if ctx.input(|i| i.pointer.primary_clicked())
+                && !self.serial_monitor_popup_open {
+                // 点窗口外关闭（按下也须在窗外，防窗内拖选文本拖出误关；
+                // 上一帧下拉弹窗开着时是点选选项，不关）
                 let press_out = ctx.input(|i| i.pointer.press_origin())
                     .map(|p| !self.serial_monitor_rect
                         .map(|r| r.contains(p)).unwrap_or(false))
@@ -3498,6 +3521,8 @@ impl eframe::App for App {
                     self.show_serial_monitor = false;
                 }
             }
+            self.serial_monitor_popup_open =
+                ctx.memory(|m| m.any_popup_open());
             if !self.show_serial_monitor {
                 self.serial_monitor_drag = None;
                 self.serial_monitor_resize = None;
@@ -7218,19 +7243,24 @@ impl App {
         let mut category = self.board_picker_category.clone();
         let mut chosen: Option<DownloadTarget> = None;
         let mut open = true;
-        egui::Window::new(if en { "Boards" } else { "开发板" })
+        // 内容尺寸按上一帧外框算并留余量，内容最小尺寸恒
+        // 小于外框，拖角缩放双向都跟手；用 available 填满
+        // 会反撑（只能放大、缩不回去）
+        let win_size = self.board_picker_size;
+        let body_h = (win_size.y - 120.0).max(120.0);
+        let right_w = (win_size.x - 260.0).max(200.0);
+        let resp = egui::Window::new(if en { "Boards" } else { "开发板" })
             .id(egui::Id::new("board_picker"))
             .open(&mut open)
             .order(egui::Order::Foreground)
             .default_size([780.0, 560.0])
-            .min_size([560.0, 380.0])
+            .min_size([480.0, 320.0])
             .resizable(true).movable(true)
             .show(ctx, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut search)
                     .hint_text(if en { "Search" } else { "搜索" })
                     .desired_width(f32::INFINITY));
                 ui.separator();
-                let body_h = ui.available_height().max(120.0);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(200.0);
@@ -7276,10 +7306,12 @@ impl App {
                             .id_salt("board_picker_boards")
                             .auto_shrink([false, false])
                             .max_height(body_h)
+                            .max_width(right_w)
                             .show_rows(ui, row_h, filtered.len(),
                                        |ui, range| {
-                                ui.set_min_width(
-                                    ui.available_width());
+                                ui.set_max_width(right_w);
+                                ui.style_mut().wrap_mode = Some(
+                                    egui::TextWrapMode::Truncate);
                                 for &idx in &filtered[range] {
                                     let board = &pio_boards()[idx];
                                     let selected = current_id
@@ -7302,6 +7334,9 @@ impl App {
                     });
                 });
             });
+        if let Some(resp) = resp {
+            self.board_picker_size = resp.response.rect.size();
+        }
         self.board_picker_search = search;
         self.board_picker_category = category;
         if let Some(target) = chosen {

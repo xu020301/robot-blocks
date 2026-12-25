@@ -309,6 +309,43 @@ impl App {
             }
         }
     }
+    /// 连接已选端口（顶栏串口菜单与串口监视窗口共用）：
+    /// 没选端口先刷新枚举；连接成功打开监视窗口。
+    pub(crate) fn serial_connect(&mut self, now: f64) {
+        if self.serial_selected.is_empty() {
+            self.refresh_serial_ports();
+        }
+        if self.serial_selected.is_empty() {
+            self.serial_msg = "无可用串口，先接设备再刷新".into();
+            return;
+        }
+        // 监视连接不置位 DTR：置位会触发 ESP 板自动复位，
+        // 启动阶段非监视波特率的字节变成一串乱码贴在正常
+        // 日志前面。保持打开前状态，直接显示单片机当前
+        // 输出；下载复用这条连接，仅无响应时才兜底置位
+        // DTR（download.rs）。
+        match serialport::new(&self.serial_selected, self.serial_baud)
+            .timeout(std::time::Duration::from_millis(10))
+            .preserve_dtr_on_open()
+            .open() {
+            Ok(conn) => {
+                self.serial_msg = format!(
+                    "已连接 {} @ {}", self.serial_selected, self.serial_baud);
+                self.serial_connected_port = self.serial_selected.clone();
+                self.serial_missing_checks = 0;
+                self.serial_last_check = now;
+                self.serial_partial.clear();
+                self.serial_rx_pending.clear();
+                self.serial_skip_lf = false;
+                self.serial_rx_resync = 2048;
+                self.serial_rx_ansi = 0;
+                self.serial_conn = Some(conn);
+                self.show_serial_monitor = true;
+                self.serial_monitor_just_opened = true;
+            }
+            Err(e) => self.serial_msg = format!("连接失败：{e}"),
+        }
+    }
     pub(crate) fn refresh_serial_ports(&mut self) {
         match serialport::available_ports() {
             Ok(ports) => {
