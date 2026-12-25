@@ -554,7 +554,7 @@ pub(crate) fn generated_code_for(canvas: &[Block],
         code += "# 硬件通用接口 hw.*：占位接口，需由导入的开发板驱动提供映射后才能上真机\n\n";
     }
     // 停用扩展的残留积木：代码照常生成但加警告注释
-    let disabled_ext: Vec<String> = ext_kinds_in_canvas(&canvas)
+    let disabled_ext: Vec<String> = ext_kinds_in_canvas(canvas)
         .iter().filter_map(|k| ext_block_def(k))
         .filter(|d| !enabled_extensions.contains(&d.extension_id))
         .map(|d| extension_name(&d.extension_id)).collect();
@@ -566,7 +566,7 @@ pub(crate) fn generated_code_for(canvas: &[Block],
     }
     // 模块定义先生成，保证调用在定义之后；定义后面挂的语句链
     // 不随定义提升，按原顺序在主流程生成（与试运行一致）
-    for b in &canvas {
+    for b in canvas {
         if matches!(b.kind.as_str(), "module_def" | "class_def") {
             let mut def = b.clone();
             def.next = None;
@@ -575,7 +575,7 @@ pub(crate) fn generated_code_for(canvas: &[Block],
         }
     }
     let has_hat = canvas.iter().any(|b| b.is_hat());
-    for b in &canvas {
+    for b in canvas {
         if b.shape() != Shape::Expr && (!has_hat || b.is_hat()) {
             if matches!(b.kind.as_str(), "module_def" | "class_def") {
                 if let Some(next) = &b.next { code += &next.code(0); }
