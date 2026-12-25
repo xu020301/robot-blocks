@@ -283,8 +283,12 @@ pub(crate) fn platformio_ini(board: &PioBoardInfo,
                               lib_deps: &[String]) -> String {
     // espressif32 钉 6.5.0（Arduino core 2.0.x）：最新版
     // 工具链包约 900MB 且镜像下载反复中断，旧版包小很多；
-    // 生成代码用版本宏兼容 core 2.x/3.x
-    let platform = if board.platform == "espressif32" {
+    // 生成代码用版本宏兼容 core 2.x/3.x。C6/H2 等新芯片
+    // 在 6.5.0 不支持 arduino 框架（实测报错），走最新版
+    let mcu = board.mcu.to_uppercase();
+    let new_chip = mcu.contains("ESP32C6") || mcu.contains("ESP32H2")
+        || mcu.contains("ESP32C61") || mcu.contains("ESP32P4");
+    let platform = if board.platform == "espressif32" && !new_chip {
         "espressif32@6.5.0".to_string()
     } else {
         board.platform.clone()
@@ -547,7 +551,28 @@ fn run_streaming(mut cmd: Command, tx: &Sender<DownloadEvent>,
     drop(line_tx);
     let mut percent = start_percent;
     let mut tail: Vec<String> = Vec::new();
-    for bytes in line_rx {
+    let mut last_status = String::new();
+    let mut last_line_at = std::time::Instant::now();
+    loop {
+        // 心跳：长时间无输出时状态注释显示等待秒数，
+        // 不让界面看着像卡死（装包/解压常静默）
+        let bytes = match line_rx.recv_timeout(
+            std::time::Duration::from_secs(2)) {
+            Ok(bytes) => bytes,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let waited = last_line_at.elapsed().as_secs();
+                if waited >= 4 && !last_status.is_empty() {
+                    let _ = tx.send(DownloadEvent::Progress(
+                        percent,
+                        format!("{last_status}（等待 {waited} 秒）")));
+                }
+                continue;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break;
+            }
+        };
+        last_line_at = std::time::Instant::now();
         let line = decode_process_line(&bytes);
         let line = line.trim_end().to_string();
         if line.trim().is_empty() {
@@ -560,10 +585,9 @@ fn run_streaming(mut cmd: Command, tx: &Sender<DownloadEvent>,
         let is_separator = !trimmed.is_empty()
             && trimmed.chars().all(|c| c == '-' || c == '=');
         if !is_separator {
-            let status: String =
-                line.chars().take(120).collect();
-            let _ = tx.send(
-                DownloadEvent::Progress(percent, status));
+            last_status = line.chars().take(120).collect();
+            let _ = tx.send(DownloadEvent::Progress(
+                percent, last_status.clone()));
         }
         tail.push(line);
         if tail.len() > 30 {
