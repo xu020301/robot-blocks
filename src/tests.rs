@@ -3458,7 +3458,7 @@
     fn platformio_ini_boards() {
         assert_eq!(platformio_ini(
                 pio_board_by_id("esp32-s3-devkitc-1").unwrap(), &[]),
-            "[env:esp32-s3-devkitc-1]\nplatform = espressif32\nboard = esp32-s3-devkitc-1\nframework = arduino\nmonitor_speed = 115200\n");
+            "[env:esp32-s3-devkitc-1]\nplatform = espressif32@6.5.0\nboard = esp32-s3-devkitc-1\nframework = arduino\nmonitor_speed = 115200\n");
         assert_eq!(platformio_ini(pio_board_by_id("uno").unwrap(), &[]),
             "[env:uno]\nplatform = atmelavr\nboard = uno\nframework = arduino\nmonitor_speed = 115200\n");
         // 通用板子同样按目录生成
@@ -3789,6 +3789,26 @@
                 pio_board_by_id("uno").unwrap()).unwrap_err();
             assert!(err.contains("没有板载 RGB LED"), "{kind}: {err}");
         }
+        // ESP32 硬件 PWM：core 2.x/3.x 版本宏双分支
+        let canvas = vec![chain_blocks(vec![
+            Block::hw("hw_pwm_write", "引脚", [10, 132, 255],
+                      "21", "128"),
+            Block::hw("hw_pwm_frequency", "引脚", [10, 132, 255],
+                      "21", "1000"),
+        ])];
+        let prog = arduino_program_for(&canvas,
+            pio_board_by_id("esp32-s3-devkitc-1").unwrap()).unwrap();
+        assert!(prog.code.contains(
+            "#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)"),
+            "{}", prog.code);
+        assert!(prog.code.contains("analogWriteResolution(pin, 8)"),
+                "{}", prog.code);
+        assert!(prog.code.contains("ledcSetup("), "{}", prog.code);
+        assert!(prog.code.contains("ledcAttachPin("), "{}", prog.code);
+        assert!(prog.code.contains("ledcWrite("), "{}", prog.code);
+        assert!(prog.code.contains("rb_pwm_write(21,"), "{}", prog.code);
+        assert!(prog.code.contains("rb_pwm_frequency(21,"),
+                "{}", prog.code);
         // 参数超范围真报错
         let canvas = vec![led("ext_led_set_brightness",
                               "设置LED亮度 亮度", "300")];

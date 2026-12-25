@@ -151,6 +151,7 @@ struct ArduinoGen {
     use_irq: bool,
     use_led: bool,
     use_neopixel: bool,
+    use_pwm: bool,
     irq_isrs: Vec<(String, String)>,    // (引脚代码, ISR 名)
     serial_buses_used: Vec<i64>,
     serial_buses_init: Vec<i64>,
@@ -182,6 +183,7 @@ impl ArduinoGen {
             use_irq: false,
             use_led: false,
             use_neopixel: false,
+            use_pwm: false,
             irq_isrs: Vec::new(),
             serial_buses_used: Vec::new(),
             serial_buses_init: Vec::new(),
@@ -394,6 +396,26 @@ impl ArduinoGen {
 
     fn helpers_code(&self) -> String {
         let mut out = String::new();
+        if self.use_pwm {
+            // ESP32 PWM 双分支：平台钉 core 2.x（ledc 旧 API），
+            // 用户自装新版平台 core 3.x 走 analogWrite 新 API。
+            // 旧版通道池 8 个按引脚分配复用，避免冲突
+            out += "#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)\n";
+            out += "static void rb_pwm_write(int pin, int duty) { analogWriteResolution(pin, 8); analogWrite(pin, constrain(duty, 0, 255)); }\n";
+            out += "static void rb_pwm_frequency(int pin, uint32_t freq) { analogWriteFrequency(pin, freq); }\n";
+            out += "#else\n";
+            out += "static int rb_pwm_channels[64];\n";
+            out += "static int rb_pwm_next_channel = 0;\n";
+            out += "static bool rb_pwm_channels_ready = false;\n";
+            out += "static int rb_pwm_channel_for(int pin, uint32_t freq) {\n";
+            out += "  if (!rb_pwm_channels_ready) { for (int i = 0; i < 64; i++) rb_pwm_channels[i] = -1; rb_pwm_channels_ready = true; }\n";
+            out += "  if (pin < 0 || pin >= 64) return -1;\n";
+            out += "  if (rb_pwm_channels[pin] < 0) { rb_pwm_channels[pin] = rb_pwm_next_channel % 8; rb_pwm_next_channel++; ledcSetup(rb_pwm_channels[pin], freq, 8); ledcAttachPin(pin, rb_pwm_channels[pin]); }\n";
+            out += "  return rb_pwm_channels[pin];\n}\n";
+            out += "static void rb_pwm_write(int pin, int duty) { int ch = rb_pwm_channel_for(pin, 5000); if (ch >= 0) ledcWrite(ch, constrain(duty, 0, 255)); }\n";
+            out += "static void rb_pwm_frequency(int pin, uint32_t freq) { int ch = rb_pwm_channel_for(pin, freq); if (ch >= 0) { ledcSetup(ch, freq, 8); ledcAttachPin(pin, ch); } }\n";
+            out += "#endif\n\n";
+        }
         if self.use_irq {
             out += "#if defined(ESP32)\n#define RB_ISR_ATTR IRAM_ATTR\n#else\n#define RB_ISR_ATTR\n#endif\n";
             out += "static volatile bool rb_irq_flags[64] = {};\n";
@@ -1469,8 +1491,9 @@ impl ArduinoGen {
                 // 占空比 0-255 语义两块板一致：钳到范围，
                 // ESP32-S3 先把该引脚分辨率设为 8 位再写
                 if self.board.is_esp32() {
-                    format!("{pad}analogWriteResolution({pin}, 8);\n\
-                             {pad}analogWrite({pin}, constrain((int)({duty}), 0, 255));\n")
+                    self.use_pwm = true;
+                    line(format!(
+                        "rb_pwm_write({pin}, constrain((int)({duty}), 0, 255))"))
                 } else {
                     line(format!(
                         "analogWrite({pin}, constrain((int)({duty}), 0, 255))"))
@@ -1480,8 +1503,9 @@ impl ArduinoGen {
                 let pin = self.hw_arg_code(&args[0], block);
                 let freq = self.hw_arg_code(&args[1], block);
                 if self.board.supports_pwm_frequency() {
+                    self.use_pwm = true;
                     line(format!(
-                        "analogWriteFrequency({pin}, (uint32_t)({freq}))"))
+                        "rb_pwm_frequency({pin}, (uint32_t)({freq}))"))
                 } else {
                     self.err(block, format!(
                         "{} 不支持 PWM 频率设置（频率由定时器固定），请删除这块或换支持的开发板",
@@ -1896,7 +1920,8 @@ impl ArduinoGen {
                 if rgb {
                     format!("{pad}rb_led_strip.setBrightness((uint8_t)({v}));\n{pad}rb_led_show();\n")
                 } else if self.board.is_esp32() {
-                    format!("{pad}analogWriteResolution(LED_BUILTIN, 8);\n{pad}analogWrite(LED_BUILTIN, (int)({v}));\n")
+                    self.use_pwm = true;
+                    format!("{pad}rb_pwm_write(LED_BUILTIN, (int)({v}));\n")
                 } else {
                     format!("{pad}analogWrite(LED_BUILTIN, (int)({v}));\n")
                 }
@@ -1919,7 +1944,8 @@ impl ArduinoGen {
                 if rgb {
                     format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} <= 255; rb_i_{i} += 5) {{ rb_led_strip.setBrightness((uint8_t)rb_i_{i}); rb_led_show(); delay(max(1L, 51L - ({speed}) / 2)); }}\n{pad}for (int rb_i_{i} = 255; rb_i_{i} >= 0; rb_i_{i} -= 5) {{ rb_led_strip.setBrightness((uint8_t)rb_i_{i}); rb_led_show(); delay(max(1L, 51L - ({speed}) / 2)); }}\n")
                 } else if self.board.is_esp32() {
-                    format!("{pad}analogWriteResolution(LED_BUILTIN, 8);\n{pad}for (int rb_i_{i} = 0; rb_i_{i} <= 255; rb_i_{i} += 5) {{ analogWrite(LED_BUILTIN, rb_i_{i}); delay(max(1L, 51L - ({speed}) / 2)); }}\n{pad}for (int rb_i_{i} = 255; rb_i_{i} >= 0; rb_i_{i} -= 5) {{ analogWrite(LED_BUILTIN, rb_i_{i}); delay(max(1L, 51L - ({speed}) / 2)); }}\n")
+                    self.use_pwm = true;
+                    format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} <= 255; rb_i_{i} += 5) {{ rb_pwm_write(LED_BUILTIN, rb_i_{i}); delay(max(1L, 51L - ({speed}) / 2)); }}\n{pad}for (int rb_i_{i} = 255; rb_i_{i} >= 0; rb_i_{i} -= 5) {{ rb_pwm_write(LED_BUILTIN, rb_i_{i}); delay(max(1L, 51L - ({speed}) / 2)); }}\n")
                 } else {
                     format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} <= 255; rb_i_{i} += 5) {{ analogWrite(LED_BUILTIN, rb_i_{i}); delay(max(1L, 51L - ({speed}) / 2)); }}\n{pad}for (int rb_i_{i} = 255; rb_i_{i} >= 0; rb_i_{i} -= 5) {{ analogWrite(LED_BUILTIN, rb_i_{i}); delay(max(1L, 51L - ({speed}) / 2)); }}\n")
                 }

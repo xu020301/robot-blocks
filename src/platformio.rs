@@ -281,9 +281,17 @@ pub(crate) fn check_arduino_board(board: &PioBoardInfo)
 /// monitor_speed 与串口监视默认波特率一致
 pub(crate) fn platformio_ini(board: &PioBoardInfo,
                               lib_deps: &[String]) -> String {
+    // espressif32 钉 6.5.0（Arduino core 2.0.x）：最新版
+    // 工具链包约 900MB 且镜像下载反复中断，旧版包小很多；
+    // 生成代码用版本宏兼容 core 2.x/3.x
+    let platform = if board.platform == "espressif32" {
+        "espressif32@6.5.0".to_string()
+    } else {
+        board.platform.clone()
+    };
     let mut ini = format!(
         "[env:{}]\nplatform = {}\nboard = {}\nframework = arduino\nmonitor_speed = 115200\n",
-        board.env_name(), board.platform, board.id);
+        board.env_name(), platform, board.id);
     // lib_deps 只在真用到库时加（如 LED 颜色的 NeoPixel），
     // 普通下载不拉无关依赖
     if !lib_deps.is_empty() {
