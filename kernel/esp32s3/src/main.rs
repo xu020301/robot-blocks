@@ -108,11 +108,19 @@ impl Link {
         }
     }
 
-    /// 阻塞读一字节（帧头锁定通道后读帧体用）
-    fn read_byte(&mut self, chan: Chan) -> u8 {
+    /// 读一字节，2 秒超时返回 None（帧头锁定通道后读帧体
+    /// 用）：半帧/丢字节时回帧头搜索并恢复 READY 重发，
+    /// 旧实现死等，host 重发多少帧都无人处理
+    fn read_byte(&mut self, chan: Chan) -> Option<u8> {
+        let start = esp_hal::time::Instant::now();
         loop {
             if let Some(b) = self.try_read(chan) {
-                return b;
+                return Some(b);
+            }
+            if start.elapsed()
+                > esp_hal::time::Duration::from_secs(2)
+            {
+                return None;
             }
             core::hint::spin_loop();
         }
@@ -248,8 +256,17 @@ fn main() -> ! {
             }
         };
         let mut len_buf = [0u8; 4];
+        let mut frame_ok = true;
         for i in 0..4 {
-            len_buf[i] = link.read_byte(chan);
+            match link.read_byte(chan) {
+                Some(b) => len_buf[i] = b,
+                None => { frame_ok = false; break; }
+            }
+        }
+        if !frame_ok {
+            last_ready = esp_hal::time::Instant::now();
+            link.reply_both("RBK READY");
+            continue;
         }
         let len = u32::from_le_bytes(len_buf) as usize;
         if len == 0 || len > MAX_PAYLOAD {
@@ -257,7 +274,10 @@ fn main() -> ! {
             continue;
         }
         for i in 0..len + 2 {
-            let b = link.read_byte(chan);
+            let Some(b) = link.read_byte(chan) else {
+                frame_ok = false;
+                break;
+            };
             if i < len {
                 payload[i] = b;
             } else if i == len {
@@ -265,6 +285,11 @@ fn main() -> ! {
             } else {
                 len_buf[1] = b;
             }
+        }
+        if !frame_ok {
+            last_ready = esp_hal::time::Instant::now();
+            link.reply_both("RBK READY");
+            continue;
         }
         let crc = u16::from_le_bytes([len_buf[0], len_buf[1]]);
         if crc16(&payload[..len]) != crc {
