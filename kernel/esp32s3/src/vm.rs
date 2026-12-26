@@ -5,7 +5,7 @@
 
 use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
 use esp_hal::delay::Delay;
-use esp_hal::gpio::{AnyPin, DriveMode, Flex, InputConfig, Pull};
+use esp_hal::gpio::{AnyPin, DriveMode, Flex, InputConfig, OutputConfig, Pull};
 use esp_hal::ledc::channel::{self, ChannelIFace};
 use esp_hal::ledc::timer::{self, TimerIFace};
 use esp_hal::ledc::{LSGlobalClkSource, Ledc, LowSpeed};
@@ -162,18 +162,27 @@ impl Vm {
             (rgb[1] as u16 * scale / 255) as u8,
             (rgb[0] as u16 * scale / 255) as u8,
             (rgb[2] as u16 * scale / 255) as u8];
-        self.pin_write(pin, false)?;
-        self.delay.delay_micros(60);
+        // esp-hal Delay::delay_nanos 按微秒向上取整（400ns→1µs），
+        // 不能用于 WS2812 纳秒时序；改用 CPU 周期计数器
+        // （CpuClock::max = 240MHz，1 周期 ≈ 4.17ns）。
+        // 每 bit 周期 300（1.25µs）：0 码高 86（≈360ns），
+        // 1 码高 182（≈760ns），含边沿调用开销落在规格内。
+        let delay = self.delay;
+        let f = self.flex(pin)?;
+        f.apply_output_config(&OutputConfig::default());
+        f.set_low();
+        delay.delay_micros(300);
         for byte in bytes {
             for i in (0..8).rev() {
                 let bit = byte >> i & 1 == 1;
-                self.pin_write(pin, true)?;
-                self.delay.delay_nanos(if bit { 800 } else { 400 });
-                self.pin_write(pin, false)?;
-                self.delay.delay_nanos(if bit { 450 } else { 850 });
+                let start = ccount();
+                f.set_high();
+                wait_until(start.wrapping_add(if bit { 182 } else { 86 }));
+                f.set_low();
+                wait_until(start.wrapping_add(300));
             }
         }
-        self.delay.delay_micros(60);
+        delay.delay_micros(300);
         Ok(())
     }
     pub fn run(&mut self, payload: &[u8],
@@ -322,6 +331,18 @@ impl Vm {
             }
         }
         Ok(())
+    }
+}
+#[inline]
+fn ccount() -> u32 {
+    let x: u32;
+    unsafe { core::arch::asm!("rsr.ccount {0}", out(reg) x, options(nostack)) };
+    x
+}
+#[inline]
+fn wait_until(deadline: u32) {
+    while (ccount().wrapping_sub(deadline) as i32) < 0 {
+        core::hint::spin_loop();
     }
 }
 fn read_u16(code: &[u8], pc: &mut usize) -> Result<u16, &'static str> {
