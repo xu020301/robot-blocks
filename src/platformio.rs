@@ -99,16 +99,6 @@ impl PioBoardInfo {
     pub(crate) fn wire_bus_ok(&self, bus: i64) -> bool {
         bus == 0 || (bus == 1 && self.is_esp32())
     }
-    /// 板载 RGB LED（NeoPixel）引脚白名单：只收确认过的
-    /// 板子，其余不猜——颜色/彩虹/流水在无板载 RGB 的
-    /// 板子上具名报错，不生成假代码
-    pub(crate) fn onboard_rgb_led_pin(&self) -> Option<u8> {
-        match self.id.as_str() {
-            // ESP32-S3-DevKitC-1 板载 RGB LED 在 GPIO48
-            "esp32-s3-devkitc-1" => Some(48),
-            _ => None,
-        }
-    }
 }
 
 /// 内嵌板子目录，OnceLock 只解析一次

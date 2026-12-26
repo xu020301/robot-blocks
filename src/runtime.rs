@@ -4204,8 +4204,19 @@ impl Block {
                 // 扩展语句试运行为模拟执行：只校验参数真报错，不装样子输出动作
                 if self.has_param() {
                     let def = ext_block_def(&self.kind).unwrap();
+                    // LED 通用模块引脚真校验：非数字真报错
+                    if self.kind.starts_with("ext_led_")
+                        && self.led_pin().parse::<i64>().is_err() {
+                        out.push(format!(
+                            "错误：LED 引脚「{}」不是数字",
+                            self.led_pin()));
+                        return Flow::Normal;
+                    }
                     // 文本参数（显示文本/WiFi名称/消息）按文本校验，空值真报错
-                    let check = if self.kind == "ext_led_color"
+                    let check = if matches!(self.kind.as_str(),
+                        "ext_led_on" | "ext_led_off") {
+                        Ok(0.0)
+                    } else if self.kind == "ext_led_color"
                         && self.input.is_none() {
                         // 色值真解析，旧值/非法回退默认色不报错
                         let _ = parse_led_color(&self.value);

@@ -50,13 +50,17 @@ pub(crate) fn arduino_program_for(canvas: &[Block],
         out += "#include <Adafruit_NeoPixel.h>\n";
     }
     out += "\n";
-    if gen.use_neopixel {
-        let pin = board.onboard_rgb_led_pin().unwrap_or(48);
+    // LED 通用模块：按积木引脚各建一个 NeoPixel 对象，
+    // 不指向具体板子，任何板子都能下载
+    for pin in &gen.led_pins {
         out += &format!(
-            "static Adafruit_NeoPixel rb_led_strip(1, {pin}, NEO_GRB + NEO_KHZ800);\n");
-        out += "static uint8_t rb_led_r = 255, rb_led_g = 255, rb_led_b = 255;\n";
-        out += "static void rb_led_show() { rb_led_strip.setPixelColor(0, rb_led_strip.Color(rb_led_r, rb_led_g, rb_led_b)); rb_led_strip.show(); }\n\n";
+            "static Adafruit_NeoPixel rb_led_strip_{pin}(1, {pin}, NEO_GRB + NEO_KHZ800);\n");
+        out += &format!(
+            "static uint8_t rb_led_r_{pin} = 255, rb_led_g_{pin} = 255, rb_led_b_{pin} = 255;\n");
+        out += &format!(
+            "static void rb_led_show_{pin}() {{ rb_led_strip_{pin}.setPixelColor(0, rb_led_strip_{pin}.Color(rb_led_r_{pin}, rb_led_g_{pin}, rb_led_b_{pin})); rb_led_strip_{pin}.show(); }}\n");
     }
+    if !gen.led_pins.is_empty() { out += "\n"; }
     for (orig, mapped) in &gen.vars {
         if orig == mapped {
             out += &format!("double {mapped} = 0;\n");
@@ -75,15 +79,11 @@ pub(crate) fn arduino_program_for(canvas: &[Block],
     out += &functions;
     out += "void setup() {\n";
     out += "  Serial.begin(115200);\n";
-    if gen.use_led {
-        // 板载 LED 引脚模式只初始化一次
-        out += "  pinMode(LED_BUILTIN, OUTPUT);\n";
-    }
-    if gen.use_neopixel {
-        out += "  rb_led_strip.begin();\n";
-        out += "  rb_led_strip.setBrightness(255);\n";
-        out += "  rb_led_strip.clear();\n";
-        out += "  rb_led_strip.show();\n";
+    for pin in &gen.led_pins {
+        out += &format!("  rb_led_strip_{pin}.begin();\n");
+        out += &format!("  rb_led_strip_{pin}.setBrightness(255);\n");
+        out += &format!("  rb_led_strip_{pin}.clear();\n");
+        out += &format!("  rb_led_strip_{pin}.show();\n");
     }
     if gen.use_random {
         out += "  randomSeed(micros());\n";
@@ -149,8 +149,8 @@ struct ArduinoGen {
     use_spi_helpers: bool,
     use_timer: bool,
     use_irq: bool,
-    use_led: bool,
     use_neopixel: bool,
+    led_pins: Vec<String>,
     use_pwm: bool,
     irq_isrs: Vec<(String, String)>,    // (引脚代码, ISR 名)
     serial_buses_used: Vec<i64>,
@@ -181,8 +181,8 @@ impl ArduinoGen {
             use_spi_helpers: false,
             use_timer: false,
             use_irq: false,
-            use_led: false,
             use_neopixel: false,
+            led_pins: Vec::new(),
             use_pwm: false,
             irq_isrs: Vec::new(),
             serial_buses_used: Vec::new(),
@@ -1847,28 +1847,28 @@ impl ArduinoGen {
         out
     }
 
-    /// LED 模块积木 -> Arduino：普通板用板载 LED
-    /// （LED_BUILTIN 数字/PWM），有板载 RGB LED 的板子
-    /// （白名单）全部走 NeoPixel；颜色/彩虹/流水在无
-    /// 板载 RGB 的板子上具名报错，不生成假代码
+    /// LED 通用模块 -> Arduino：引脚来自积木参数（默认
+    /// 48），按引脚生成 NeoPixel 代码，任何板子都能下载，
+    /// 不查板载白名单
     fn gen_led_stmt(&mut self, block: &Block,
                     indent: usize) -> String {
         let pad = "  ".repeat(indent);
-        let rgb = self.board.onboard_rgb_led_pin().is_some();
         let kind = block.kind.as_str();
-        // 颜色类先查板子能力
-        if matches!(kind, "ext_led_color" | "ext_led_rainbow"
-                    | "ext_led_flow") && !rgb {
-            self.err(block, format!(
-                "{} 没有板载 RGB LED，颜色/彩虹/流水用不了；请改用硬件积木接外部灯带，或换带板载 RGB LED 的开发板",
-                self.board.name));
-            return String::new();
+        let pin_raw = block.led_pin();
+        let pin = match pin_raw.parse::<i64>() {
+            Ok(v) if (0..=255).contains(&v) => v.to_string(),
+            _ => {
+                self.err(block, format!(
+                    "LED 引脚「{pin_raw}」不合法，请填数字引脚"));
+                return String::new();
+            }
+        };
+        self.use_neopixel = true;
+        if !self.led_pins.contains(&pin) {
+            self.led_pins.push(pin.clone());
         }
-        if rgb {
-            self.use_neopixel = true;
-        } else {
-            self.use_led = true;
-        }
+        let strip = format!("rb_led_strip_{pin}");
+        let show = format!("rb_led_show_{pin}()");
         // 数值参数：字面量查范围，嵌入表达式生成时钳制
         let mut num_param = |gen: &mut Self, what: &str,
                              lo: i64, hi: i64| -> String {
@@ -1884,20 +1884,12 @@ impl ArduinoGen {
             format!("constrain((long)({e}), {lo}, {hi})")
         };
         match kind {
-            "ext_led_on" => {
-                if rgb {
-                    format!("{pad}rb_led_show();\n")
-                } else {
-                    format!("{pad}digitalWrite(LED_BUILTIN, HIGH);\n")
-                }
-            }
-            "ext_led_off" => {
-                if rgb {
-                    format!("{pad}rb_led_strip.clear();\n{pad}rb_led_strip.show();\n")
-                } else {
-                    format!("{pad}digitalWrite(LED_BUILTIN, LOW);\n")
-                }
-            }
+            "ext_led_on" => format!("{pad}{show};
+"),
+            "ext_led_off" => format!(
+                "{pad}{strip}.clear();
+{pad}{strip}.show();
+"),
             "ext_led_color" => {
                 if block.input.is_some() {
                     self.err(block,
@@ -1906,7 +1898,9 @@ impl ArduinoGen {
                 }
                 match parse_led_color_strict(block.value.trim()) {
                     Some([r, g, b]) => format!(
-                        "{pad}rb_led_r = {r}; rb_led_g = {g}; rb_led_b = {b};\n{pad}rb_led_show();\n"),
+                        "{pad}rb_led_r_{pin} = {r}; rb_led_g_{pin} = {g}; rb_led_b_{pin} = {b};
+{pad}{show};
+"),
                     None => {
                         self.err(block, format!(
                             "色值「{}」不合法，请用调色板选 #RRGGBB 颜色",
@@ -1917,51 +1911,38 @@ impl ArduinoGen {
             }
             "ext_led_set_brightness" => {
                 let v = num_param(self, "亮度", 0, 255);
-                if rgb {
-                    format!("{pad}rb_led_strip.setBrightness((uint8_t)({v}));\n{pad}rb_led_show();\n")
-                } else if self.board.is_esp32() {
-                    self.use_pwm = true;
-                    format!("{pad}rb_pwm_write(LED_BUILTIN, (int)({v}));\n")
-                } else {
-                    format!("{pad}analogWrite(LED_BUILTIN, (int)({v}));\n")
-                }
+                format!("{pad}{strip}.setBrightness((uint8_t)({v}));
+{pad}{show};
+")
             }
             "ext_led_blink" => {
                 let n = num_param(self, "闪烁次数", 1, 100);
                 self.repeat_counter += 1;
                 let i = self.repeat_counter;
-                if rgb {
-                    format!("{pad}for (long rb_i_{i} = 0; rb_i_{i} < {n}; rb_i_{i}++) {{ rb_led_show(); delay(300); rb_led_strip.clear(); rb_led_strip.show(); delay(300); }}\n")
-                } else {
-                    format!("{pad}for (long rb_i_{i} = 0; rb_i_{i} < {n}; rb_i_{i}++) {{ digitalWrite(LED_BUILTIN, HIGH); delay(300); digitalWrite(LED_BUILTIN, LOW); delay(300); }}\n")
-                }
+                format!("{pad}for (long rb_i_{i} = 0; rb_i_{i} < {n}; rb_i_{i}++) {{ {show}; delay(300); {strip}.clear(); {strip}.show(); delay(300); }}
+")
             }
             "ext_led_breathe" => {
                 let speed = num_param(self, "呼吸速度", 1, 100);
                 self.repeat_counter += 1;
                 let i = self.repeat_counter;
-                // 速度 1-100 映射每步延时 50ms -> 1ms
-                if rgb {
-                    format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} <= 255; rb_i_{i} += 5) {{ rb_led_strip.setBrightness((uint8_t)rb_i_{i}); rb_led_show(); delay(max(1L, 51L - ({speed}) / 2)); }}\n{pad}for (int rb_i_{i} = 255; rb_i_{i} >= 0; rb_i_{i} -= 5) {{ rb_led_strip.setBrightness((uint8_t)rb_i_{i}); rb_led_show(); delay(max(1L, 51L - ({speed}) / 2)); }}\n")
-                } else if self.board.is_esp32() {
-                    self.use_pwm = true;
-                    format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} <= 255; rb_i_{i} += 5) {{ rb_pwm_write(LED_BUILTIN, rb_i_{i}); delay(max(1L, 51L - ({speed}) / 2)); }}\n{pad}for (int rb_i_{i} = 255; rb_i_{i} >= 0; rb_i_{i} -= 5) {{ rb_pwm_write(LED_BUILTIN, rb_i_{i}); delay(max(1L, 51L - ({speed}) / 2)); }}\n")
-                } else {
-                    format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} <= 255; rb_i_{i} += 5) {{ analogWrite(LED_BUILTIN, rb_i_{i}); delay(max(1L, 51L - ({speed}) / 2)); }}\n{pad}for (int rb_i_{i} = 255; rb_i_{i} >= 0; rb_i_{i} -= 5) {{ analogWrite(LED_BUILTIN, rb_i_{i}); delay(max(1L, 51L - ({speed}) / 2)); }}\n")
-                }
+                format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} <= 255; rb_i_{i} += 5) {{ {strip}.setBrightness((uint8_t)rb_i_{i}); {show}; delay(max(1L, 51L - ({speed}) / 2)); }}
+{pad}for (int rb_i_{i} = 255; rb_i_{i} >= 0; rb_i_{i} -= 5) {{ {strip}.setBrightness((uint8_t)rb_i_{i}); {show}; delay(max(1L, 51L - ({speed}) / 2)); }}
+")
             }
             "ext_led_rainbow" => {
                 let speed = num_param(self, "彩虹速度", 1, 100);
                 self.repeat_counter += 1;
                 let i = self.repeat_counter;
-                format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} < 256; rb_i_{i}++) {{ rb_led_strip.setPixelColor(0, rb_led_strip.ColorHSV((uint16_t)(rb_i_{i} * 256))); rb_led_strip.show(); delay(max(1L, 51L - ({speed}) / 2)); }}\n")
+                format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} < 256; rb_i_{i}++) {{ {strip}.setPixelColor(0, {strip}.ColorHSV((uint16_t)(rb_i_{i} * 256))); {strip}.show(); delay(max(1L, 51L - ({speed}) / 2)); }}
+")
             }
             "ext_led_flow" => {
                 let speed = num_param(self, "流水速度", 1, 100);
                 self.repeat_counter += 1;
                 let i = self.repeat_counter;
-                // 单颗板载 RGB 流水：色相大步跳动逐段流动
-                format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} < 24; rb_i_{i}++) {{ rb_led_strip.setPixelColor(0, rb_led_strip.ColorHSV((uint16_t)(rb_i_{i} * 2730))); rb_led_strip.show(); delay(max(20L, 520L - ({speed}) * 5)); }}\n")
+                format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} < 24; rb_i_{i}++) {{ {strip}.setPixelColor(0, {strip}.ColorHSV((uint16_t)(rb_i_{i} * 2730))); {strip}.show(); delay(max(20L, 520L - ({speed}) * 5)); }}
+")
             }
             _ => {
                 self.unsupported(block);

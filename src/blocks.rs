@@ -497,23 +497,22 @@ pub(crate) fn builtin_extensions() -> Vec<Extension> {
                     "servo[0].angle()", 90.0),
             ]},
         ]},
-        // LED 模块只做灯本身的功能（颜色/亮度/效果），引脚级
-        // 开关与 PWM 走通用硬件分类，不重复；灯没有可读状态，
-        // 不设假传感块（当前亮度/已点亮读不到，已删）
+        // LED 是通用模块：积木自带引脚参数（默认 48 可改），
+        // 不指向具体板子；灯没有可读状态，不设假传感块
         Extension { id: "led".into(), name: "LED灯".into(),
             description: "RGB LED/灯带颜色、亮度与灯光效果".into(), category: "声光显示".into(), icon: "灯".into(), tags: "LED 灯 光 颜色 亮度 闪烁 呼吸 彩虹 流水 灯带".into(),
             available: true, colour: [255, 193, 7], sections: vec![
             ExtensionSection { title: "基础控制".into(), blocks: vec![
-                ExtensionBlock::stmt_no_param("ext_led_on", "点亮LED", "led.on()"),
-                ExtensionBlock::stmt_no_param("ext_led_off", "熄灭LED", "led.off()"),
-                ExtensionBlock::stmt_text("ext_led_color", "设置LED颜色 色值", "led.set_color({param})").with_default("#FF0000"),
-                ExtensionBlock::stmt("ext_led_set_brightness", "设置LED亮度 亮度", "led.set_brightness({param})").with_default("128"),
+                ExtensionBlock::stmt("ext_led_on", "点亮LED 引脚", "led.on({param})").with_default("48"),
+                ExtensionBlock::stmt("ext_led_off", "熄灭LED 引脚", "led.off({param})").with_default("48"),
+                ExtensionBlock::stmt_text("ext_led_color", "设置LED颜色 引脚 色值", "led.set_color({pin}, {param})").with_default("#FF0000"),
+                ExtensionBlock::stmt("ext_led_set_brightness", "设置LED亮度 引脚 亮度", "led.set_brightness({pin}, {param})").with_default("128"),
             ]},
             ExtensionSection { title: "灯光效果".into(), blocks: vec![
-                ExtensionBlock::stmt("ext_led_blink", "LED闪烁 次数", "led.blink({param})").with_default("3"),
-                ExtensionBlock::stmt("ext_led_breathe", "LED呼吸灯 速度", "led.breathe({param})").with_default("50"),
-                ExtensionBlock::stmt("ext_led_rainbow", "LED彩虹灯 速度", "led.rainbow({param})").with_default("50"),
-                ExtensionBlock::stmt("ext_led_flow", "LED流水灯 速度", "led.flow({param})").with_default("50"),
+                ExtensionBlock::stmt("ext_led_blink", "LED闪烁 引脚 次数", "led.blink({pin}, {param})").with_default("3"),
+                ExtensionBlock::stmt("ext_led_breathe", "LED呼吸灯 引脚 速度", "led.breathe({pin}, {param})").with_default("50"),
+                ExtensionBlock::stmt("ext_led_rainbow", "LED彩虹灯 引脚 速度", "led.rainbow({pin}, {param})").with_default("50"),
+                ExtensionBlock::stmt("ext_led_flow", "LED流水灯 引脚 速度", "led.flow({pin}, {param})").with_default("50"),
             ]},
         ]},
         Extension { id: "buzzer".into(), name: "蜂鸣器/音乐".into(),
@@ -3206,6 +3205,16 @@ impl Block {
             _ => self.cmp_op(),
         }
     }
+    /// LED 通用模块引脚：双槽块存 left_text，点亮/熄灭
+    /// 存 value；旧程序无引脚时默认 48，不崩
+    pub(crate) fn led_pin(&self) -> String {
+        let raw = if self.is_two_slot() {
+            self.left_text.trim()
+        } else {
+            self.value.trim()
+        };
+        if raw.is_empty() { "48".into() } else { raw.to_string() }
+    }
     pub(crate) fn has_param(&self) -> bool {
         if let Some(def) = ext_block_def(&self.kind) {
             return def.has_param;
@@ -3225,7 +3234,10 @@ impl Block {
             | "hw_pin_mode" | "hw_digital_write" | "hw_pwm_write"
             | "hw_pwm_frequency" | "hw_serial_init" | "hw_serial_write"
             | "hw_i2c_init" | "hw_i2c_write" | "hw_spi_init"
-            | "hw_spi_write" | "hw_interrupt_enable" | "hw_timer_start")
+            | "hw_spi_write" | "hw_interrupt_enable" | "hw_timer_start"
+            | "ext_led_color" | "ext_led_set_brightness"
+            | "ext_led_blink" | "ext_led_breathe"
+            | "ext_led_rainbow" | "ext_led_flow")
     }
     /// 单槽表达式（非/长度/绝对值/取整/调用表达式）
     pub(crate) fn is_unary_expr(&self) -> bool {
@@ -3372,6 +3384,12 @@ impl Block {
             "list_set" => if ui_en() { format!("set {}[{}] to", self.left_text, self.value) } else { format!("设 {}[{}] 为", self.left_text, self.value) },
             "py_unpack" => if ui_en() { format!("unpack {} to", self.left_text) } else { format!("解包 {} 为", self.left_text) },
             "list_method" => format!("{}.{}()", self.left_text, self.value),
+            "ext_led_color" => "设置LED颜色 引脚".into(),
+            "ext_led_set_brightness" => "设置LED亮度 引脚".into(),
+            "ext_led_blink" => "LED闪烁 引脚".into(),
+            "ext_led_breathe" => "LED呼吸灯 引脚".into(),
+            "ext_led_rainbow" => "LED彩虹灯 引脚".into(),
+            "ext_led_flow" => "LED流水灯 引脚".into(),
             "hw_pin" => tr("引脚", "pin").into(),
             "hw_pin_mode" => tr("将引脚", "set pin").into(),
             "hw_digital_write" | "hw_pwm_write" | "hw_pwm_frequency"
@@ -3502,6 +3520,11 @@ impl Block {
             "hw_spi_write" => tr("发送", "send"),
             "hw_interrupt_enable" => tr("中断触发", "interrupt on"),
             "hw_timer_start" => tr("周期", "period"),
+            "ext_led_color" => "色值",
+            "ext_led_set_brightness" => "亮度",
+            "ext_led_blink" => "次数",
+            "ext_led_breathe" | "ext_led_rainbow"
+            | "ext_led_flow" => "速度",
             _ => tr("添加", "add"),
         }
     }
@@ -3898,8 +3921,15 @@ impl Extension {
         Category { name: self.name.clone(), colour: self.colour,
             sections: self.sections.iter().map(|sec| Section {
                 title: sec.title.clone(),
-                blocks: sec.blocks.iter().map(|b| Block::new(
-                    &b.kind, &b.label, self.colour, &b.default_value)).collect(),
+                blocks: sec.blocks.iter().map(|b| {
+                    let mut blk = Block::new(
+                        &b.kind, &b.label, self.colour, &b.default_value);
+                    if b.kind.starts_with("ext_led_")
+                        && blk.is_two_slot() {
+                        blk.left_text = "48".into();
+                    }
+                    blk
+                }).collect(),
             }).collect() }
     }
 }

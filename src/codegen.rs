@@ -96,7 +96,8 @@ impl Block {
         if let Some(code) = self.hw_code() { return code; }
         if let Some(def) = ext_block_def(&self.kind) {
             let v = self.value.trim();
-            return def.code.replace("{param}",
+            return def.code.replace("{pin}", &self.led_pin())
+                .replace("{param}",
                 if v.is_empty() { "None" } else { v });
         }
         match self.kind.as_str() {
@@ -495,12 +496,16 @@ impl Block {
                     _ if ext_block_def(&self.kind).is_some() => {
                         let def = ext_block_def(&self.kind).unwrap();
                         // 文本参数手填时自动加引号；嵌入表达式/已带引号不重复
-                        let arg = if def.param_text && self.input.is_none()
+                        let arg = if matches!(self.kind.as_str(),
+                            "ext_led_on" | "ext_led_off")
+                            && p == "None" {
+                            self.led_pin()
+                        } else if def.param_text && self.input.is_none()
                             && p != "None" && !p.starts_with('"')
                             && !p.starts_with('\'') {
                             format!("\"{}\"", p.replace('"', "\\\""))
                         } else { p.clone() };
-                        def.code.replace("{param}", &arg)
+                        def.code.replace("{pin}", &self.led_pin()).replace("{param}", &arg)
                     }
                     _ => format!("# {}", self.label),
                 };

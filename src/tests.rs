@@ -3737,8 +3737,18 @@
                                &def.default_value);
             assert_eq!(b.slot_range(EditField::Value), range, "{kind}");
         }
-        assert!(!ext_block_def("ext_led_on").unwrap().has_param);
-        assert!(!ext_block_def("ext_led_off").unwrap().has_param);
+        // 通用模块：全部带引脚参数，默认 48
+        for kind in ["ext_led_on", "ext_led_off"] {
+            let def = ext_block_def(kind).unwrap();
+            assert!(def.has_param, "{kind}");
+            assert_eq!(def.default_value, "48", "{kind}");
+        }
+        // 双槽块引脚默认 48，旧程序无引脚回退 48
+        let cat = led.to_category();
+        let color = &cat.sections[0].blocks[2];
+        assert_eq!(color.left_text, "48");
+        let old = Block::new("ext_led_color", "设置LED颜色", [0,0,0], "#FF0000");
+        assert_eq!(old.led_pin(), "48");
     }
 
     #[test]
@@ -3753,11 +3763,11 @@
         let prog = arduino_program_for(&canvas,
             pio_board_by_id("esp32-s3-devkitc-1").unwrap()).unwrap();
         assert!(prog.code.contains(
-            "Adafruit_NeoPixel rb_led_strip(1, 48,"), "{}", prog.code);
-        assert!(prog.code.contains("rb_led_strip.begin();"),
+            "Adafruit_NeoPixel rb_led_strip_48(1, 48,"), "{}", prog.code);
+        assert!(prog.code.contains("rb_led_strip_48.begin();"),
                 "{}", prog.code);
-        assert!(prog.code.contains("rb_led_show();"), "{}", prog.code);
-        assert!(prog.code.contains("rb_led_strip.clear();"),
+        assert!(prog.code.contains("rb_led_show_48();"), "{}", prog.code);
+        assert!(prog.code.contains("rb_led_strip_48.clear();"),
                 "{}", prog.code);
         assert_eq!(prog.lib_deps,
                    vec!["adafruit/Adafruit NeoPixel".to_string()]);
@@ -3767,39 +3777,31 @@
         let prog = arduino_program_for(&canvas,
             pio_board_by_id("esp32-s3-devkitc-1").unwrap()).unwrap();
         assert!(prog.code.contains(
-            "rb_led_r = 0; rb_led_g = 255; rb_led_b = 128;"),
+            "rb_led_r_48 = 0; rb_led_g_48 = 255; rb_led_b_48 = 128;"),
             "{}", prog.code);
         assert_eq!(prog.lib_deps.len(), 1);
-        // Uno：点亮/熄灭/亮度/闪烁/呼吸走 LED_BUILTIN，无 lib_deps
+        // Uno 同样按引脚走 NeoPixel，任何板子都能下载
+        let mut bright = led("ext_led_set_brightness",
+                             "设置LED亮度 引脚 亮度", "128");
+        bright.left_text = "6".into();
         let canvas = vec![chain_blocks(vec![
-            led("ext_led_on", "点亮LED", ""),
-            led("ext_led_set_brightness", "设置LED亮度 亮度", "128"),
-            led("ext_led_blink", "LED闪烁 次数", "3"),
-            led("ext_led_breathe", "LED呼吸灯 速度", "50"),
-            led("ext_led_off", "熄灭LED", ""),
+            led("ext_led_on", "点亮LED 引脚", "6"),
+            bright,
+            led("ext_led_off", "熄灭LED 引脚", "6"),
         ])];
         let prog = arduino_program_for(&canvas,
             pio_board_by_id("uno").unwrap()).unwrap();
-        assert!(prog.code.contains("pinMode(LED_BUILTIN, OUTPUT);"),
-                "{}", prog.code);
-        assert_eq!(prog.code.matches("pinMode(LED_BUILTIN").count(), 1);
         assert!(prog.code.contains(
-            "digitalWrite(LED_BUILTIN, HIGH);"), "{}", prog.code);
-        assert!(prog.code.contains(
-            "digitalWrite(LED_BUILTIN, LOW);"), "{}", prog.code);
-        assert!(prog.code.contains(
-            "analogWrite(LED_BUILTIN, (int)(constrain((long)(128), 0, 255)));"),
-            "{}", prog.code);
-        assert!(prog.code.contains("delay(300)"), "{}", prog.code);
-        assert!(prog.lib_deps.is_empty());
-        // Uno 颜色/彩虹/流水具名错误
-        for kind in ["ext_led_color", "ext_led_rainbow",
-                     "ext_led_flow"] {
-            let canvas = vec![led(kind, "LED", "#FF0000")];
-            let err = arduino_code_for(&canvas,
-                pio_board_by_id("uno").unwrap()).unwrap_err();
-            assert!(err.contains("没有板载 RGB LED"), "{kind}: {err}");
-        }
+            "Adafruit_NeoPixel rb_led_strip_6(1, 6,"), "{}", prog.code);
+        assert!(prog.code.contains("rb_led_show_6();"), "{}", prog.code);
+        assert_eq!(prog.lib_deps.len(), 1);
+        // C6 颜色块不再报没有板载 RGB
+        let mut color = led("ext_led_color",
+                            "设置LED颜色 引脚 色值", "#FF0000");
+        color.left_text = "8".into();
+        let prog = arduino_program_for(&vec![color],
+            pio_board_by_id("esp32-c6-devkitc-1").unwrap()).unwrap();
+        assert!(prog.code.contains("rb_led_strip_8(1, 8,"), "{}", prog.code);
         // ESP32 硬件 PWM：core 2.x/3.x 版本宏双分支
         let canvas = vec![chain_blocks(vec![
             Block::hw("hw_pwm_write", "引脚", [10, 132, 255],
