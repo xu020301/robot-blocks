@@ -11,7 +11,9 @@ mod vm;
 
 use esp_hal::clock::CpuClock;
 use esp_hal::main;
-use esp_hal::usb_serial_jtag::{UsbSerialJtag, UsbSerialJtagTx};
+use esp_hal::usb::usb_serial_jtag::{
+    Config as UsbConfig, UsbSerialJtag, UsbSerialJtagRx, UsbSerialJtagTx,
+};
 use esp_hal::Blocking;
 
 
@@ -39,10 +41,29 @@ fn crc16(data: &[u8]) -> u16 {
     crc
 }
 
+pub fn write_all(tx: &mut UsbSerialJtagTx<'static, Blocking>, mut data: &[u8]) {
+    while !data.is_empty() {
+        match tx.write(data) {
+            Ok(n) if n > 0 => data = &data[n..],
+            _ => core::hint::spin_loop(),
+        }
+    }
+}
+
 fn reply(tx: &mut UsbSerialJtagTx<'static, Blocking>, line: &str) {
-    let _ = tx.write_bytes(line.as_bytes());
-    let _ = tx.write_bytes(b"\n");
-    let _ = tx.flush_tx();
+    write_all(tx, line.as_bytes());
+    write_all(tx, b"\n");
+    let _ = tx.flush();
+}
+
+fn read_byte(rx: &mut UsbSerialJtagRx<'static, Blocking>) -> u8 {
+    let mut buf = [0u8; 1];
+    loop {
+        match rx.read(&mut buf) {
+            Ok(1) => return buf[0],
+            _ => core::hint::spin_loop(),
+        }
+    }
 }
 
 #[main]
@@ -50,7 +71,13 @@ fn main() -> ! {
     let config = esp_hal::Config::default()
         .with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
-    let usb = UsbSerialJtag::new(peripherals.USB_DEVICE);
+    let usb = UsbSerialJtag::new(
+        peripherals.USB_DEVICE,
+        peripherals.GPIO20,
+        peripherals.GPIO19,
+        UsbConfig::default(),
+    )
+    .expect("USB Serial/JTAG 引脚错误");
     let (mut rx, mut tx) = usb.split();
     // VM 需要 LEDC/ADC1，USB 已拆走，余下外设整体传入
     let rest = unsafe { esp_hal::peripherals::Peripherals::steal() };
@@ -60,12 +87,7 @@ fn main() -> ! {
     loop {
         let mut matched = 0usize;
         while matched < 4 {
-            let b = loop {
-                match rx.read_byte() {
-                    Ok(b) => break b,
-                    Err(_) => core::hint::spin_loop(),
-                }
-            };
+            let b = read_byte(&mut rx);
             if b == b"RBK1"[matched] {
                 matched += 1;
             } else {
@@ -74,12 +96,7 @@ fn main() -> ! {
         }
         let mut len_buf = [0u8; 4];
         for i in 0..4 {
-            len_buf[i] = loop {
-                match rx.read_byte() {
-                    Ok(b) => break b,
-                    Err(_) => core::hint::spin_loop(),
-                }
-            };
+            len_buf[i] = read_byte(&mut rx);
         }
         let len = u32::from_le_bytes(len_buf) as usize;
         if len == 0 || len > MAX_PAYLOAD {
@@ -87,12 +104,7 @@ fn main() -> ! {
             continue;
         }
         for i in 0..len + 2 {
-            let b = loop {
-                match rx.read_byte() {
-                    Ok(b) => break b,
-                    Err(_) => core::hint::spin_loop(),
-                }
-            };
+            let b = read_byte(&mut rx);
             if i < len {
                 payload[i] = b;
             } else if i == len {
@@ -110,7 +122,7 @@ fn main() -> ! {
         match vm.run(&payload[..len], &mut tx) {
             Ok(()) => reply(&mut tx, "RBK DONE"),
             Err(e) => {
-                let _ = tx.write_bytes(b"RBK ERR ");
+                write_all(&mut tx, b"RBK ERR ");
                 reply(&mut tx, e);
             }
         }

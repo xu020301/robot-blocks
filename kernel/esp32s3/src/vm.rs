@@ -5,13 +5,13 @@
 
 use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
 use esp_hal::delay::Delay;
-use esp_hal::gpio::{AnyPin, DriveMode, Flex, Pull};
+use esp_hal::gpio::{AnyPin, DriveMode, Flex, InputConfig, Pull};
 use esp_hal::ledc::channel::{self, ChannelIFace};
 use esp_hal::ledc::timer::{self, TimerIFace};
 use esp_hal::ledc::{LSGlobalClkSource, Ledc, LowSpeed};
 use esp_hal::rng::Rng;
 use esp_hal::time::{Instant, Rate};
-use esp_hal::usb_serial_jtag::UsbSerialJtagTx;
+use esp_hal::usb::usb_serial_jtag::UsbSerialJtagTx;
 use esp_hal::Blocking;
 
 mod op {
@@ -40,7 +40,6 @@ mod op {
 pub struct Vm {
     pins: [Option<Flex<'static>>; 49],
     ledc_timer: timer::Timer<'static, LowSpeed>,
-    ledc_channel: Option<channel::Channel<'static, LowSpeed>>,
     adc1: Option<esp_hal::peripherals::ADC1<'static>>,
     delay: Delay,
     rng: Rng,
@@ -62,7 +61,6 @@ impl Vm {
         Self {
             pins: [const { None }; 49],
             ledc_timer,
-            ledc_channel: None,
             adc1: Some(p.ADC1),
             delay: Delay::new(),
             rng: Rng::new(),
@@ -84,11 +82,11 @@ impl Vm {
         match mode {
             1 => { f.set_input_enable(false); f.set_output_enable(true); }
             2 => { f.set_output_enable(false); f.set_input_enable(true);
-                   f.set_pull(Pull::Up); }
+                   f.apply_input_config(&InputConfig::default().with_pull(Pull::Up)); }
             3 => { f.set_output_enable(false); f.set_input_enable(true);
-                   f.set_pull(Pull::Down); }
+                   f.apply_input_config(&InputConfig::default().with_pull(Pull::Down)); }
             _ => { f.set_output_enable(false); f.set_input_enable(true);
-                   f.set_pull(Pull::None); }
+                   f.apply_input_config(&InputConfig::default().with_pull(Pull::None)); }
         }
         Ok(())
     }
@@ -107,12 +105,13 @@ impl Vm {
         macro_rules! read_pin {
             ($gpio:expr) => {{
                 let mut p = config.enable_pin($gpio, Attenuation::_11dB);
-                let mut adc = Adc::new(adc1, config);
-                let v = adc.read_blocking(&mut p);
+                let v = Adc::new(adc1, config)
+                    .and_then(|mut adc| adc.read_blocking(&mut p))
+                    .map_err(|_| "ADC 读取失败");
                 self.adc1 = Some(unsafe {
                     esp_hal::peripherals::ADC1::steal()
                 });
-                return Ok(v);
+                return v;
             }};
         }
         unsafe {
@@ -138,7 +137,7 @@ impl Vm {
         // SAFETY: 引脚已从 Flex 缓存移除，LEDC 独占
         let any = unsafe { AnyPin::steal(pin) };
         let ledc = unsafe { esp_hal::peripherals::LEDC::steal() };
-        let mut ledc = Ledc::new(ledc);
+        let ledc = Ledc::new(ledc);
         let mut ch = ledc.channel(channel::Number::Channel0, any);
         core::mem::forget(ledc);
         ch.configure(channel::config::Config {
@@ -146,7 +145,9 @@ impl Vm {
             duty_pct: (duty * 100 / 255) as u8,
             drive_mode: DriveMode::PushPull,
         }).map_err(|_| "PWM 配置失败")?;
-        self.ledc_channel = Some(ch);
+        // 硬件保持 PWM 输出，channel 不再持有
+        // （其 timer 引用借自 self，存入字段生命周期不够）
+        core::mem::forget(ch);
         Ok(())
     }
     fn ws2812(&mut self, pin: u8, rgb: [u8; 3])
@@ -246,9 +247,10 @@ impl Vm {
                 op::DUP => { let v = stack[sp - 1]; push!(v); }
                 op::OUT => {
                     let v = pop!();
-                    let _ = tx.write_bytes(b"RBK OUT ");
+                    crate::write_all(tx, b"RBK OUT ");
                     write_num(tx, v);
-                    let _ = tx.write_bytes(b"\n");
+                    crate::write_all(tx, b"\n");
+                    let _ = tx.flush();
                 }
                 op::DELAY_MS => {
                     let ms = pop!().max(0.0) as u64;
@@ -345,10 +347,10 @@ fn libm_pow(a: f64, b: f64) -> f64 {
 }
 fn write_num(tx: &mut UsbSerialJtagTx<'static, Blocking>, v: f64) {
     let mut n = v as i64;
-    if n < 0 { let _ = tx.write_bytes(b"-"); n = -n; }
+    if n < 0 { crate::write_all(tx, b"-"); n = -n; }
     let mut buf = [0u8; 20];
     let mut i = 0;
     if n == 0 { buf[0] = b'0'; i = 1; }
     while n > 0 { buf[i] = b'0' + (n % 10) as u8; n /= 10; i += 1; }
-    while i > 0 { i -= 1; let _ = tx.write_bytes(&buf[i..i + 1]); }
+    while i > 0 { i -= 1; crate::write_all(tx, &buf[i..i + 1]); }
 }
