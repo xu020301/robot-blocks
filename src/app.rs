@@ -8159,8 +8159,14 @@ impl App {
                                     let selected = current_id
                                         .as_deref()
                                         == Some(board.id.as_str());
-                                    let text =
-                                        board.short_name().to_string();
+                                    let text = if board.rom >= 1024 * 1024
+                                        && !board.name.contains("MB") {
+                                        format!("{} ({} MB Flash)",
+                                            board.short_name(),
+                                            board.rom / 1024 / 1024)
+                                    } else {
+                                        board.short_name().to_string()
+                                    };
                                     let resp = ui.add(
                                         egui::SelectableLabel::new(
                                             selected, text));

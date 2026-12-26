@@ -3410,13 +3410,13 @@
     #[test]
     fn pio_board_catalog() {
         // 精选目录：55 块常用板、6 个家族分类、全部支持 arduino
-        assert_eq!(pio_boards().len(), 55);
+        assert_eq!(pio_boards().len(), 56);
         let cats = pio_board_categories();
         assert_eq!(cats.len(), 6);
         assert_eq!(cats.iter().map(|c| c.count).sum::<usize>(),
                    55);
         assert_eq!(cats.iter().map(|c| c.count)
-            .collect::<Vec<_>>(), vec![15, 20, 4, 9, 1, 6]);
+            .collect::<Vec<_>>(), vec![15, 21, 4, 9, 1, 6]);
         assert!(pio_boards().iter()
             .all(|b| b.supports_arduino()));
         let uno = pio_board_by_id("uno").unwrap();
