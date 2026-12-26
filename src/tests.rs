@@ -136,6 +136,28 @@
     }
 
     #[test]
+    fn trial_name_main_builtin() {
+        // 试运行预置 __name__="__main__"：文本条件写法不报未赋值，
+        // 条件为真执行 body
+        let mut b = Block::new("if", "如果", [255,159,10],
+                               "__name__ == \"__main__\"");
+        b.body = Some(Box::new(Block::new(
+            "text_print", "输出", [255,159,10], "\"ok\"")));
+        let mut vars = trial_initial_vars();
+        let mut out = Vec::new();
+        b.run(&mut vars, &mut out, &HashMap::new(), 0, 0, 0);
+        assert!(out.iter().any(|l| l.contains("ok")), "{out:?}");
+        assert!(!out.iter().any(|l| l.contains("未赋值")), "{out:?}");
+        // 字符串不等/大小比较与不同类型 == 按 Python 语义
+        assert_eq!(eval_cond_text("__name__ != \"x\"", &vars), Ok(true));
+        assert_eq!(eval_cond_text("\"a\" < \"b\"", &vars), Ok(true));
+        assert_eq!(eval_cond_text("__name__ == 1", &vars), Ok(false));
+        assert!(eval_cond_text("__name__ < 1", &vars).is_err());
+        // 未赋值变量仍真报错，不蒙混
+        assert!(eval_cond_text("nope == 1", &vars).is_err());
+    }
+
+    #[test]
     fn logic_short_circuit_and_arith() {
         // 与：左假短路，右空不报错
         let mut and = Block::new("logic_and", "与", [255,159,10], "");

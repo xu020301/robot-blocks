@@ -914,15 +914,28 @@ pub(crate) fn eval_cond_text(expr: &str, vars: &HashMap<String, Value>) -> Resul
             if l.trim().is_empty() || r.trim().is_empty() {
                 return Err("条件不完整：比较左右两侧都要填写".into());
             }
-            let lv = parse_val(l, vars)
-                .ok_or_else(|| format!("空值：{} 未赋值", l.trim()))?;
-            let rv = parse_val(r, vars)
-                .ok_or_else(|| format!("空值：{} 未赋值", r.trim()))?;
-            return Ok(match op {
-                "==" => lv == rv, "!=" => lv != rv,
-                "<=" => lv <= rv, ">=" => lv >= rv,
-                "<" => lv < rv, _ => lv > rv,
-            });
+            // 文本条件也要能比字符串（如 __name__ == "__main__"）：
+            // 按值解析两侧，不能只认数值，否则字符串变量误报未赋值
+            let lv = parse_value_text(l, vars)?;
+            let rv = parse_value_text(r, vars)?;
+            return match (&lv, &rv) {
+                (Value::Str(a), Value::Str(b)) => Ok(match op {
+                    "==" => a == b, "!=" => a != b,
+                    "<=" => a <= b, ">=" => a >= b,
+                    "<" => a < b, _ => a > b,
+                }),
+                _ => match (lv.as_num(), rv.as_num()) {
+                    (Some(a), Some(b)) => Ok(match op {
+                        "==" => a == b, "!=" => a != b,
+                        "<=" => a <= b, ">=" => a >= b,
+                        "<" => a < b, _ => a > b,
+                    }),
+                    // 不同类型 ==/!= 按 Python 语义判不等，大小比较真报错
+                    _ if op == "==" => Ok(lv == rv),
+                    _ if op == "!=" => Ok(lv != rv),
+                    _ => Err("条件两侧类型不同，不能比较大小".into()),
+                },
+            };
         }
     }
     // 裸变量：布尔变量可用，数值变量报错
@@ -4914,6 +4927,18 @@ impl Block {
     }
 }
 
+/// 试运行初始变量：预置 Python 内置变量。程序直接运行时
+/// __name__ 就是 "__main__"（代码反生成/手写条件常用
+/// `if __name__ == "__main__":`），不预置会误报未赋值。
+/// 用户程序里给同名变量赋值会正常覆盖。
+pub(crate) fn trial_initial_vars() -> HashMap<String, Value> {
+    let mut vars = HashMap::new();
+    vars.insert("__name__".into(), Value::Str("__main__".into()));
+    vars.insert("__doc__".into(), Value::None);
+    vars.insert("__package__".into(), Value::None);
+    vars
+}
+
 impl App {
     pub(crate) fn trial_run(&mut self) {
         if self.trial_rx.is_some() { return; } // 已在试运行（含等输入）
@@ -4975,7 +5000,7 @@ impl App {
             out.reserve(4096);
             let result = std::panic::catch_unwind(
                 std::panic::AssertUnwindSafe(|| {
-                    let mut vars = HashMap::new();
+                    let mut vars = trial_initial_vars();
                     let mut modules = HashMap::new();
                     for b in &blocks { collect_modules(b, &mut modules); }
                     for b in &blocks {
