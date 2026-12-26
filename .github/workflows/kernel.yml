@@ -32,7 +32,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build python3 python3-pip libudev-dev
+            cmake ninja-build python3 python3-pip python3-venv libudev-dev libusb-1.0-0-dev
 
       # espup 装的 Rust esp 工具链（xtensa）+ ldproxy
       - uses: esp-rs/xtensa-toolchain@v1.5
