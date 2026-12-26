@@ -25,44 +25,37 @@ jobs:
   kernel-esp32s3:
     name: kernel (esp32s3)
     runs-on: ubuntu-latest
+    # 官方镜像自带 esp 工具链 + ESP-IDF + 全部 tools，
+    # 不再现场装 esp-idf tools（之前卡在 Could not install
+    # all requested Tools）。IDF_PATH 指向镜像内 IDF，
+    # ESP_IDF_TOOLS_INSTALL_DIR=fromenv 用镜像的
+    # IDF_TOOLS_PATH，embuild 不再下载安装任何工具。
+    container:
+      image: espressif/idf-rust:esp32s3_latest
+    env:
+      HOME: /home/esp
+      IDF_PATH: /opt/esp/idf
+      ESP_IDF_TOOLS_INSTALL_DIR: fromenv
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install ESP-IDF build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build python3 python3-pip python3-venv libudev-dev libusb-1.0-0-dev
-
-      # espup 装的 Rust esp 工具链（xtensa）+ ldproxy
-      - uses: esp-rs/xtensa-toolchain@v1.5
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          default: true
-          buildtargets: esp32s3
-          ldproxy: true
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: kernel/esp32s3
-
       - name: cargo build --release (esp32s3 kernel)
+        shell: bash
         working-directory: kernel/esp32s3
-        run: cargo build --release
-
-      - name: Install espflash
-        uses: taiki-e/install-action@v2
-        with:
-          tool: espflash
+        run: |
+          source "$HOME/.cargo/env"
+          source "$HOME/export-esp.sh"
+          cargo build --release
 
       # 合并镜像：bootloader + 分区表 + 内核，从 0x0 烧
+      # espflash 镜像自带，缺了才装
       - name: espflash save-image (merged)
+        shell: bash
         run: |
+          source "$HOME/.cargo/env"
+          source "$HOME/export-esp.sh"
+          command -v espflash >/dev/null || cargo install espflash --locked
           mkdir -p assets
           espflash save-image --chip esp32s3 --merge \
             assets/kernel-esp32s3.bin \
