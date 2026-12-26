@@ -41,10 +41,17 @@ impl DownloadTarget {
     /// 目录 id；目录里没有的 id/坏值回默认 MicroPython，
     /// 不影响老用户
     pub(crate) fn from_id(id: &str) -> Self {
-        // 下载不再走 PlatformIO：旧 pio 板子 id/坏值/无字段
-        // 一律迁移到默认 ESP32 内核，只保留 MicroPython
+        // 版型选择恢复：目录 id 存版型，下载时 ESP32
+        // 版型走内核字节码（不下载工具链）；旧值迁移，
+        // 坏值/无字段回默认 ESP32 内核
         match id {
             "micropython" => DownloadTarget::MicroPython,
+            "esp32-kernel" => DownloadTarget::Esp32Kernel,
+            "esp32-s3" => DownloadTarget::Pio(
+                "esp32-s3-devkitc-1".into()),
+            "arduino-uno" => DownloadTarget::Pio("uno".into()),
+            other if pio_board_by_id(other).is_some() =>
+                DownloadTarget::Pio(other.into()),
             _ => DownloadTarget::Esp32Kernel,
         }
     }
@@ -54,13 +61,27 @@ impl DownloadTarget {
         match self {
             DownloadTarget::MicroPython => "MicroPython".into(),
             DownloadTarget::Esp32Kernel => "ESP32 内核".into(),
-            DownloadTarget::Pio(_) => "ESP32 内核".into(),
+            DownloadTarget::Pio(id) => pio_board_by_id(id)
+                .map(|b| b.short_name().to_string())
+                .unwrap_or_else(|| id.clone()),
         }
     }
     pub(crate) fn pio_board(&self)
         -> Option<&'static PioBoardInfo> {
-        // PlatformIO 分支保留但不可达：永不返回板子
-        None
+        match self {
+            DownloadTarget::Pio(id) => pio_board_by_id(id),
+            _ => None,
+        }
+    }
+    /// 下载是否走内核字节码：ESP32 内核目标，或任一
+    /// ESP32 版型（版型只定芯片，程序走内核不下工具链）
+    pub(crate) fn uses_kernel(&self) -> bool {
+        match self {
+            DownloadTarget::Esp32Kernel => true,
+            DownloadTarget::Pio(_) => self.pio_board()
+                .map(|b| b.is_esp32()).unwrap_or(false),
+            DownloadTarget::MicroPython => false,
+        }
     }
 }
 
@@ -547,9 +568,18 @@ impl App {
         // 按下载目标分发：MicroPython 走原 raw REPL 路；
         // PlatformIO 目标先生成 Arduino 代码，不支持积木
         // 在这里真报错点名、不启动线程、不碰串口
-        let board = self.download_target.pio_board();
-        let kernel = self.download_target
-            == DownloadTarget::Esp32Kernel;
+        // 版型只定芯片：ESP32 版型走内核字节码，不下载
+        // 工具链；非 ESP32 版型暂无内核，真报错点名
+        let board: Option<&'static PioBoardInfo> = None;
+        let kernel = self.download_target.uses_kernel();
+        if let Some(b) = self.download_target.pio_board() {
+            if !b.is_esp32() {
+                let e = format!("{} 暂无内核，不能下载；请选 ESP32 版型或 MicroPython", b.short_name());
+                self.download_status = e.clone();
+                self.output.push(format!("错误：{e}").into());
+                return;
+            }
+        }
         // 不支持 arduino 框架的板子（选择器里灰显，旧
         // settings 残留也可能选到）下载前真报错点名，
         // 不生成代码、不启动线程、不碰串口

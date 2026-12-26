@@ -8087,26 +8087,84 @@ impl App {
                 ui.set_min_size(panel_fixed);
                 ui.set_max_width(panel_fixed.x);
                 ui.set_max_height(panel_fixed.y);
-                // 只留 ESP32 内核与 MicroPython，不再选
-                // PlatformIO 板子（不下载任何工具链）
-                if ui.selectable_label(
-                    current == DownloadTarget::Esp32Kernel,
-                    "ESP32 内核").clicked() {
-                    chosen = Some(DownloadTarget::Esp32Kernel);
-                }
-                if ui.selectable_label(
-                    current == DownloadTarget::MicroPython,
-                    "MicroPython").clicked() {
-                    chosen = Some(DownloadTarget::MicroPython);
-                }
-                // 内容下方剩余空白作拖动区（同模块面板）
-                let rest = ui.available_size();
-                if rest.y > 12.0 {
-                    let (rest_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(rest.x.max(0.0), rest.y - 8.0),
-                        egui::Sense::hover());
-                    blank_rects.push(rest_rect);
-                }
+                // 版型列表恢复：搜索+分类+56块目录（含参数），
+                // ESP32 版型下载走内核字节码，不下载工具链
+                ui.horizontal(|ui| {
+                    ui.label(if en { "Search" } else { "搜索" });
+                    ui.add(egui::TextEdit::singleline(&mut search)
+                        .desired_width(240.0));
+                });
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(200.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("board_picker_cats")
+                            .min_scrolled_height(body_h)
+                            .max_height(body_h)
+                            .show(ui, |ui| {
+                                if ui.selectable_label(
+                                    current == DownloadTarget::MicroPython,
+                                    "MicroPython").clicked() {
+                                    chosen = Some(
+                                        DownloadTarget::MicroPython);
+                                }
+                                if ui.selectable_label(
+                                    current == DownloadTarget::Esp32Kernel,
+                                    "ESP32 内核").clicked() {
+                                    chosen = Some(
+                                        DownloadTarget::Esp32Kernel);
+                                }
+                                ui.separator();
+                                let total = pio_boards().len();
+                                if ui.selectable_label(
+                                    category.is_none(),
+                                    format!("{} ({total})",
+                                        if en { "All" } else { "全部" }))
+                                    .clicked() {
+                                    category = None;
+                                }
+                                for cat in pio_board_categories() {
+                                    if ui.selectable_label(
+                                        category.as_deref()
+                                            == Some(cat.name),
+                                        format!("{} ({})",
+                                            cat.name, cat.count))
+                                        .clicked() {
+                                        category = Some(
+                                            cat.name.to_string());
+                                    }
+                                }
+                            });
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(right_w);
+                        egui::ScrollArea::vertical()
+                            .id_salt("board_picker_list")
+                            .min_scrolled_height(body_h)
+                            .max_height(body_h)
+                            .show(ui, |ui| {
+                                for &i in &filtered {
+                                    let board = &pio_boards()[i];
+                                    let text = if board.rom
+                                        >= 1024 * 1024
+                                        && !board.name.contains("MB") {
+                                        format!("{} ({} MB Flash)",
+                                            board.short_name(),
+                                            board.rom / 1024 / 1024)
+                                    } else {
+                                        board.short_name().to_string()
+                                    };
+                                    let selected = current_id.as_deref()
+                                        == Some(board.id.as_str());
+                                    if ui.add(egui::SelectableLabel::new(
+                                        selected, text)).clicked() {
+                                        chosen = Some(DownloadTarget::Pio(
+                                            board.id.clone()));
+                                    }
+                                }
+                            });
+                    });
+                });
             });
         if let Some(resp) = resp {
             // chrome 首帧校准一次后冻结（同模块面板），

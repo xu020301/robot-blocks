@@ -3495,15 +3495,26 @@
     #[test]
     fn download_target_settings_roundtrip() {
         for target in [DownloadTarget::MicroPython,
-                       DownloadTarget::Esp32Kernel] {
+                       DownloadTarget::Esp32Kernel,
+                       DownloadTarget::Pio(
+                           "esp32-s3-devkitc-1-n16r8v".into())] {
             assert_eq!(DownloadTarget::from_id(target.id()), target);
         }
-        // 旧 pio 板子 id/坏值/无字段迁移到默认 ESP32 内核
-        for old in ["esp32-s3", "arduino-uno", "uno",
-                    "esp32-c6-devkitc-1", "", "unknown"] {
+        // 旧值迁移到目录版型，坏值回默认 ESP32 内核
+        assert_eq!(DownloadTarget::from_id("esp32-s3"),
+            DownloadTarget::Pio("esp32-s3-devkitc-1".into()));
+        assert_eq!(DownloadTarget::from_id("arduino-uno"),
+            DownloadTarget::Pio("uno".into()));
+        for old in ["", "unknown"] {
             assert_eq!(DownloadTarget::from_id(old),
                        DownloadTarget::Esp32Kernel, "{old}");
         }
+        // ESP32 版型走内核，非 ESP32 不走
+        assert!(DownloadTarget::from_id(
+            "esp32-s3-devkitc-1-n16r8v").uses_kernel());
+        assert!(DownloadTarget::from_id(
+            "esp32-c6-devkitc-1").uses_kernel());
+        assert!(!DownloadTarget::from_id("uno").uses_kernel());
         assert_eq!(DownloadTarget::MicroPython.pio_board(), None);
         assert_eq!(DownloadTarget::Esp32Kernel.pio_board(), None);
         assert_eq!(DownloadTarget::MicroPython.label(),
