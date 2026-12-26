@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! RobotBlocks 全 Rust 原生版 v1.04
+//! RobotBlocks 全 Rust 原生版 v1.05
 //! 积木三种形态：语句块（上下拼接）、C形块（内部嵌套）、表达式块（嵌入参数槽）。
 //! egui 自研绘制，无网页、无 Blockly。
 //!
@@ -15,6 +15,7 @@ mod arduino;
 mod blocks;
 mod codegen;
 mod download;
+mod kernel;
 mod parser;
 mod platformio;
 mod runtime;
@@ -29,6 +30,7 @@ pub(crate) use arduino::*;
 pub(crate) use blocks::*;
 pub(crate) use codegen::*;
 pub(crate) use download::*;
+pub(crate) use kernel::*;
 pub(crate) use parser::*;
 pub(crate) use platformio::*;
 pub(crate) use runtime::*;

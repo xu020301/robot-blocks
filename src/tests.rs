@@ -4167,10 +4167,26 @@
     }
 
     #[test]
-    fn old_kernel_target_migrates_to_micropython() {
-        // 内核选项已去掉：旧 esp32-kernel 迁移到 MicroPython
+    fn kernel_target_roundtrip_and_compile() {
         assert_eq!(DownloadTarget::from_id("esp32-kernel"),
-                   DownloadTarget::MicroPython);
+                   DownloadTarget::Esp32Kernel);
+        assert_eq!(DownloadTarget::Esp32Kernel.label(), "ESP32 内核");
+        // 点亮 LED 引脚 48 + 等待 -> 字节码含 LED_ON 48
+        let mut led = Block::new("ext_led_on", "点亮LED",
+                                 [255, 159, 10], "48");
+        led.next = Some(Box::new(Block::new(
+            "time_wait", "等待", [255, 159, 10], "1000")));
+        let mut start = Block::new("program_start", "程序开始",
+                                   [255, 159, 10], "");
+        start.next = Some(Box::new(led));
+        let payload = kernel_compile(&[start]).unwrap();
+        assert!(payload.windows(2).any(|w| w == [op::LED_ON, 48]));
+        let frame = kernel_frame(&payload);
+        assert_eq!(&frame[..4], b"RBK1");
+        // 不支持积木点名报错
+        let bad = Block::new("ext_servo_angle", "舵机转到",
+                             [255, 159, 10], "90");
+        assert!(kernel_compile(&[bad]).is_err());
     }
     #[test]
     fn wait_delay_unit_ms_seconds() {

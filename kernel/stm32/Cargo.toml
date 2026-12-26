@@ -1,0 +1,15 @@
+[package]
+name = "robotblocks-kernel-stm32"
+version = "1.04.0"
+edition = "2021"
+
+[dependencies]
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+panic-halt = "0.2"
+nb = "1"
+stm32f1xx-hal = { version = "0.10", features = ["stm32f103", "rt"] }
+
+[profile.release]
+opt-level = "s"
+lto = true

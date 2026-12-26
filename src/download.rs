@@ -25,6 +25,7 @@ pub(crate) enum DownloadEvent {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum DownloadTarget {
     MicroPython,
+    Esp32Kernel,
     Pio(String),
 }
 
@@ -32,6 +33,7 @@ impl DownloadTarget {
     pub(crate) fn id(&self) -> &str {
         match self {
             DownloadTarget::MicroPython => "micropython",
+            DownloadTarget::Esp32Kernel => "esp32-kernel",
             DownloadTarget::Pio(id) => id,
         }
     }
@@ -40,7 +42,7 @@ impl DownloadTarget {
     /// 不影响老用户
     pub(crate) fn from_id(id: &str) -> Self {
         match id {
-            // esp32-kernel 旧值：内核选项已去掉，迁移到 MicroPython
+            "esp32-kernel" => DownloadTarget::Esp32Kernel,
             "esp32-s3" => DownloadTarget::Pio(
                 "esp32-s3-devkitc-1".into()),
             "arduino-uno" => DownloadTarget::Pio("uno".into()),
@@ -54,6 +56,7 @@ impl DownloadTarget {
     pub(crate) fn label(&self) -> String {
         match self {
             DownloadTarget::MicroPython => "MicroPython".into(),
+            DownloadTarget::Esp32Kernel => "ESP32 内核".into(),
             DownloadTarget::Pio(id) => pio_board_by_id(id)
                 .map(|b| b.name.clone())
                 .unwrap_or_else(|| id.clone()),
@@ -62,7 +65,8 @@ impl DownloadTarget {
     pub(crate) fn pio_board(&self)
         -> Option<&'static PioBoardInfo> {
         match self {
-            DownloadTarget::MicroPython => None,
+            DownloadTarget::MicroPython
+            | DownloadTarget::Esp32Kernel => None,
             DownloadTarget::Pio(id) => pio_board_by_id(id),
         }
     }
@@ -551,7 +555,15 @@ impl App {
         // 按下载目标分发：MicroPython 走原 raw REPL 路；
         // PlatformIO 目标先生成 Arduino 代码，不支持积木
         // 在这里真报错点名、不启动线程、不碰串口
-        let board = self.download_target.pio_board();
+        // ESP32/STM32 版型走内核字节码，其余走 PlatformIO
+        let kernel_board = self.download_target.pio_board()
+            .filter(|b| matches!(b.platform.as_str(),
+                "espressif32" | "ststm32"));
+        let board = if kernel_board.is_some() { None }
+            else { self.download_target.pio_board() };
+        let kernel = self.download_target
+            == DownloadTarget::Esp32Kernel
+            || kernel_board.is_some();
         // 不支持 arduino 框架的板子（选择器里灰显，旧
         // settings 残留也可能选到）下载前真报错点名，
         // 不生成代码、不启动线程、不碰串口
@@ -576,6 +588,19 @@ impl App {
                 Ok(program) => {
                     lib_deps = program.lib_deps;
                     program.code
+                }
+                Err(e) => {
+                    self.download_status =
+                        e.lines().next().unwrap_or(&e).to_string();
+                    self.output.push(format!("错误：{e}").into());
+                    return;
+                }
+            },
+            None if kernel => match kernel_compile(&self.canvas) {
+                Ok(payload) => {
+                    // 字节码以 latin1 塞进 code 串传给线程，
+                    // 线程里还原（避免改下载线程签名大动）
+                    payload.iter().map(|b| *b as char).collect()
                 }
                 Err(e) => {
                     self.download_status =
@@ -640,6 +665,16 @@ impl App {
                             board, &code, &lib_deps, &port, &tx)
                             .map(|msg| (msg, None, baud))
                             .map_err(|e| (e, None, baud)),
+                        None if kernel => {
+                            let payload: Vec<u8> = code.chars()
+                                .map(|c| c as u8).collect();
+                            let (result, conn, baud) = kernel_download(
+                                &port, baud, &payload, &tx, existing);
+                            match result {
+                                Ok(msg) => Ok((msg, conn, baud)),
+                                Err(e) => Err((e, conn, baud)),
+                            }
+                        }
                         None => {
                             let (result, conn, baud) = download_program(
                                 &port, baud, &code, &tx, existing);
