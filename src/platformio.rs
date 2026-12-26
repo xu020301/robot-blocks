@@ -464,6 +464,9 @@ fn prepare_command(cmd: &mut Command) {
         .env("PYTHONUTF8", "1")
         // 管道下 Python 默认块缓冲，下载进度会攒着不出来
         .env("PYTHONUNBUFFERED", "1")
+        // pip 依赖走清华源，海外源装 penv 依赖易失败
+        .env("PIP_INDEX_URL",
+             "https://pypi.tuna.tsinghua.edu.cn/simple")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
