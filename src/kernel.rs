@@ -866,7 +866,7 @@ pub(crate) fn kernel_download(
             // 烧完板子重启：等 RBK READY（等不到也继续发帧，
             // 内核主循环会自己找帧头）
             if let Some(p) = port.as_mut() {
-                wait_kernel_ready(p, Duration::from_secs(3));
+                wait_kernel_ready(p, Duration::from_secs(5));
             }
             let Some(p) = port.as_mut() else {
                 return (Err("内核固件已烧录，但串口重连失败：\
@@ -1231,6 +1231,15 @@ fn esp_flash(port_name: &str,
         format!("固件已烧录，但串口重连失败：{e}，\
                  在串口菜单重新选端口后点下载")
     })?);
+    // 释放 DTR/RTS 并正常复位一次：下载模式的控制线状态
+    // 若残留，板子重启会再次进 ROM 下载模式，内核不启动
+    if let Some(p) = port.as_mut() {
+        let _ = p.write_data_terminal_ready(false);
+        let _ = p.write_request_to_send(true);
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = p.write_request_to_send(false);
+        let _ = p.write_data_terminal_ready(false);
+    }
     Ok(format!("ESP32-S3 内核固件已烧录（{} 字节）", firmware.len()))
 }
 

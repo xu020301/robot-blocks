@@ -86,8 +86,20 @@ fn main() -> ! {
     reply(&mut tx, "RBK READY");
     let mut payload = [0u8; MAX_PAYLOAD];
     loop {
+        // 等帧头时每秒重发 READY：烧录后 host 重连较慢，
+        // 只发一次会被错过，看起来像内核没启动
         let mut matched = 0usize;
+        let mut last_ready = esp_hal::time::Instant::now();
         while matched < 4 {
+            if matched == 0 && !rx.read_ready() {
+                if last_ready.elapsed()
+                    > esp_hal::time::Duration::from_secs(1) {
+                    reply(&mut tx, "RBK READY");
+                    last_ready = esp_hal::time::Instant::now();
+                }
+                core::hint::spin_loop();
+                continue;
+            }
             let b = read_byte(&mut rx);
             if b == b"RBK1"[matched] {
                 matched += 1;
