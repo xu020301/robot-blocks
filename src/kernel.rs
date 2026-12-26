@@ -530,6 +530,8 @@ pub(crate) fn kernel_download(
             Err(e) => return (Err(e), None, baud),
         },
     };
+    // 内核固定 115200，不跟随串口监视的波特率设置
+    let _ = port.set_baud_rate(115200);
     let _ = port.set_timeout(Duration::from_millis(100));
     send_progress(tx, 30, "发送字节码到 ESP32 内核");
     if let Err(e) = write_all(&mut port, &kernel_frame(payload)) {
