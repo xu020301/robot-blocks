@@ -1,6 +1,6 @@
 name: Kernel
 
-# 内核固件云端编译：kernel/esp32s3（esp-idf-hal）与
+# 内核固件云端编译：kernel/esp32s3（esp-hal 裸机）与
 # kernel/stm32（stm32f1xx-hal）各产出一份 bin。
 # - 手动触发 / kernel 目录有推送：只构建并上传 artifact
 # - 推 v* 标签：构建固件 -> 把 bin 放进 assets/ 构建
@@ -25,49 +25,37 @@ jobs:
   kernel-esp32s3:
     name: kernel (esp32s3)
     runs-on: ubuntu-latest
-    # 官方镜像自带 esp 工具链 + ESP-IDF + 全部 tools，
-    # 不再现场装 esp-idf tools（之前卡在 Could not install
-    # all requested Tools）。IDF_PATH 指向镜像内 IDF，
-    # ESP_IDF_TOOLS_INSTALL_DIR=fromenv 用镜像的
-    # IDF_TOOLS_PATH，embuild 不再下载安装任何工具。
-    container:
-      image: espressif/idf-rust:esp32s3_latest
-    env:
-      HOME: /home/esp
-      ESP_IDF_TOOLS_INSTALL_DIR: fromenv
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
+      # esp-hal 裸机：只需 xtensa Rust 工具链，无 esp-idf
+      - uses: esp-rs/xtensa-toolchain@v1.5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          default: true
+          buildtargets: esp32s3
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kernel/esp32s3
+
       - name: cargo build --release (esp32s3 kernel)
-        shell: bash
         working-directory: kernel/esp32s3
-        run: |
-          source "$HOME/.cargo/env"
-          source "$HOME/export-esp.sh"
-          # fromenv 模式靠 IDF_TOOLS_PATH 找镜像自带 tools，
-          # 必须先 source IDF 的 export.sh 激活环境，
-          # 否则 embuild 找不到 tools 又去下载安装而失败
-          echo "before export.sh: IDF_PATH=${IDF_PATH:-<unset>}"
-          echo "before export.sh: IDF_TOOLS_PATH=${IDF_TOOLS_PATH:-<unset>}"
-          ls -l "$IDF_PATH/export.sh"
-          source "$IDF_PATH/export.sh"
-          echo "after export.sh: IDF_PATH=${IDF_PATH:-<unset>}"
-          echo "after export.sh: IDF_TOOLS_PATH=${IDF_TOOLS_PATH:-<unset>}"
-          cargo build --release
+        run: cargo build --release
+
+      - name: Install espflash
+        uses: taiki-e/install-action@v2
+        with:
+          tool: espflash
 
       # 合并镜像：bootloader + 分区表 + 内核，从 0x0 烧
-      # espflash 镜像自带，缺了才装
       - name: espflash save-image (merged)
-        shell: bash
         run: |
-          source "$HOME/.cargo/env"
-          source "$HOME/export-esp.sh"
-          command -v espflash >/dev/null || cargo install espflash --locked
           mkdir -p assets
           espflash save-image --chip esp32s3 --merge \
             assets/kernel-esp32s3.bin \
-            kernel/esp32s3/target/xtensa-esp32s3-espidf/release/robotblocks-kernel-esp32s3
+            kernel/esp32s3/target/xtensa-esp32s3-none-elf/release/robotblocks-kernel-esp32s3
           ls -l assets/kernel-esp32s3.bin
 
       - uses: actions/upload-artifact@v4
