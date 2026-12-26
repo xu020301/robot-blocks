@@ -436,13 +436,17 @@
 
     #[test]
     fn extension_system() {
-        // 已开通功能模块九个，id 唯一；开发板 app 六卡已去掉
+        // 通用功能模块七个，id 唯一；智能小车/传感器与
+        // 开发板 app 已去掉
         let exts = builtin_extensions();
-        assert_eq!(exts.len(), 9);
+        assert_eq!(exts.len(), 7);
         let ids: Vec<&str> = exts.iter().map(|e| e.id.as_str()).collect();
-        for id in ["smart_car", "sensors", "servo", "led", "buzzer",
-                   "motor", "display", "joystick", "wifi"] {
+        for id in ["servo", "led", "buzzer", "motor",
+                   "display", "joystick", "wifi"] {
             assert!(ids.contains(&id), "缺扩展 {id}");
+        }
+        for id in ["smart_car", "sensors"] {
+            assert!(!ids.contains(&id), "模块 {id} 应已删除");
         }
         for id in ["board_openmv", "board_k230", "board_esp32",
                    "board_arduino", "board_pico", "board_smart_car"] {
@@ -512,7 +516,7 @@
         let mut out0 = Vec::new();
         assert_eq!(joy_x.eval_expr(&mut vars0, &mut out0,
                                    &HashMap::new(), 0),
-                   Ok(Value::Num(0.0)));
+                   Ok(Value::Num(512.0)));
         let mut kinds = Vec::new();
         for ext in exts.iter().filter(|e| e.available) {
             assert!(ext.block_count() > 0);
@@ -529,24 +533,34 @@
                 }
             }
         }
-        // 语句块：形状/参数/代码模板
-        let fwd = Block::new("ext_car_forward", "小车前进 速度", [231,76,60], "50");
+        // 语句块：形状/参数/代码模板（双槽引脚+角度）
+        let mut fwd = Block::new("ext_servo_angle",
+                                 "舵机转到 引脚 角度", [63,81,181], "90");
+        fwd.left_text = "9".into();
         assert_eq!(fwd.shape(), Shape::Statement);
         assert!(fwd.has_param());
-        assert_eq!(fwd.code(0), "car.forward(50)\n");
-        let stop = Block::new("ext_car_stop", "小车停止", [231,76,60], "");
-        assert!(!stop.has_param());
-        assert_eq!(stop.code(0), "car.stop()\n");
-        // 传感器表达式：模拟值 + 代码生成；按键为布尔六边形
-        let ultra = Block::new("ext_sensor_ultrasonic", "超声波距离", [0,172,193], "");
-        assert_eq!(ultra.shape(), Shape::Expr);
-        assert_eq!(ultra.expr_code(), "ultrasonic.distance_cm()");
+        assert!(fwd.is_two_slot());
+        assert_eq!(fwd.code(0), "servo.angle(\"9\", 90)\n");
+        let stop = Block::new("ext_servo_stop", "舵机停止 引脚",
+                              [63,81,181], "9");
+        assert!(stop.has_param());
+        assert_eq!(stop.code(0), "servo.stop(\"9\")\n");
+        // 摇杆表达式：引脚槽 + 模拟值 + 代码生成；
+        // 按下为布尔六边形
+        let mut joy = Block::new("ext_joy_x", "摇杆X轴 引脚",
+                                 [255,87,34], "");
+        joy.left_text = "A0".into();
+        assert_eq!(joy.shape(), Shape::Expr);
+        assert!(joy.is_unary_expr());
+        assert_eq!(joy.expr_code(), "joystick.x(\"A0\")");
         let mut vars = HashMap::new();
         let mut out = Vec::new();
         let modules = HashMap::new();
-        assert_eq!(ultra.eval_expr(&mut vars, &mut out, &modules, 0),
-                   Ok(Value::Num(30.0)));
-        let btn = Block::new("ext_sensor_button", "按键按下", [0,172,193], "");
+        assert_eq!(joy.eval_expr(&mut vars, &mut out, &modules, 0),
+                   Ok(Value::Num(512.0)));
+        let mut btn = Block::new("ext_joy_pressed", "摇杆按下 引脚",
+                                 [255,87,34], "");
+        btn.left_text = "2".into();
         assert!(btn.is_bool_expr());
         assert_eq!(btn.eval_expr(&mut vars, &mut out, &modules, 0),
                    Ok(Value::Bool(false)));
@@ -554,12 +568,12 @@
         let mut chain = fwd.clone();
         chain.next = Some(Box::new(stop.clone()));
         assert_eq!(ext_kinds_in_canvas(&[chain]),
-                   vec!["ext_car_forward".to_string(),
-                        "ext_car_stop".to_string()]);
+                   vec!["ext_servo_angle".to_string(),
+                        "ext_servo_stop".to_string()]);
         // 扩展定义可 JSON 往返（外部扩展接口）
         let json = serde_json::to_string(&exts[0]).unwrap();
         let back: Extension = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.id, "smart_car");
+        assert_eq!(back.id, "servo");
         assert!(back.available);
         assert_eq!(back.block_count(), exts[0].block_count());
         // 旧 JSON 无 available 字段默认已开通（兼容）
@@ -1195,7 +1209,7 @@
         let bad_kind = ai_json.replace("ext_ai_test_run", "run_fast");
         assert!(parse_ai_extension(&bad_kind, &existing)
             .unwrap_err().contains("ext_"));
-        let dup = ai_json.replace("ext_ai_test_run", "ext_car_forward");
+        let dup = ai_json.replace("ext_ai_test_run", "ext_servo_angle");
         assert!(parse_ai_extension(&dup, &existing)
             .unwrap_err().contains("重复"));
         let no_sim = ai_json.replace(",\"sim\":42.0", "");
@@ -1652,6 +1666,26 @@
         assert!(snap_size_ratio(slot.size(), &small)
             > snap_size_ratio(slot.size(), &big));
         assert!(snap_size_ratio(slot.size(), &big) < 1.0);
+    }
+
+    #[test]
+    fn snap_before_top_aligned_chain_near_hat() {
+        // 程序开始→点亮→等待，拖重复执行贴近程序开始下方：
+        // 顶边对齐点亮顶边应插入其上方，不落链尾
+        let mut hat = Block::new("program_start", "程序开始", [255,191,0], "");
+        let mut led = Block::new("text_print", "输出", [255,159,10], "");
+        led.next = Some(Box::new(Block::new(
+            "text_print", "输出", [255,159,10], "")));
+        hat.next = Some(Box::new(led));
+        let mut targets = Vec::new();
+        collect_targets(&hat, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut targets);
+        let repeat = Block::new("repeat", "重复执行", [76,151,255], "");
+        let t = find_snap(&targets, &repeat,
+                          egui::pos2(0.0, BLOCK_H))
+            .expect("顶边对齐应吸附");
+        assert!(t.kind == SnapKind::Before && t.path == vec![0],
+                "应插入程序开始下方第一块上方");
     }
 
     #[test]
@@ -2277,8 +2311,8 @@
             Block::var_block("var_set", "设 A 为".into(), [255,55,95], "0", "A"),
             Block::var_block("var_change", "A 增加".into(), [255,55,95], "1", "A"),
             Block::var_block("module_call", "调用 f".into(), [0,168,150], "", "f"),
-            Block::new("ext_car_forward", "小车前进 速度", [231,76,60], "50"),
-            Block::new("ext_car_stop", "小车停止", [231,76,60], ""),
+            Block::new("ext_motor_run", "电机转动 引脚 速度", [121, 85, 72], "50"),
+            Block::new("ext_motor_stop", "电机停止 引脚", [121, 85, 72], "5"),
             Block::new("ext_led_on", "点亮LED", [255,193,7], ""),
             Block::new("ext_servo_angle", "舵机转到 角度", [63,81,181], "90"),
         ];
@@ -2371,13 +2405,13 @@
             (Block::new("repeat", "重复执行", [94,92,230], ""),
              Block::var_block("var_get", "变量 A".into(), [255,55,95], "", "A")),
             (Block::var_block("var_set", "设 A 为".into(), [255,55,95], "", "A"),
-             Block::new("ext_sensor_ultrasonic", "超声波距离", [0,172,193], "")),
+             Block::new("ext_joy_x", "摇杆X轴 引脚", [255,87,34], "")),
             (Block::var_block("module_call", "调用 f".into(), [0,168,150], "", "f"),
              Block::var_block("module_call_expr", "调用 f".into(), [0,168,150], "", "f")),
-            (Block::new("ext_car_forward", "小车前进 速度", [231,76,60], ""),
+            (Block::new("ext_motor_run", "电机转动 引脚 速度", [121,85,72], ""),
              Block::new("list_len", "长度", [175,82,222], "")),
             (Block::new("while", "重复执行直到", [94,92,230], ""),
-             Block::new("ext_sensor_button", "按键按下", [0,172,193], "")),
+             Block::new("ext_joy_pressed", "摇杆按下 引脚", [255,87,34], "")),
         ];
         for (host0, drag0) in &expr_cases {
             let mut host = host0.clone(); host.x = 200.0; host.y = 200.0;
@@ -2881,8 +2915,9 @@
 
     #[test]
     fn slot_range_slider_and_clamp() {
-        // 范围槽清单：PWM/SPI 字节 0-255、
-        // 舵机角度 0-180、转弯 0-360、速度/亮度/音量 0-100；
+        // 范围槽清单：PWM/SPI 字节 0-255、舵机角度 0-180、
+        // 舵机速度 -100..100、电机速度 0-100、蜂鸣频率
+        // 31-8000、亮度 0-255；
         // 重复次数不设上限，不给滑块、不钳制
         let pwm = Block::hw("hw_pwm_write", "引脚",
                             [10,132,255], "D9", "128");
@@ -2896,9 +2931,17 @@
         let servo = Block::new("ext_servo_angle", "舵机转到 角度",
                                [63,81,181], "90");
         assert_eq!(servo.slot_range(EditField::Value), Some((0, 180)));
-        let vol = Block::new("ext_buzzer_volume", "设置音量",
-                             [156,39,176], "50");
-        assert_eq!(vol.slot_range(EditField::Value), Some((0, 100)));
+        let motor = Block::new("ext_motor_run", "电机转动 引脚 速度",
+                               [121,85,72], "50");
+        assert_eq!(motor.slot_range(EditField::Value), Some((0, 100)));
+        let beep = Block::new("ext_buzzer_beep", "蜂鸣 引脚 频率",
+                              [156,39,176], "440");
+        assert_eq!(beep.slot_range(EditField::Value),
+                   Some((31, 8000)));
+        let spd = Block::new("ext_servo_speed", "舵机速度 引脚 速度",
+                             [63,81,181], "50");
+        assert_eq!(spd.slot_range(EditField::Value),
+                   Some((-100, 100)));
         // 无固定上限的不给滑块：延时/频率/数字
         let delay = Block::new("hw_delay_ms", "延时", [10,132,255], "1000");
         assert_eq!(delay.slot_range(EditField::Value), None);
@@ -3368,11 +3411,13 @@
         let code = micropython_download_code_for(
             &[named], &[]).unwrap();
         assert!(code.contains("PA5"), "{code}");
-        // 无真机驱动的示例扩展下载拦截
-        let car = Block::new(
-            "ext_car_forward", "小车前进 速度", [231, 76, 60], "50");
-        assert!(micropython_download_code_for(
-            &[car], &["smart_car".into()]).is_err());
+        // 已删除模块的旧积木下载拦截真报错点名，不崩
+        let old = Block::new(
+            "ext_led_blink", "LED闪烁 引脚 次数", [255, 193, 7], "3");
+        let err = micropython_download_code_for(
+            &[old], &["led".into()]).unwrap_err();
+        assert!(err.contains("未知积木"), "{err}");
+        assert!(err.contains("ext_led_blink"), "{err}");
         // FAQ 口径：通用下载一个按键，不再有固件烧录面板
         assert_eq!(match_faq("怎么下载程序到开发板").map(|f| f.title),
                    Some("下载到开发板"));
@@ -3660,15 +3705,15 @@
                                    [255, 159, 10], "");
         print.input = Some(Box::new(
             Block::new("input", "输入", [175, 82, 222], "")));
-        let car = Block::new("ext_car_forward", "小车前进 速度",
-                             [231, 76, 60], "50");
+        let car = Block::new("ext_led_blink", "LED闪烁 引脚 次数",
+                             [255, 193, 7], "3");
         let canvas = vec![chain_blocks(vec![set_a, print, car])];
         let err = arduino_code_for(&canvas, pio_board_by_id("esp32-s3-devkitc-1").unwrap())
             .unwrap_err();
         // 全部不支持项一次性点名，不只报第一个
         assert!(err.contains("list_create"), "{err}");
         assert!(err.contains("(input)"), "{err}");
-        assert!(err.contains("ext_car_forward"), "{err}");
+        assert!(err.contains("ext_led_blink"), "{err}");
         // 空参数真报错，不生成 None
         let canvas = vec![Block::new("text_print", "输出",
                                      [255, 159, 10], "")];
@@ -3734,7 +3779,7 @@
 
     #[test]
     fn led_module_blocks_reasonable() {
-        // 基础 4 + 效果 4，无假传感块
+        // 只留基础控制 4 块，灯光效果组已删，无假传感块
         let led = builtin_extensions().into_iter()
             .find(|e| e.id == "led").unwrap();
         let kinds: Vec<&str> = led.sections.iter()
@@ -3742,17 +3787,16 @@
             .collect();
         assert_eq!(kinds, vec![
             "ext_led_on", "ext_led_off", "ext_led_color",
-            "ext_led_set_brightness", "ext_led_blink",
-            "ext_led_breathe", "ext_led_rainbow", "ext_led_flow"]);
+            "ext_led_set_brightness"]);
+        for gone in ["ext_led_blink", "ext_led_breathe",
+                     "ext_led_rainbow", "ext_led_flow"] {
+            assert!(ext_block_def(gone).is_none(), "{gone} 应已删除");
+        }
         assert!(ext_block_def("ext_led_brightness").is_none());
         assert!(ext_block_def("ext_led_is_on").is_none());
         // 默认值与范围槽
         for (kind, def_v, range) in [
             ("ext_led_set_brightness", "128", Some((0, 255))),
-            ("ext_led_blink", "3", Some((1, 100))),
-            ("ext_led_breathe", "50", Some((1, 100))),
-            ("ext_led_rainbow", "50", Some((1, 100))),
-            ("ext_led_flow", "50", Some((1, 100))),
         ] {
             let def = ext_block_def(kind).unwrap();
             assert_eq!(def.default_value, def_v, "{kind}");
@@ -3854,6 +3898,180 @@
     }
 
     #[test]
+    fn generic_modules_definitions_and_translations() {
+        // 七个通用模块积木清单：带引脚参数、无假传感块
+        let expect: Vec<(&str, Vec<&str>)> = vec![
+            ("servo", vec!["ext_servo_angle", "ext_servo_speed",
+                           "ext_servo_stop"]),
+            ("led", vec!["ext_led_on", "ext_led_off",
+                         "ext_led_color",
+                         "ext_led_set_brightness"]),
+            ("buzzer", vec!["ext_buzzer_beep", "ext_buzzer_stop"]),
+            ("motor", vec!["ext_motor_run", "ext_motor_reverse",
+                           "ext_motor_stop"]),
+            ("display", vec!["ext_display_text",
+                             "ext_display_number",
+                             "ext_display_clear",
+                             "ext_display_brightness"]),
+            ("joystick", vec!["ext_joy_x", "ext_joy_y",
+                              "ext_joy_pressed"]),
+            ("wifi", vec!["ext_wifi_connect",
+                          "ext_wifi_disconnect",
+                          "ext_wifi_connected",
+                          "ext_wifi_signal"]),
+        ];
+        for (id, kinds) in &expect {
+            let ext = builtin_extensions().into_iter()
+                .find(|e| &e.id == id).unwrap();
+            let got: Vec<&str> = ext.sections.iter()
+                .flat_map(|s| s.blocks.iter()
+                    .map(|b| b.kind.as_str())).collect();
+            assert_eq!(&got, kinds, "{id}");
+        }
+        // 已删假传感/效果块注册表查不到
+        for gone in ["ext_servo_read", "ext_buzzer_note",
+                     "ext_buzzer_melody", "ext_buzzer_volume",
+                     "ext_buzzer_volume_read", "ext_motor_degrees",
+                     "ext_motor_encoder", "ext_motor_is_running",
+                     "ext_display_width", "ext_joy_up",
+                     "ext_joy_down", "ext_joy_left",
+                     "ext_joy_right", "ext_wifi_send",
+                     "ext_wifi_received_count"] {
+            assert!(ext_block_def(gone).is_none(), "{gone}");
+        }
+        // 分类积木默认值：引脚槽与参数槽拖出即可用
+        let cat_block = |ext_id: &str, kind: &str| -> Block {
+            let ext = builtin_extensions().into_iter()
+                .find(|e| e.id == ext_id).unwrap();
+            ext.to_category().sections.into_iter()
+                .flat_map(|s| s.blocks)
+                .find(|b| b.kind == kind).unwrap()
+        };
+        let servo = cat_block("servo", "ext_servo_angle");
+        assert_eq!(servo.left_text, "9");
+        assert_eq!(servo.value, "90");
+        assert_eq!(servo.code(0), "servo.angle(\"9\", 90)\n");
+        let beep = cat_block("buzzer", "ext_buzzer_beep");
+        assert_eq!(beep.left_text, "8");
+        assert_eq!(beep.value, "440");
+        assert_eq!(beep.code(0), "buzzer.beep(\"8\", 440)\n");
+        let motor = cat_block("motor", "ext_motor_run");
+        assert_eq!(motor.left_text, "5");
+        assert_eq!(motor.value, "50");
+        assert_eq!(motor.code(0), "motor.run(\"5\", 50)\n");
+        let joy_x = cat_block("joystick", "ext_joy_x");
+        assert_eq!(joy_x.left_text, "A0");
+        assert_eq!(joy_x.expr_code(), "joystick.x(\"A0\")");
+        let wifi = cat_block("wifi", "ext_wifi_connect");
+        assert_eq!(wifi.left_text, "MyWiFi");
+        assert_eq!(wifi.code(0),
+                   "wifi.connect(\"MyWiFi\", \"\")\n");
+        // MicroPython 下载放行通用模块并注入板端驱动
+        let canvas = vec![chain_blocks(vec![
+            servo.clone(), beep.clone(), motor.clone(),
+            cat_block("display", "ext_display_text"),
+            cat_block("wifi", "ext_wifi_connect"),
+        ])];
+        let enabled: Vec<String> = expect.iter()
+            .map(|(id, _)| id.to_string()).collect();
+        let code = micropython_download_code_for(
+            &canvas, &enabled).unwrap();
+        assert!(code.contains("class _RBServo"), "{code}");
+        assert!(code.contains("class _RBDisplay"), "{code}");
+        assert!(code.contains("servo = _RBServo()"), "{code}");
+        assert!(code.contains("servo.angle(\"9\", 90)"), "{code}");
+        assert!(code.contains("display.show_text(\"Hello\")"),
+                "{code}");
+        assert!(!code.contains("没有通用真机驱动"), "{code}");
+        // 试运行真校验：频率/速度超范围、引脚不合法报错
+        let mut bad = beep.clone();
+        bad.value = "9000".into();
+        let (_, out) = run_block(&bad);
+        assert!(out.iter().any(|l| l.contains("31 到 8000")),
+                "{out:?}");
+        let mut bad = motor.clone();
+        bad.value = "101".into();
+        let (_, out) = run_block(&bad);
+        assert!(out.iter().any(|l| l.contains("0 到 100")),
+                "{out:?}");
+        let mut bad = servo.clone();
+        bad.left_text = "引脚!".into();
+        let (_, out) = run_block(&bad);
+        assert!(out.iter().any(|l| l.contains("引脚")),
+                "{out:?}");
+        // 已删块旧程序试运行真报错不崩
+        let old = Block::new("ext_led_blink", "LED闪烁 引脚 次数",
+                             [255, 193, 7], "3");
+        let (_, out) = run_block(&old);
+        assert!(out.iter().any(|l| l.contains("未知积木")),
+                "{out:?}");
+        // Arduino：Servo 库 + tone + analogWrite + SSD1306
+        let canvas = vec![chain_blocks(vec![
+            servo.clone(), beep.clone(), motor.clone(),
+            cat_block("display", "ext_display_text"),
+            cat_block("display", "ext_display_clear"),
+        ])];
+        let prog = arduino_program_for(&canvas,
+            pio_board_by_id("uno").unwrap()).unwrap();
+        assert!(prog.code.contains("#include <Servo.h>"),
+                "{}", prog.code);
+        assert!(prog.code.contains("rb_servo_9.write("),
+                "{}", prog.code);
+        assert!(prog.code.contains("tone(8,"), "{}", prog.code);
+        assert!(prog.code.contains("analogWrite(5,"),
+                "{}", prog.code);
+        assert!(prog.code.contains(
+            "#include <Adafruit_SSD1306.h>"), "{}", prog.code);
+        assert!(prog.code.contains("rb_display.println(\"Hello\");"),
+                "{}", prog.code);
+        assert!(prog.lib_deps.contains(
+            &"arduino-libraries/Servo".to_string()),
+            "{:?}", prog.lib_deps);
+        assert!(prog.lib_deps.contains(
+            &"adafruit/Adafruit SSD1306".to_string()),
+            "{:?}", prog.lib_deps);
+        assert!(prog.lib_deps.contains(
+            &"adafruit/Adafruit GFX Library".to_string()),
+            "{:?}", prog.lib_deps);
+        // ESP32 舵机走 ESP32Servo，电机走 rb_pwm_write
+        let prog = arduino_program_for(&canvas,
+            pio_board_by_id("esp32-s3-devkitc-1").unwrap())
+            .unwrap();
+        assert!(prog.code.contains("#include <ESP32Servo.h>"),
+                "{}", prog.code);
+        assert!(prog.code.contains("rb_pwm_write(5,"),
+                "{}", prog.code);
+        assert!(prog.lib_deps.contains(
+            &"madhephaestus/ESP32Servo".to_string()),
+            "{:?}", prog.lib_deps);
+        // 摇杆 Arduino 表达式：模拟读/数字读布尔
+        let mut print = Block::new("text_print", "输出",
+                                   [255, 159, 10], "");
+        print.input = Some(Box::new(joy_x.clone()));
+        let code = arduino_code_for(&[print],
+            pio_board_by_id("uno").unwrap()).unwrap();
+        assert!(code.contains("analogRead(A0)"), "{code}");
+        let mut ifb = Block::new("if", "如果", [255, 159, 10], "");
+        ifb.input = Some(Box::new(
+            cat_block("joystick", "ext_joy_pressed")));
+        let code = arduino_code_for(&[ifb],
+            pio_board_by_id("uno").unwrap()).unwrap();
+        assert!(code.contains("digitalRead(2) == LOW"), "{code}");
+        // WiFi Arduino 仅 ESP32：Uno 真报错点名，ESP32 放行
+        let canvas = vec![wifi.clone()];
+        let err = arduino_code_for(&canvas,
+            pio_board_by_id("uno").unwrap()).unwrap_err();
+        assert!(err.contains("WiFi"), "{err}");
+        assert!(err.contains("仅 ESP32"), "{err}");
+        let code = arduino_code_for(&canvas,
+            pio_board_by_id("esp32-s3-devkitc-1").unwrap())
+            .unwrap();
+        assert!(code.contains("#include <WiFi.h>"), "{code}");
+        assert!(code.contains(
+            "WiFi.begin(\"MyWiFi\", \"\");"), "{code}");
+    }
+
+    #[test]
     fn old_kernel_target_migrates_to_micropython() {
         // 内核选项已去掉：旧 esp32-kernel 迁移到 MicroPython
         assert_eq!(DownloadTarget::from_id("esp32-kernel"),
@@ -3879,4 +4097,3 @@
             pio_board_by_id("uno").unwrap()).unwrap();
         assert!(code.contains("(3) * 1000"), "{code}");
     }
-}

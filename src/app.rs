@@ -2,7 +2,7 @@
 
 use crate::*;
 
-pub(crate) const VERSION: &str = "1.00";
+pub(crate) const VERSION: &str = "1.01";
 
 /// AI 悬浮助手与模块面板共用启动开关：开启后显示右下角入口，
 /// 对话、查错与代码生成均与「AI 助手配置」使用同一模型和流程。
@@ -1409,15 +1409,13 @@ pub(crate) fn block_search_alias(kind: &str) -> &'static str {
     if kind.starts_with("hw_interrupt") {
         return "硬件 中断 触发 上升沿 下降沿 interrupt irq";
     }
-    if kind.starts_with("ext_led") { return "LED 灯 光 颜色 亮度 闪烁 呼吸 彩虹 流水 灯带"; }
-    if kind.starts_with("ext_buzzer") { return "蜂鸣器 音乐 音符 旋律 声音"; }
-    if kind.starts_with("ext_motor") { return "电机 马达 转动 编码器"; }
-    if kind.starts_with("ext_display") { return "显示屏 屏幕 OLED 文本"; }
-    if kind.starts_with("ext_joy") { return "摇杆 按键 方向 手柄"; }
-    if kind.starts_with("ext_wifi") { return "WiFi 物联网 网络 连接 消息"; }
-    if kind.starts_with("ext_car") { return "小车 移动 前进 转弯"; }
-    if kind.starts_with("ext_sensor") { return "传感器 超声波 巡线 光线 温度"; }
-    if kind.starts_with("ext_servo") { return "舵机 角度"; }
+    if kind.starts_with("ext_led") { return "LED 灯 光 颜色 亮度 灯带 引脚"; }
+    if kind.starts_with("ext_buzzer") { return "蜂鸣器 声音 频率 引脚"; }
+    if kind.starts_with("ext_motor") { return "电机 马达 转动 反转 PWM 引脚"; }
+    if kind.starts_with("ext_display") { return "显示屏 屏幕 OLED SSD1306 文本"; }
+    if kind.starts_with("ext_joy") { return "摇杆 按键 手柄 引脚"; }
+    if kind.starts_with("ext_wifi") { return "WiFi 物联网 网络 连接 信号"; }
+    if kind.starts_with("ext_servo") { return "舵机 角度 速度 引脚"; }
     match kind {
         "program_start" => "开始 入口 绿旗 start hat",
         "if" | "if_else" | "elif" => "条件判断 那么 否则 else elif 判断",
@@ -1444,9 +1442,7 @@ pub(crate) fn block_search_alias(kind: &str) -> &'static str {
         "class_def" | "method_def" | "method_call" | "attr_get"
         | "attr_set" => "类 对象 方法 属性 class object self 实例",
         "return" => "返回 return",
-        k if k.starts_with("ext_car_") => "小车 智能小车 前进 后退 左转 右转 停止 速度 car 扩展",
-        k if k.starts_with("ext_sensor_") => "传感器 超声波 巡线 光线 温度 按键 sensor 扩展",
-        k if k.starts_with("ext_servo_") => "舵机 角度 速度 servo 扩展",
+        k if k.starts_with("ext_servo_") => "舵机 角度 速度 引脚 servo 扩展",
         _ => "",
     }
 }

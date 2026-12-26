@@ -4,9 +4,13 @@
 //! （无帽子时全部顶层链按序）进 setup()，loop() 留空，
 //! 自定义模块生成函数，变量是 double 全局量。29 个通用
 //! 硬件积木映射到 Arduino API（pinMode/digitalWrite/Wire/
-//! SPI 等）；板子没有的能力（按板子目录的 platform/mcu
-//! 推导：AVR 下拉输入、非 ESP32 PWM 频率、多串口等）和
-//! 不支持的积木（列表/字典/扩展/input/py_* 等）
+//! SPI 等）；通用模块（舵机 Servo/ESP32Servo、LED
+//! NeoPixel、蜂鸣器 tone、电机 analogWrite、显示屏
+//! Adafruit SSD1306+GFX、摇杆 analogRead/digitalRead、
+//! WiFi 仅 ESP32）按积木引脚参数生成。板子没有的能力
+//! （按板子目录的 platform/mcu 推导：AVR 下拉输入、
+//! 非 ESP32 PWM 频率/ WiFi、多串口等）和不支持的积木
+//! （列表/字典/自定义扩展/input/py_* 等）
 //! 在下载前收集全部、一次性真报错点名，不生成注定编译
 //! 不过或语义不对的代码装样子。
 
@@ -40,7 +44,7 @@ pub(crate) fn arduino_program_for(canvas: &[Block],
     out += &format!("// RobotBlocks Arduino 程序（{}）\n",
                     board.name);
     out += "#include <Arduino.h>\n";
-    if gen.use_wire {
+    if gen.use_wire || gen.use_display {
         out += "#include <Wire.h>\n";
     }
     if gen.use_spi {
@@ -49,7 +53,33 @@ pub(crate) fn arduino_program_for(canvas: &[Block],
     if gen.use_neopixel {
         out += "#include <Adafruit_NeoPixel.h>\n";
     }
+    if gen.use_servo {
+        // ESP32 用 ESP32Servo，其余板用官方 Servo 库
+        out += if board.is_esp32() {
+            "#include <ESP32Servo.h>\n"
+        } else {
+            "#include <Servo.h>\n"
+        };
+    }
+    if gen.use_display {
+        out += "#include <Adafruit_GFX.h>\n";
+        out += "#include <Adafruit_SSD1306.h>\n";
+    }
+    if gen.use_wifi {
+        out += "#include <WiFi.h>\n";
+    }
     out += "\n";
+    // 舵机通用模块：按积木引脚各建一个 Servo 对象
+    for pin in &gen.servo_pins {
+        out += &format!("static Servo rb_servo_{pin};\n");
+    }
+    if gen.use_display {
+        // I2C SSD1306 128x64，地址 0x3C（通用模块约定）
+        out += "static Adafruit_SSD1306 rb_display(128, 64, &Wire, -1);\n";
+    }
+    if !gen.servo_pins.is_empty() || gen.use_display {
+        out += "\n";
+    }
     // LED 通用模块：按积木引脚各建一个 NeoPixel 对象，
     // 不指向具体板子，任何板子都能下载
     for pin in &gen.led_pins {
@@ -85,6 +115,15 @@ pub(crate) fn arduino_program_for(canvas: &[Block],
         out += &format!("  rb_led_strip_{pin}.clear();\n");
         out += &format!("  rb_led_strip_{pin}.show();\n");
     }
+    for pin in &gen.servo_pins {
+        out += &format!("  rb_servo_{pin}.attach({pin});\n");
+    }
+    if gen.use_display {
+        out += "  Wire.begin();\n";
+        out += "  rb_display.begin(SSD1306_SWITCHCAPVCC, 0x3C);\n";
+        out += "  rb_display.clearDisplay();\n";
+        out += "  rb_display.display();\n";
+    }
     if gen.use_random {
         out += "  randomSeed(micros());\n";
     }
@@ -109,12 +148,22 @@ pub(crate) fn arduino_program_for(canvas: &[Block],
     }
     out += &main_body;
     out += "}\n\nvoid loop() {}\n";
-    Ok(ArduinoProgram {
-        code: out,
-        lib_deps: if gen.use_neopixel {
-            vec!["adafruit/Adafruit NeoPixel".to_string()]
-        } else { Vec::new() },
-    })
+    let mut lib_deps: Vec<String> = Vec::new();
+    if gen.use_neopixel {
+        lib_deps.push("adafruit/Adafruit NeoPixel".into());
+    }
+    if gen.use_servo {
+        lib_deps.push(if board.is_esp32() {
+            "madhephaestus/ESP32Servo".into()
+        } else {
+            "arduino-libraries/Servo".into()
+        });
+    }
+    if gen.use_display {
+        lib_deps.push("adafruit/Adafruit SSD1306".into());
+        lib_deps.push("adafruit/Adafruit GFX Library".into());
+    }
+    Ok(ArduinoProgram { code: out, lib_deps })
 }
 
 /// 只取代码的便捷入口（测试/预览用）
@@ -151,6 +200,10 @@ struct ArduinoGen {
     use_irq: bool,
     use_neopixel: bool,
     led_pins: Vec<String>,
+    use_servo: bool,
+    servo_pins: Vec<String>,
+    use_display: bool,
+    use_wifi: bool,
     use_pwm: bool,
     irq_isrs: Vec<(String, String)>,    // (引脚代码, ISR 名)
     serial_buses_used: Vec<i64>,
@@ -183,6 +236,10 @@ impl ArduinoGen {
             use_irq: false,
             use_neopixel: false,
             led_pins: Vec::new(),
+            use_servo: false,
+            servo_pins: Vec::new(),
+            use_display: false,
+            use_wifi: false,
             use_pwm: false,
             irq_isrs: Vec::new(),
             serial_buses_used: Vec::new(),
@@ -787,8 +844,11 @@ impl ArduinoGen {
         if block.hw_spec().is_some() {
             return self.gen_hw_expr(block);
         }
-        if ext_block_def(&block.kind).is_some()
-            || block.kind.starts_with("ext_") {
+        if ext_block_def(&block.kind).is_some() {
+            return self.gen_ext_expr(block);
+        }
+        if block.kind.starts_with("ext_") {
+            // 已删除/未导入的扩展积木真报错点名
             self.unsupported(block);
             return "0".into();
         }
@@ -1710,12 +1770,12 @@ impl ArduinoGen {
             }
             return out;
         }
-        if block.kind.starts_with("ext_led_") {
-            out += &self.gen_led_stmt(block, indent);
+        if ext_block_def(&block.kind).is_some() {
+            out += &self.gen_ext_stmt(block, indent);
             return out;
         }
-        if ext_block_def(&block.kind).is_some()
-            || block.kind.starts_with("ext_") {
+        if block.kind.starts_with("ext_") {
+            // 已删除/未导入的扩展积木真报错点名
             self.unsupported(block);
             return out;
         }
@@ -1853,6 +1913,279 @@ impl ArduinoGen {
         out
     }
 
+    /// 数值参数：字面量查范围真报错，嵌入表达式生成时钳制
+    fn ext_num_param(&mut self, block: &Block, what: &str,
+                     lo: i64, hi: i64) -> String {
+        if block.input.is_none() {
+            if let Ok(v) = block.value.trim().parse::<f64>() {
+                if v < lo as f64 || v > hi as f64 {
+                    self.err(block, format!(
+                        "{what} {v} 超出范围 {lo}-{hi}"));
+                }
+            }
+        }
+        let e = self.param_expr(block, what);
+        format!("constrain((long)({e}), {lo}, {hi})")
+    }
+
+    /// 通用模块引脚 -> C++ 引脚代码：双槽/摇杆取第一槽
+    /// 文本，单槽引脚块嵌表达式时取表达式、空值回退默认
+    fn ext_pin_code(&mut self, block: &Block) -> String {
+        if block.is_ext_pin_only() {
+            if let Some(e) = &block.input {
+                let e = e.clone();
+                return self.gen_expr(&e);
+            }
+            if block.value.trim().is_empty() {
+                let pin = block.ext_pin();
+                return self.pin_text_code(&pin, block);
+            }
+        }
+        if block.is_unary_expr() {
+            if let Some(e) = &block.input {
+                let e = e.clone();
+                return self.gen_expr(&e);
+            }
+        }
+        let pin = block.ext_pin();
+        self.pin_text_code(&pin, block)
+    }
+
+    /// 文本参数 -> C++ 字符串：手填裸文本按字面量，
+    /// 已带引号去引号，嵌入表达式按表达式生成
+    fn ext_text_arg(&mut self, block: &Block,
+                    raw: &str) -> String {
+        if let Some(e) = &block.input {
+            let e = e.clone();
+            return self.gen_expr(&e);
+        }
+        let t = raw.trim();
+        if t.len() >= 2
+            && ((t.starts_with('"') && t.ends_with('"'))
+                || (t.starts_with('\'') && t.ends_with('\''))) {
+            Self::cpp_string(&t[1..t.len() - 1])
+        } else {
+            Self::cpp_string(t)
+        }
+    }
+
+    /// WiFi 板型校验：非 ESP32 真报错点名（不生成假代码）
+    fn wifi_board_ok(&mut self, block: &Block) -> bool {
+        if self.board.is_esp32() {
+            self.use_wifi = true;
+            true
+        } else {
+            self.err(block, format!(
+                "{} 没有 WiFi，WiFi 模块仅 ESP32 板可用，请换 ESP32 开发板或删除这块",
+                self.board.name));
+            false
+        }
+    }
+
+    /// 通用模块表达式 -> Arduino：摇杆模拟/数字读、
+    /// WiFi 已连接/信号强度；其余扩展表达式不支持点名
+    fn gen_ext_expr(&mut self, block: &Block) -> String {
+        match block.kind.as_str() {
+            "ext_joy_x" | "ext_joy_y" => {
+                let pin = self.ext_pin_code(block);
+                format!("analogRead({pin})")
+            }
+            "ext_joy_pressed" => {
+                // 按下接地（上拉输入），低电平为按下；
+                // 读前设上拉，变量引脚也成立
+                let pin = self.ext_pin_code(block);
+                format!(
+                    "(pinMode({pin}, INPUT_PULLUP), (digitalRead({pin}) == LOW))")
+            }
+            "ext_wifi_connected" => {
+                if self.wifi_board_ok(block) {
+                    "(WiFi.status() == WL_CONNECTED)".into()
+                } else { "false".into() }
+            }
+            "ext_wifi_signal" => {
+                if self.wifi_board_ok(block) {
+                    "WiFi.RSSI()".into()
+                } else { "0".into() }
+            }
+            _ => {
+                self.unsupported(block);
+                "0".into()
+            }
+        }
+    }
+
+    /// 通用模块语句 -> Arduino：引脚来自积木参数，
+    /// 不指向具体板子；自定义导入模块无真机翻译，
+    /// 走 unsupported 真报错点名。
+    fn gen_ext_stmt(&mut self, block: &Block,
+                    indent: usize) -> String {
+        let pad = "  ".repeat(indent);
+        match block.kind.as_str() {
+            // 表达式块单独放语句链：生成表达式语句丢弃结果
+            "ext_joy_x" | "ext_joy_y" | "ext_joy_pressed"
+            | "ext_wifi_connected" | "ext_wifi_signal" => {
+                let expr = self.gen_ext_expr(block);
+                format!("{pad}(void)({expr});\n")
+            }
+            "ext_led_on" | "ext_led_off" | "ext_led_color"
+            | "ext_led_set_brightness" => {
+                self.gen_led_stmt(block, indent)
+            }
+            "ext_servo_angle" | "ext_servo_speed"
+            | "ext_servo_stop" => {
+                self.gen_servo_stmt(block, indent)
+            }
+            "ext_buzzer_beep" => {
+                let pin = self.ext_pin_code(block);
+                let freq = self.ext_num_param(
+                    block, "蜂鸣频率", 31, 8000);
+                format!("{pad}tone({pin}, {freq});\n")
+            }
+            "ext_buzzer_stop" => {
+                let pin = self.ext_pin_code(block);
+                format!("{pad}noTone({pin});\n")
+            }
+            "ext_motor_run" | "ext_motor_reverse" => {
+                // 单引脚 PWM 只能调速，方向由驱动板接线
+                // 决定；速度百分比换算 0-255 占空比。
+                // ESP32 走 rb_pwm_write（ledc/analogWrite
+                // 双分支），其余板 analogWrite
+                let pin = self.ext_pin_code(block);
+                let speed = self.ext_num_param(
+                    block, "电机速度", 0, 100);
+                let duty = format!("({speed}) * 255 / 100");
+                if self.board.is_esp32() {
+                    self.use_pwm = true;
+                    format!("{pad}rb_pwm_write({pin}, {duty});\n")
+                } else {
+                    format!("{pad}analogWrite({pin}, {duty});\n")
+                }
+            }
+            "ext_motor_stop" => {
+                let pin = self.ext_pin_code(block);
+                if self.board.is_esp32() {
+                    self.use_pwm = true;
+                    format!("{pad}rb_pwm_write({pin}, 0);\n")
+                } else {
+                    format!("{pad}analogWrite({pin}, 0);\n")
+                }
+            }
+            "ext_display_text" => {
+                self.use_display = true;
+                let raw = block.value.clone();
+                if block.input.is_none() && raw.trim().is_empty() {
+                    self.err(block,
+                        "显示文本为空，先填文本再下载");
+                    return String::new();
+                }
+                let text = self.ext_text_arg(block, &raw);
+                format!(
+                    "{pad}rb_display.clearDisplay();\n\
+                     {pad}rb_display.setTextSize(1);\n\
+                     {pad}rb_display.setTextColor(SSD1306_WHITE);\n\
+                     {pad}rb_display.setCursor(0, 0);\n\
+                     {pad}rb_display.println({text});\n\
+                     {pad}rb_display.display();\n")
+            }
+            "ext_display_number" => {
+                self.use_display = true;
+                let num = self.param_expr(block, "显示数字");
+                format!(
+                    "{pad}rb_display.clearDisplay();\n\
+                     {pad}rb_display.setTextSize(1);\n\
+                     {pad}rb_display.setTextColor(SSD1306_WHITE);\n\
+                     {pad}rb_display.setCursor(0, 0);\n\
+                     {pad}rb_display.println({num});\n\
+                     {pad}rb_display.display();\n")
+            }
+            "ext_display_clear" => {
+                self.use_display = true;
+                format!(
+                    "{pad}rb_display.clearDisplay();\n\
+                     {pad}rb_display.display();\n")
+            }
+            "ext_display_brightness" => {
+                self.use_display = true;
+                let v = self.ext_num_param(
+                    block, "屏幕亮度", 0, 255);
+                format!(
+                    "{pad}rb_display.ssd1306_command(SSD1306_SETCONTRAST);\n\
+                     {pad}rb_display.ssd1306_command((uint8_t)({v}));\n")
+            }
+            "ext_wifi_connect" => {
+                if !self.wifi_board_ok(block) {
+                    return String::new();
+                }
+                let (name, pass) = block.wifi_name_password();
+                if name.trim().is_empty() {
+                    self.err(block,
+                        "WiFi 名称为空，先填名称再下载");
+                    return String::new();
+                }
+                let name_code = Self::cpp_string(name.trim());
+                // 密码嵌表达式时按表达式，裸文本按字面量
+                let pass_code = if block.input.is_some() {
+                    let e = block.input.clone().unwrap();
+                    self.gen_expr(&e)
+                } else {
+                    Self::cpp_string(&pass)
+                };
+                format!(
+                    "{pad}WiFi.mode(WIFI_STA);\n\
+                     {pad}WiFi.begin({name_code}, {pass_code});\n")
+            }
+            "ext_wifi_disconnect" => {
+                if !self.wifi_board_ok(block) {
+                    return String::new();
+                }
+                format!("{pad}WiFi.disconnect();\n")
+            }
+            _ => {
+                self.unsupported(block);
+                String::new()
+            }
+        }
+    }
+
+    /// 舵机通用模块 -> Arduino Servo 库：对象按固定
+    /// 数字引脚生成，速度为连续舵机 -100..100 换算
+    /// 0-180，停止 detach 断信号
+    fn gen_servo_stmt(&mut self, block: &Block,
+                      indent: usize) -> String {
+        let pad = "  ".repeat(indent);
+        let pin_raw = block.ext_pin();
+        let pin = match pin_raw.parse::<i64>() {
+            Ok(v) if (0..=255).contains(&v) => v.to_string(),
+            _ => {
+                self.err(block, format!(
+                    "舵机引脚「{pin_raw}」不合法，请填固定数字引脚"));
+                return String::new();
+            }
+        };
+        self.use_servo = true;
+        if !self.servo_pins.contains(&pin) {
+            self.servo_pins.push(pin.clone());
+        }
+        let servo = format!("rb_servo_{pin}");
+        match block.kind.as_str() {
+            "ext_servo_angle" => {
+                let angle = self.ext_num_param(
+                    block, "舵机角度", 0, 180);
+                format!(
+                    "{pad}if (!{servo}.attached()) {servo}.attach({pin});\n\
+                     {pad}{servo}.write({angle});\n")
+            }
+            "ext_servo_speed" => {
+                let speed = self.ext_num_param(
+                    block, "舵机速度", -100, 100);
+                format!(
+                    "{pad}if (!{servo}.attached()) {servo}.attach({pin});\n\
+                     {pad}{servo}.write(90 + ({speed}) * 90 / 100);\n")
+            }
+            _ => format!("{pad}{servo}.detach();\n"),
+        }
+    }
+
     /// LED 通用模块 -> Arduino：引脚来自积木参数（默认
     /// 48），按引脚生成 NeoPixel 代码，任何板子都能下载，
     /// 不查板载白名单
@@ -1875,27 +2208,10 @@ impl ArduinoGen {
         }
         let strip = format!("rb_led_strip_{pin}");
         let show = format!("rb_led_show_{pin}()");
-        // 数值参数：字面量查范围，嵌入表达式生成时钳制
-        let mut num_param = |gen: &mut Self, what: &str,
-                             lo: i64, hi: i64| -> String {
-            if block.input.is_none() {
-                if let Ok(v) = block.value.trim().parse::<f64>() {
-                    if v < lo as f64 || v > hi as f64 {
-                        gen.err(block, format!(
-                            "{what} {v} 超出范围 {lo}-{hi}"));
-                    }
-                }
-            }
-            let e = gen.param_expr(block, what);
-            format!("constrain((long)({e}), {lo}, {hi})")
-        };
         match kind {
-            "ext_led_on" => format!("{pad}{show};
-"),
+            "ext_led_on" => format!("{pad}{show};\n"),
             "ext_led_off" => format!(
-                "{pad}{strip}.clear();
-{pad}{strip}.show();
-"),
+                "{pad}{strip}.clear();\n{pad}{strip}.show();\n"),
             "ext_led_color" => {
                 if block.input.is_some() {
                     self.err(block,
@@ -1904,9 +2220,7 @@ impl ArduinoGen {
                 }
                 match parse_led_color_strict(block.value.trim()) {
                     Some([r, g, b]) => format!(
-                        "{pad}rb_led_r_{pin} = {r}; rb_led_g_{pin} = {g}; rb_led_b_{pin} = {b};
-{pad}{show};
-"),
+                        "{pad}rb_led_r_{pin} = {r}; rb_led_g_{pin} = {g}; rb_led_b_{pin} = {b};\n{pad}{show};\n"),
                     None => {
                         self.err(block, format!(
                             "色值「{}」不合法，请用调色板选 #RRGGBB 颜色",
@@ -1916,39 +2230,9 @@ impl ArduinoGen {
                 }
             }
             "ext_led_set_brightness" => {
-                let v = num_param(self, "亮度", 0, 255);
-                format!("{pad}{strip}.setBrightness((uint8_t)({v}));
-{pad}{show};
-")
-            }
-            "ext_led_blink" => {
-                let n = num_param(self, "闪烁次数", 1, 100);
-                self.repeat_counter += 1;
-                let i = self.repeat_counter;
-                format!("{pad}for (long rb_i_{i} = 0; rb_i_{i} < {n}; rb_i_{i}++) {{ {show}; delay(300); {strip}.clear(); {strip}.show(); delay(300); }}
-")
-            }
-            "ext_led_breathe" => {
-                let speed = num_param(self, "呼吸速度", 1, 100);
-                self.repeat_counter += 1;
-                let i = self.repeat_counter;
-                format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} <= 255; rb_i_{i} += 5) {{ {strip}.setBrightness((uint8_t)rb_i_{i}); {show}; delay(max(1L, 51L - ({speed}) / 2)); }}
-{pad}for (int rb_i_{i} = 255; rb_i_{i} >= 0; rb_i_{i} -= 5) {{ {strip}.setBrightness((uint8_t)rb_i_{i}); {show}; delay(max(1L, 51L - ({speed}) / 2)); }}
-")
-            }
-            "ext_led_rainbow" => {
-                let speed = num_param(self, "彩虹速度", 1, 100);
-                self.repeat_counter += 1;
-                let i = self.repeat_counter;
-                format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} < 256; rb_i_{i}++) {{ {strip}.setPixelColor(0, {strip}.ColorHSV((uint16_t)(rb_i_{i} * 256))); {strip}.show(); delay(max(1L, 51L - ({speed}) / 2)); }}
-")
-            }
-            "ext_led_flow" => {
-                let speed = num_param(self, "流水速度", 1, 100);
-                self.repeat_counter += 1;
-                let i = self.repeat_counter;
-                format!("{pad}for (int rb_i_{i} = 0; rb_i_{i} < 24; rb_i_{i}++) {{ {strip}.setPixelColor(0, {strip}.ColorHSV((uint16_t)(rb_i_{i} * 2730))); {strip}.show(); delay(max(20L, 520L - ({speed}) * 5)); }}
-")
+                let v = self.ext_num_param(block, "亮度", 0, 255);
+                format!(
+                    "{pad}{strip}.setBrightness((uint8_t)({v}));\n{pad}{show};\n")
             }
             _ => {
                 self.unsupported(block);

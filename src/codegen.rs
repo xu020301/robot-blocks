@@ -97,13 +97,42 @@ impl Block {
         }
         Some(format!("hw.{name}({})", args.join(", ")))
     }
+    /// 扩展模板替换：{pin}=第一槽（引脚/WiFi 名称，模板里
+    /// 带引号，文本转义后填入；摇杆槽嵌表达式时整段换成
+    /// 表达式代码不带引号），{param}=参数槽（嵌入表达式
+    /// 时同样去引号）。通用模块与自定义模块共用。
+    pub(crate) fn ext_template_code(&self, def: &ExtensionBlock,
+                                    arg: &str, arg_is_expr: bool)
+        -> String {
+        let mut code = def.code.clone();
+        if self.is_unary_expr() {
+            if let Some(e) = &self.input {
+                let pin_expr = e.expr_code();
+                code = code.replace("\"{pin}\"", &pin_expr)
+                    .replace("{pin}", &pin_expr);
+            }
+        }
+        if code.contains("{pin}") {
+            let pin = self.ext_pin()
+                .replace('\\', "\\\\").replace('"', "\\\"");
+            code = code.replace("{pin}", &pin);
+        }
+        if arg_is_expr {
+            code = code.replace("\"{param}\"", arg);
+        }
+        code.replace("{param}", arg)
+    }
     pub(crate) fn expr_code(&self) -> String {
         if let Some(code) = self.hw_code() { return code; }
         if let Some(def) = ext_block_def(&self.kind) {
             let v = self.value.trim();
-            return def.code.replace("{pin}", &self.led_pin())
-                .replace("{param}",
-                if v.is_empty() { "None" } else { v });
+            return self.ext_template_code(&def,
+                if v.is_empty() { "None" } else { v }, false);
+        }
+        if self.kind.starts_with("ext_") {
+            // 已删除/未导入的扩展积木：预览占位 None，
+            // 下载与试运行真报错点名（见下载拦截/未知积木）
+            return "None".into();
         }
         match self.kind.as_str() {
             "hw_pin" => Self::hw_code_arg(&self.value, 'p'),
@@ -502,18 +531,30 @@ impl Block {
                     "continue" => "continue".into(),
                     _ if ext_block_def(&self.kind).is_some() => {
                         let def = ext_block_def(&self.kind).unwrap();
-                        // 文本参数手填时自动加引号；嵌入表达式/已带引号不重复
-                        let arg = if matches!(self.kind.as_str(),
-                            "ext_led_on" | "ext_led_off")
+                        // 文本参数手填时自动加引号；嵌入表达式/已带引号不重复。
+                        // 单槽引脚块旧程序空值回退默认引脚；
+                        // WiFi 旧单槽 value 是名称，密码按空处理
+                        let arg = if self.is_ext_pin_only()
                             && p == "None" {
-                            self.led_pin()
+                            self.ext_pin()
+                        } else if self.kind == "ext_wifi_connect"
+                            && self.input.is_none() {
+                            let (_, pass) = self.wifi_name_password();
+                            format!("\"{}\"",
+                                pass.replace('\\', "\\\\")
+                                    .replace('"', "\\\""))
                         } else if def.param_text && self.input.is_none()
                             && p != "None" && !p.starts_with('"')
                             && !p.starts_with('\'') {
-                            format!("\"{}\"", p.replace('"', "\\\""))
+                            format!("\"{}\"", p.replace('\\', "\\\\")
+                                .replace('"', "\\\""))
                         } else { p.clone() };
-                        def.code.replace("{pin}", &self.led_pin()).replace("{param}", &arg)
+                        self.ext_template_code(&def, &arg,
+                                               self.input.is_some())
                     }
+                    _ if self.kind.starts_with("ext_") => format!(
+                        "# 错误：未知积木「{}」({})，已删除或未导入，请删除后再下载",
+                        self.label, self.kind),
                     _ => format!("# {}", self.label),
                 };
                 out += &format!("{pad}{line}\n");
@@ -564,9 +605,9 @@ pub(crate) fn generated_code_for(canvas: &[Block],
                              target_lang: TargetLang) -> String {
     let mut code = match target_lang {
         TargetLang::Python => String::from(
-            "# 目标：Python\nfrom robot import car, servo\nimport time\nimport math\nimport random\n\n"),
+            "# 目标：Python\nimport time\nimport math\nimport random\n# 通用模块积木（舵机/LED/蜂鸣器/电机/显示屏/摇杆/WiFi）下载时注入板端驱动，桌面 Python 无此硬件接口\n\n"),
         TargetLang::MicroPython => String::from(
-            "# 目标：MicroPython（语法子集；input/列表方法需板端支持）\nimport time\nimport math\nimport urandom\ndef _randint(a, b):\n    return a + urandom.getrandbits(16) % (b - a + 1)\n# from robot import car, servo  # 按板端驱动启用\n\n"),
+            "# 目标：MicroPython（语法子集；input/列表方法需板端支持）\nimport time\nimport math\nimport urandom\ndef _randint(a, b):\n    return a + urandom.getrandbits(16) % (b - a + 1)\n\n"),
     };
     if canvas.iter().any(block_has_hw) {
         code += "# 硬件通用接口 hw.*：占位接口，需由导入的开发板驱动提供映射后才能上真机\n\n";
@@ -581,6 +622,14 @@ pub(crate) fn generated_code_for(canvas: &[Block],
         names.sort(); names.dedup();
         code += &format!("# 警告：扩展「{}」已停用，画布上仍有其积木\n\n",
                          names.join("、"));
+    }
+    let unknown_ext = unknown_ext_kinds_in_canvas(canvas);
+    if !unknown_ext.is_empty() {
+        let names: Vec<String> = unknown_ext.iter()
+            .map(|(k, l)| format!("「{l}」({k})")).collect();
+        code += &format!(
+            "# 错误：未知积木 {}，已删除或未导入，请删除后再下载\n\n",
+            names.join("、"));
     }
     // 模块定义先生成，保证调用在定义之后；定义后面挂的语句链
     // 不随定义提升，按原顺序在主流程生成（与试运行一致）
@@ -878,10 +927,270 @@ hw = _RobotBlocksHW()
 
 "##;
 
+/// 通用 MicroPython 模块驱动：舵机/LED/蜂鸣器/电机/
+/// 显示屏(I2C SSD1306)/摇杆/WiFi，随 main.py 一起下载
+/// 注入，引脚来自积木参数、不绑定某块开发板。只在画布
+/// 真用到通用模块积木时注入。
+pub(crate) const MICROPYTHON_MODULE_DRIVER: &str = r##"# RobotBlocks 通用模块驱动（随 main.py 下载注入）：
+# 舵机/LED/蜂鸣器/电机/显示屏(I2C SSD1306)/摇杆/WiFi。
+# 引脚来自积木参数，不绑定某块开发板；各模块按需导入
+# 板端库，缺库时真报错。电机单引脚只能 PWM 调速，
+# 方向由驱动板接线决定（反转块同为 PWM 驱动）。
+import machine as _machine
+
+def _rb_pin_id(pin):
+    if isinstance(pin, bool):
+        raise ValueError('引脚标识不合法')
+    if isinstance(pin, int):
+        return pin
+    text = str(pin).strip().upper().replace(' ', '')
+    if text.startswith('GPIO') and text[4:].isdigit():
+        return int(text[4:])
+    if text.startswith('D') and text[1:].isdigit():
+        return int(text[1:])
+    if text.isdigit():
+        return int(text)
+    if not text:
+        raise ValueError('引脚标识不能为空')
+    return text
+
+_rb_pwms = {}
+
+def _rb_pwm(pin, freq):
+    number = _rb_pin_id(pin)
+    pwm = _rb_pwms.get(number)
+    if pwm is None:
+        try:
+            pwm = _machine.PWM(_machine.Pin(number), freq=freq, duty_u16=0)
+        except TypeError:
+            pwm = _machine.PWM(_machine.Pin(number), freq=freq)
+        _rb_pwms[number] = pwm
+    elif pwm.freq() != freq:
+        pwm.freq(freq)
+    return pwm
+
+def _rb_duty(pwm, percent):
+    percent = max(0.0, min(100.0, float(percent)))
+    if hasattr(pwm, 'duty_u16'):
+        pwm.duty_u16(int(percent * 65535 / 100))
+    else:
+        pwm.duty(int(percent * 1023 / 100))
+
+def _rb_pwm_stop(pin):
+    number = _rb_pin_id(pin)
+    pwm = _rb_pwms.pop(number, None)
+    if pwm is not None:
+        _rb_duty(pwm, 0)
+        try:
+            pwm.deinit()
+        except Exception:
+            pass
+
+class _RBServo:
+    def angle(self, pin, angle):
+        if angle < 0 or angle > 180:
+            raise ValueError('舵机角度须为 0 到 180')
+        # 50Hz，0.5ms-2.5ms 脉宽对应 0-180 度
+        _rb_duty(_rb_pwm(pin, 50), (500 + angle * 2000 / 180) / 200)
+    def speed(self, pin, speed):
+        if speed < -100 or speed > 100:
+            raise ValueError('舵机速度须为 -100 到 100')
+        self.angle(pin, 90 + speed * 0.9)
+    def stop(self, pin):
+        _rb_pwm_stop(pin)
+
+class _RBLED:
+    def __init__(self):
+        self._strips = {}
+        self._state = {}
+    def _strip(self, pin):
+        number = _rb_pin_id(pin)
+        strip = self._strips.get(number)
+        if strip is None:
+            from neopixel import NeoPixel
+            strip = NeoPixel(_machine.Pin(number), 1)
+            self._strips[number] = strip
+            self._state[number] = [255, 255, 255, 255]
+        return number, strip
+    def _show(self, pin):
+        number, strip = self._strip(pin)
+        r, g, b, bright = self._state[number]
+        strip[0] = (r * bright // 255, g * bright // 255,
+                    b * bright // 255)
+        strip.write()
+    def on(self, pin):
+        self._show(pin)
+    def off(self, pin):
+        number, strip = self._strip(pin)
+        strip[0] = (0, 0, 0)
+        strip.write()
+    def set_color(self, pin, color):
+        number, strip = self._strip(pin)
+        if isinstance(color, str):
+            text = color.strip().lstrip('#')
+            if len(text) != 6:
+                raise ValueError('色值须为 #RRGGBB')
+            rgb = [int(text[i:i + 2], 16) for i in (0, 2, 4)]
+        else:
+            rgb = [int(c) for c in color]
+        if len(rgb) != 3 or any(c < 0 or c > 255 for c in rgb):
+            raise ValueError('色值分量须为 0 到 255')
+        self._state[number][0:3] = rgb
+        self._show(pin)
+    def set_brightness(self, pin, brightness):
+        if brightness < 0 or brightness > 255:
+            raise ValueError('LED 亮度须为 0 到 255')
+        number, strip = self._strip(pin)
+        self._state[number][3] = int(brightness)
+        self._show(pin)
+
+class _RBBuzzer:
+    def beep(self, pin, frequency):
+        if frequency < 31 or frequency > 8000:
+            raise ValueError('蜂鸣频率须为 31 到 8000 Hz')
+        _rb_duty(_rb_pwm(pin, int(frequency)), 50)
+    def stop(self, pin):
+        _rb_pwm_stop(pin)
+
+class _RBMotor:
+    def run(self, pin, speed):
+        if speed < 0 or speed > 100:
+            raise ValueError('电机速度须为 0 到 100')
+        _rb_duty(_rb_pwm(pin, 1000), speed)
+    def reverse(self, pin, speed):
+        # 单引脚 PWM 只能调速，方向由驱动板接线决定
+        self.run(pin, speed)
+    def stop(self, pin):
+        _rb_pwm_stop(pin)
+
+class _RBDisplay:
+    # I2C SSD1306 128x64，地址自动探测 0x3C/0x3D，
+    # 用板端默认 I2C 引脚，不写死某块板
+    def __init__(self):
+        self._i2c = None
+        self._addr = 0x3C
+        self._fb = None
+        self._buf = None
+    def _ensure(self):
+        if self._fb is not None:
+            return
+        import framebuf
+        self._i2c = _machine.I2C(0)
+        found = self._i2c.scan()
+        if 0x3D in found and 0x3C not in found:
+            self._addr = 0x3D
+        for cmd in (0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00,
+                    0x40, 0x8D, 0x14, 0x20, 0x00, 0xA1, 0xC8,
+                    0xDA, 0x12, 0x81, 0xCF, 0xD9, 0xF1, 0xDB,
+                    0x40, 0xA4, 0xA6, 0xAF):
+            self._cmd(cmd)
+        self._buf = bytearray(128 * 64 // 8)
+        self._fb = framebuf.FrameBuffer(
+            self._buf, 128, 64, framebuf.MONO_VLSB)
+        self.clear()
+    def _cmd(self, cmd):
+        self._i2c.writeto(self._addr, bytes([0x00, cmd]))
+    def _flush(self):
+        self._cmd(0x21); self._cmd(0); self._cmd(127)
+        self._cmd(0x22); self._cmd(0); self._cmd(7)
+        for i in range(0, len(self._buf), 16):
+            self._i2c.writeto(
+                self._addr, b'\x40' + self._buf[i:i + 16])
+    def show_text(self, text):
+        self._ensure()
+        self._fb.fill(0)
+        for i, line in enumerate(str(text).split('\n')[:6]):
+            self._fb.text(line, 0, i * 10, 1)
+        self._flush()
+    def show_number(self, number):
+        self.show_text(str(number))
+    def clear(self):
+        self._ensure()
+        self._fb.fill(0)
+        self._flush()
+    def set_brightness(self, brightness):
+        if brightness < 0 or brightness > 255:
+            raise ValueError('屏幕亮度须为 0 到 255')
+        self._ensure()
+        self._cmd(0x81)
+        self._cmd(int(brightness))
+
+class _RBJoystick:
+    def __init__(self):
+        self._adcs = {}
+    def _read(self, pin):
+        number = _rb_pin_id(pin)
+        adc = self._adcs.get(number)
+        if adc is None:
+            adc = _machine.ADC(_machine.Pin(number))
+            try:
+                adc.atten(_machine.ADC.ATTN_11DB)
+            except Exception:
+                pass
+            self._adcs[number] = adc
+        if hasattr(adc, 'read_u16'):
+            return adc.read_u16() >> 4
+        return adc.read()
+    def x(self, pin):
+        return self._read(pin)
+    def y(self, pin):
+        return self._read(pin)
+    def pressed(self, pin):
+        # 按下接地（上拉输入），低电平为按下
+        try:
+            target = _machine.Pin(
+                _rb_pin_id(pin), _machine.Pin.IN,
+                _machine.Pin.PULL_UP)
+        except Exception:
+            target = _machine.Pin(_rb_pin_id(pin), _machine.Pin.IN)
+        return target.value() == 0
+
+class _RBWifi:
+    def __init__(self):
+        self._wlan = None
+    def _ensure(self):
+        if self._wlan is None:
+            import network
+            self._wlan = network.WLAN(network.STA_IF)
+            self._wlan.active(True)
+        return self._wlan
+    def connect(self, name, password):
+        if not str(name).strip():
+            raise ValueError('WiFi 名称不能为空')
+        wlan = self._ensure()
+        if password:
+            wlan.connect(str(name), str(password))
+        else:
+            wlan.connect(str(name))
+    def disconnect(self):
+        self._ensure().disconnect()
+    def is_connected(self):
+        return self._ensure().isconnected()
+    def signal_strength(self):
+        # 未连接返回 -100（无信号），连接时为 RSSI dBm
+        wlan = self._ensure()
+        if not wlan.isconnected():
+            return -100
+        try:
+            return wlan.status('rssi')
+        except Exception:
+            return -100
+
+servo = _RBServo()
+led = _RBLED()
+buzzer = _RBBuzzer()
+motor = _RBMotor()
+display = _RBDisplay()
+joystick = _RBJoystick()
+wifi = _RBWifi()
+
+"##;
+
 /// 生成可直接下载到开发板 main.py 的 MicroPython 程序（通用，
-/// 不绑定某块板）。停用扩展残留、没有真机驱动的示例扩展在
-/// 下载前拦下真报错，
-/// 不把注定 NameError 的程序写进板子装成功。
+/// 不绑定某块板）。停用扩展残留、已删除的未知积木、没有
+/// 真机驱动的自定义模块在下载前拦下真报错；通用模块
+/// （舵机/LED/蜂鸣器/电机/显示屏/摇杆/WiFi）注入板端
+/// 驱动放行，不把注定 NameError 的程序写进板子装成功。
 pub(crate) fn micropython_download_code_for(
     canvas: &[Block], enabled_extensions: &[String])
     -> Result<String, String> {
@@ -896,20 +1205,47 @@ pub(crate) fn micropython_download_code_for(
             "扩展已停用，画布上残留积木 {}，请启用或删除后再下载",
             disabled.join("、")));
     }
+    let unknown = unknown_ext_kinds_in_canvas(canvas);
+    if !unknown.is_empty() {
+        let names: Vec<String> = unknown.iter()
+            .map(|(k, l)| format!("「{l}」({k})")).collect();
+        return Err(format!(
+            "未知积木 {} 已删除或未导入，请删除后再下载",
+            names.join("、")));
+    }
+    // 自定义导入模块只有积木定义数据、没有板端驱动，
+    // 下载真报错点名；内置通用模块注入驱动放行
+    const GENERIC_MODULES: [&str; 7] = [
+        "servo", "led", "buzzer", "motor", "display",
+        "joystick", "wifi"];
+    let custom: Vec<String> = ext_kinds_in_canvas(canvas)
+        .iter().filter_map(|k| ext_block_def(k))
+        .filter(|d| !GENERIC_MODULES.contains(
+            &d.extension_id.as_str()))
+        .map(|d| format!("「{}」的{}",
+                         extension_name(&d.extension_id), d.label))
+        .collect();
+    if !custom.is_empty() {
+        return Err(format!(
+            "{} 没有通用真机驱动，不能下载；请改用硬件/通用模块积木",
+            custom.join("、")));
+    }
+    let use_modules = ext_kinds_in_canvas(canvas)
+        .iter().filter_map(|k| ext_block_def(k))
+        .any(|d| GENERIC_MODULES.contains(
+            &d.extension_id.as_str()));
     let mut code = generated_code_for(
         canvas, enabled_extensions, TargetLang::MicroPython);
+    // 旧传感器表达式（非 ext_ 的历史 kind）同样没有驱动
     for (needle, name) in [
-        ("car.", "智能小车"), ("servo[", "舵机"),
-        ("led.", "LED灯"), ("buzzer.", "蜂鸣器"),
-        ("motor.", "电机"), ("display.", "显示屏"),
-        ("joystick.", "按键/摇杆"), ("wifi.", "WiFi/物联网"),
+        ("car.", "智能小车旧积木"), ("servo[", "舵机旧积木"),
         ("ultrasonic.", "超声波"), ("line_sensor.", "巡线传感器"),
         ("light_sensor.", "光线传感器"),
-        ("temperature.", "温度"), ("button.", "按键"),
+        ("button.is_pressed", "按键"),
     ] {
         if code.contains(needle) {
             return Err(format!(
-                "「{name}」积木没有通用真机驱动，不能下载；请改用硬件引脚积木，或导入带真机代码模板的模块"));
+                "「{name}」积木没有通用真机驱动，不能下载；请改用硬件引脚积木"));
         }
     }
     code = code.replace(
@@ -927,6 +1263,9 @@ pub(crate) fn micropython_download_code_for(
     }
     if code.contains("hw.") {
         out += MICROPYTHON_HW_DRIVER;
+    }
+    if use_modules {
+        out += MICROPYTHON_MODULE_DRIVER;
     }
     out += &code;
     Ok(out)

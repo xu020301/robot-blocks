@@ -2144,12 +2144,38 @@ impl Block {
             return self.hw_eval(vars, out, modules, depth);
         }
         if let Some(def) = ext_block_def(&self.kind) {
+            // 摇杆引脚真校验（模拟值明说，非真机数据）：
+            // 槽内嵌表达式时求值后校验引脚标识
+            if ext_default_pin(&self.kind).is_some() {
+                if let Some(e) = &self.input {
+                    let v = e.eval_expr(vars, out, modules, depth)?;
+                    let ok = match &v {
+                        Value::Num(n) => *n >= 0.0
+                            && n.fract() == 0.0,
+                        Value::Str(t) =>
+                            Self::hw_pin_key(t).is_some(),
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(format!(
+                            "引脚「{}」不合法，可填数字/D13/A0/GPIO21 等",
+                            v.display()));
+                    }
+                } else {
+                    self.validate_ext_pin()?;
+                }
+            }
             return match def.sim {
                 Some(v) if def.bool_expr => Ok(Value::Bool(v != 0.0)),
                 Some(v) => Ok(Value::Num(v)),
                 None => Err(format!(
                     "扩展积木「{}」没有模拟值，试运行无法求值", def.label)),
             };
+        }
+        if self.kind.starts_with("ext_") {
+            return Err(format!(
+                "未知积木「{}」（{}），已删除或未导入，无法试运行",
+                self.label, self.kind));
         }
         match self.kind.as_str() {
             "math_number" => py_number_value(&self.value)
@@ -4201,38 +4227,68 @@ impl Block {
                 Flow::Normal
             }
             _ if ext_block_def(&self.kind).is_some() => {
-                // 扩展语句试运行为模拟执行：只校验参数真报错，不装样子输出动作
-                if self.has_param() {
-                    let def = ext_block_def(&self.kind).unwrap();
-                    // LED 通用模块引脚真校验：非数字真报错
-                    if self.kind.starts_with("ext_led_")
-                        && self.led_pin().parse::<i64>().is_err() {
-                        out.push(format!(
-                            "错误：LED 引脚「{}」不是数字",
-                            self.led_pin()));
+                // 通用模块语句试运行为模拟执行：引脚/范围/
+                // 文本真校验报错，不装样子输出动作
+                let def = ext_block_def(&self.kind).unwrap();
+                // 引脚真校验：单槽引脚块嵌表达式时求值校验，
+                // 其余按槽文本校验（旧程序空引脚回退默认值）
+                if ext_default_pin(&self.kind).is_some() {
+                    let pin_check = if self.is_ext_pin_only()
+                        && self.input.is_some() {
+                        match self.eval_param(
+                            vars, out, modules, depth) {
+                            Ok(Value::Num(n)) if n >= 0.0
+                                && n.fract() == 0.0 => Ok(()),
+                            Ok(Value::Str(t))
+                                if Self::hw_pin_key(&t)
+                                    .is_some() => Ok(()),
+                            Ok(v) => Err(format!(
+                                "引脚「{}」不合法，可填数字/D13/A0/GPIO21 等",
+                                v.display())),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        self.validate_ext_pin()
+                    };
+                    if let Err(e) = pin_check {
+                        out.push(format!("错误：{e}"));
                         return Flow::Normal;
                     }
-                    // 文本参数（显示文本/WiFi名称/消息）按文本校验，空值真报错
-                    let check = if matches!(self.kind.as_str(),
-                        "ext_led_on" | "ext_led_off") {
-                        Ok(0.0)
+                }
+                if self.has_param() && !self.is_ext_pin_only()
+                    && !def.expr {
+                    // 文本参数（显示文本/WiFi 密码）按文本
+                    // 校验；WiFi 名称非空、密码可空（开放网络）
+                    let check = if self.kind == "ext_wifi_connect" {
+                        let (name, _) = self.wifi_name_password();
+                        if name.trim().is_empty() {
+                            Err("空值：WiFi 名称未填写".to_string())
+                        } else if self.input.is_some() {
+                            self.eval_param(
+                                vars, out, modules, depth)
+                                .map(|_| 0.0)
+                        } else { Ok(0.0) }
                     } else if self.kind == "ext_led_color"
                         && self.input.is_none() {
                         // 色值真解析，旧值/非法回退默认色不报错
                         let _ = parse_led_color(&self.value);
                         Ok(0.0)
                     } else if def.param_text {
-                        if self.input.is_none() && self.value.trim().is_empty() {
+                        if self.input.is_none()
+                            && self.value.trim().is_empty() {
                             Err("空值：文本参数未填写".to_string())
                         } else {
-                            self.eval_param(vars, out, modules, depth)
+                            self.eval_param(
+                                vars, out, modules, depth)
                                 .map(|_| 0.0)
                         }
                     } else {
-                        self.eval_param_num(vars, out, modules, depth)
+                        self.eval_param_num(
+                            vars, out, modules, depth)
                     };
-                    // 范围槽（舵机角度/速度/亮度/音量等）嵌入
-                    // 变量算出超范围值时同样真报错，不静默钳制
+                    // 范围槽（舵机角度/速度、电机速度、蜂鸣
+                    // 频率、亮度）嵌入变量算出超范围值时
+                    // 同样真报错，不静默钳制
                     let check = match (check, self.slot_range(
                         EditField::Value)) {
                         (Ok(v), Some((lo, hi)))
@@ -4242,7 +4298,8 @@ impl Block {
                         (other, _) => other,
                     };
                     if let Err(e) = check {
-                        out.push(format!("错误：{e}（{}参数）", self.label));
+                        out.push(format!(
+                            "错误：{e}（{}参数）", self.label));
                     }
                 }
                 Flow::Normal

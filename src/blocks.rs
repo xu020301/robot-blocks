@@ -406,7 +406,7 @@ pub(crate) fn module_blocks_lang(name: &str, en: bool) -> Vec<Block> {
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub(crate) struct ExtensionBlock {
-    pub(crate) kind: String,              // 全局唯一，如 ext_car_forward
+    pub(crate) kind: String,              // 全局唯一，如 ext_servo_angle
     pub(crate) label: String,             // 积木显示文字（参数名写在标签里）
     #[serde(default)]
     pub(crate) default_value: String,     // 参数槽默认值（空 = 空值，试运行真报错）
@@ -433,8 +433,8 @@ pub(crate) struct ExtensionSection { pub(crate) title: String, pub(crate) blocks
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub(crate) struct Extension {
-    pub(crate) id: String,                // 全局唯一，如 smart_car
-    pub(crate) name: String,              // 分类显示名，如 智能小车
+    pub(crate) id: String,                // 全局唯一，如 servo
+    pub(crate) name: String,              // 分类显示名，如 舵机
     #[serde(default)]
     pub(crate) description: String,
     #[serde(default)]
@@ -449,134 +449,101 @@ pub(crate) struct Extension {
     pub(crate) sections: Vec<ExtensionSection>,
 }
 
-/// 内置扩展：已开通功能模块（智能小车/传感器/舵机等）。
-/// 开发板不再做模块 app（OpenMV/K230/ESP32-S3/Arduino/Pico/
-/// 智能小车主控六卡已去掉，2026-12-25）：板子在串口菜单
-/// 开发板选择器里选，硬件积木走通用硬件分类。
+/// 通用模块积木的默认引脚：双槽块存 left_text、单槽块存
+/// value、摇杆表达式存 left_text；旧程序无引脚时回退此值，
+/// 不崩。引脚只是积木参数，不指向具体开发板。
+pub(crate) fn ext_default_pin(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "ext_led_on" | "ext_led_off" | "ext_led_color"
+        | "ext_led_set_brightness" => "48",
+        "ext_servo_angle" | "ext_servo_speed"
+        | "ext_servo_stop" => "9",
+        "ext_buzzer_beep" | "ext_buzzer_stop" => "8",
+        "ext_motor_run" | "ext_motor_reverse"
+        | "ext_motor_stop" => "5",
+        "ext_joy_x" => "A0",
+        "ext_joy_y" => "A1",
+        "ext_joy_pressed" => "2",
+        _ => return None,
+    })
+}
+
+/// 内置扩展：通用功能模块（舵机/LED/蜂鸣器/电机/显示屏/
+/// 摇杆/WiFi）。积木自带引脚参数、无板型指向；没有可读
+/// 状态的不设假传感块，传感块试运行模拟值明说。
+/// 开发板不再做模块 app：板子在串口菜单开发板选择器里选，
+/// 硬件积木走通用硬件分类。代码模板 {pin}=第一槽（引脚，
+/// WiFi 连接为名称）、{param}=第二槽/单槽参数。
 pub(crate) fn builtin_extensions() -> Vec<Extension> {
     vec![
-
-        Extension { id: "smart_car".into(), name: "智能小车".into(),
-            description: "小车移动控制（car 驱动）".into(), category: "运动控制".into(), icon: "车".into(), tags: "小车 移动 前进 转弯 car".into(),
-            available: true, colour: [231, 76, 60], sections: vec![
-            ExtensionSection { title: "移动".into(), blocks: vec![
-                ExtensionBlock::stmt("ext_car_forward", "小车前进 速度", "car.forward({param})"),
-                ExtensionBlock::stmt("ext_car_backward", "小车后退 速度", "car.backward({param})"),
-                ExtensionBlock::stmt("ext_car_turn_left", "小车左转 角度", "car.turn_left({param})"),
-                ExtensionBlock::stmt("ext_car_turn_right", "小车右转 角度", "car.turn_right({param})"),
-                ExtensionBlock::stmt_no_param("ext_car_stop", "小车停止", "car.stop()"),
-            ]},
-            ExtensionSection { title: "速度".into(), blocks: vec![
-                ExtensionBlock::stmt("ext_car_set_speed", "设置小车速度", "car.set_speed({param})"),
-            ]},
-        ]},
-        Extension { id: "sensors".into(), name: "传感器".into(),
-            description: "超声波/巡线/光线/按键/温度读数（试运行为模拟值）".into(), category: "感知输入".into(), icon: "感".into(), tags: "传感器 超声波 巡线 光线 温度 sensor".into(),
-            available: true, colour: [0, 172, 193], sections: vec![
-            ExtensionSection { title: "传感器读数".into(), blocks: vec![
-                ExtensionBlock::sensor("ext_sensor_ultrasonic", "超声波距离",
-                    "ultrasonic.distance_cm()", 30.0),
-                ExtensionBlock::sensor("ext_sensor_line", "巡线传感器",
-                    "line_sensor.read()", 0.0),
-                ExtensionBlock::sensor("ext_sensor_light", "光线传感器",
-                    "light_sensor.read()", 500.0),
-                ExtensionBlock::sensor("ext_sensor_temperature", "温度",
-                    "temperature.read()", 25.0),
-                ExtensionBlock::bool_sensor("ext_sensor_button", "按键按下",
-                    "button.is_pressed()", false),
-            ]},
-        ]},
         Extension { id: "servo".into(), name: "舵机".into(),
-            description: "舵机角度与速度控制（servo 驱动）".into(), category: "运动控制".into(), icon: "舵".into(), tags: "舵机 角度 servo".into(),
+            description: "舵机角度与速度控制（引脚参数，通用）".into(), category: "运动控制".into(), icon: "舵".into(), tags: "舵机 角度 速度 引脚 servo".into(),
             available: true, colour: [63, 81, 181], sections: vec![
             ExtensionSection { title: "舵机控制".into(), blocks: vec![
-                ExtensionBlock::stmt("ext_servo_angle", "舵机转到 角度", "servo[0].angle({param})"),
-                ExtensionBlock::stmt("ext_servo_speed", "设置舵机速度", "servo[0].speed({param})"),
-                ExtensionBlock::stmt_no_param("ext_servo_stop", "舵机停止", "servo[0].stop()"),
-                ExtensionBlock::sensor("ext_servo_read", "舵机当前角度",
-                    "servo[0].angle()", 90.0),
+                ExtensionBlock::stmt("ext_servo_angle", "舵机转到 引脚 角度", "servo.angle(\"{pin}\", {param})").with_default("90"),
+                ExtensionBlock::stmt("ext_servo_speed", "舵机速度 引脚 速度", "servo.speed(\"{pin}\", {param})").with_default("50"),
+                ExtensionBlock::stmt("ext_servo_stop", "舵机停止 引脚", "servo.stop(\"{param}\")").with_default("9"),
             ]},
         ]},
         // LED 是通用模块：积木自带引脚参数（默认 48 可改），
         // 不指向具体板子；灯没有可读状态，不设假传感块
         Extension { id: "led".into(), name: "LED灯".into(),
-            description: "RGB LED/灯带颜色、亮度与灯光效果".into(), category: "声光显示".into(), icon: "灯".into(), tags: "LED 灯 光 颜色 亮度 闪烁 呼吸 彩虹 流水 灯带".into(),
+            description: "RGB LED/灯带颜色与亮度（引脚参数，通用）".into(), category: "声光显示".into(), icon: "灯".into(), tags: "LED 灯 光 颜色 亮度 灯带 引脚".into(),
             available: true, colour: [255, 193, 7], sections: vec![
             ExtensionSection { title: "基础控制".into(), blocks: vec![
-                ExtensionBlock::stmt("ext_led_on", "点亮LED 引脚", "led.on({param})").with_default("48"),
-                ExtensionBlock::stmt("ext_led_off", "熄灭LED 引脚", "led.off({param})").with_default("48"),
-                ExtensionBlock::stmt_text("ext_led_color", "设置LED颜色 引脚 色值", "led.set_color({pin}, {param})").with_default("#FF0000"),
-                ExtensionBlock::stmt("ext_led_set_brightness", "设置LED亮度 引脚 亮度", "led.set_brightness({pin}, {param})").with_default("128"),
-            ]},
-            ExtensionSection { title: "灯光效果".into(), blocks: vec![
-                ExtensionBlock::stmt("ext_led_blink", "LED闪烁 引脚 次数", "led.blink({pin}, {param})").with_default("3"),
-                ExtensionBlock::stmt("ext_led_breathe", "LED呼吸灯 引脚 速度", "led.breathe({pin}, {param})").with_default("50"),
-                ExtensionBlock::stmt("ext_led_rainbow", "LED彩虹灯 引脚 速度", "led.rainbow({pin}, {param})").with_default("50"),
-                ExtensionBlock::stmt("ext_led_flow", "LED流水灯 引脚 速度", "led.flow({pin}, {param})").with_default("50"),
+                ExtensionBlock::stmt("ext_led_on", "点亮LED 引脚", "led.on(\"{param}\")").with_default("48"),
+                ExtensionBlock::stmt("ext_led_off", "熄灭LED 引脚", "led.off(\"{param}\")").with_default("48"),
+                ExtensionBlock::stmt_text("ext_led_color", "设置LED颜色 引脚 色值", "led.set_color(\"{pin}\", {param})").with_default("#FF0000"),
+                ExtensionBlock::stmt("ext_led_set_brightness", "设置LED亮度 引脚 亮度", "led.set_brightness(\"{pin}\", {param})").with_default("128"),
             ]},
         ]},
-        Extension { id: "buzzer".into(), name: "蜂鸣器/音乐".into(),
-            description: "蜂鸣、音符、旋律与音量控制".into(), category: "声光显示".into(), icon: "音".into(), tags: "蜂鸣器 音乐 音符 旋律 声音 buzzer".into(),
+        Extension { id: "buzzer".into(), name: "蜂鸣器".into(),
+            description: "蜂鸣器频率控制（引脚参数，通用）".into(), category: "声光显示".into(), icon: "音".into(), tags: "蜂鸣器 声音 频率 引脚 buzzer".into(),
             available: true, colour: [156, 39, 176], sections: vec![
             ExtensionSection { title: "声音控制".into(), blocks: vec![
-                ExtensionBlock::stmt("ext_buzzer_beep", "蜂鸣 频率", "buzzer.beep({param})"),
-                ExtensionBlock::stmt("ext_buzzer_note", "播放音符 音高", "buzzer.play_note({param})"),
-                ExtensionBlock::stmt("ext_buzzer_melody", "播放旋律 编号", "buzzer.play_melody({param})"),
-                ExtensionBlock::stmt("ext_buzzer_volume", "设置音量", "buzzer.set_volume({param})"),
-                ExtensionBlock::stmt_no_param("ext_buzzer_stop", "停止声音", "buzzer.stop()"),
-                ExtensionBlock::sensor("ext_buzzer_volume_read", "当前音量", "buzzer.volume()", 50.0),
+                ExtensionBlock::stmt("ext_buzzer_beep", "蜂鸣 引脚 频率", "buzzer.beep(\"{pin}\", {param})").with_default("440"),
+                ExtensionBlock::stmt("ext_buzzer_stop", "停止蜂鸣 引脚", "buzzer.stop(\"{param}\")").with_default("8"),
             ]},
         ]},
         Extension { id: "motor".into(), name: "电机".into(),
-            description: "直流电机转动、反转与编码器读数".into(), category: "运动控制".into(), icon: "电".into(), tags: "电机 马达 转动 编码器 motor".into(),
+            description: "直流电机 PWM 转动/反转/停止（引脚参数，通用）".into(), category: "运动控制".into(), icon: "电".into(), tags: "电机 马达 转动 反转 PWM 引脚 motor".into(),
             available: true, colour: [121, 85, 72], sections: vec![
             ExtensionSection { title: "电机控制".into(), blocks: vec![
-                ExtensionBlock::stmt("ext_motor_run", "电机转动 速度", "motor.run({param})"),
-                ExtensionBlock::stmt("ext_motor_reverse", "电机反转 速度", "motor.reverse({param})"),
-                ExtensionBlock::stmt("ext_motor_degrees", "电机转动 角度", "motor.rotate_degrees({param})"),
-                ExtensionBlock::stmt_no_param("ext_motor_stop", "电机停止", "motor.stop()"),
-                ExtensionBlock::sensor("ext_motor_encoder", "电机编码器读数", "motor.encoder()", 0.0),
-                ExtensionBlock::bool_sensor("ext_motor_is_running", "电机转动中", "motor.is_running()", false),
+                ExtensionBlock::stmt("ext_motor_run", "电机转动 引脚 速度", "motor.run(\"{pin}\", {param})").with_default("50"),
+                ExtensionBlock::stmt("ext_motor_reverse", "电机反转 引脚 速度", "motor.reverse(\"{pin}\", {param})").with_default("50"),
+                ExtensionBlock::stmt("ext_motor_stop", "电机停止 引脚", "motor.stop(\"{param}\")").with_default("5"),
             ]},
         ]},
         Extension { id: "display".into(), name: "显示屏".into(),
-            description: "屏幕显示文本/数字、清屏与亮度".into(), category: "声光显示".into(), icon: "屏".into(), tags: "显示屏 屏幕 OLED LCD 文本 display".into(),
+            description: "I2C SSD1306 通用显示屏：文本/数字/清屏/亮度".into(), category: "声光显示".into(), icon: "屏".into(), tags: "显示屏 屏幕 OLED SSD1306 I2C 文本 display".into(),
             available: true, colour: [0, 150, 136], sections: vec![
             ExtensionSection { title: "屏幕显示".into(), blocks: vec![
-                ExtensionBlock::stmt_text("ext_display_text", "屏幕显示文本", "display.show_text({param})"),
-                ExtensionBlock::stmt("ext_display_number", "屏幕显示数字", "display.show_number({param})"),
-                ExtensionBlock::stmt("ext_display_brightness", "设置屏幕亮度", "display.set_brightness({param})"),
+                ExtensionBlock::stmt_text("ext_display_text", "屏幕显示文本", "display.show_text({param})").with_default("Hello"),
+                ExtensionBlock::stmt("ext_display_number", "屏幕显示数字", "display.show_number({param})").with_default("0"),
                 ExtensionBlock::stmt_no_param("ext_display_clear", "清屏", "display.clear()"),
-                ExtensionBlock::sensor("ext_display_width", "屏幕宽度", "display.width()", 128.0),
+                ExtensionBlock::stmt("ext_display_brightness", "设置屏幕亮度", "display.set_brightness({param})").with_default("128"),
             ]},
         ]},
-        Extension { id: "joystick".into(), name: "按键/摇杆".into(),
-            description: "方向按键、摇杆轴向与按下检测（试运行为模拟值）".into(), category: "感知输入".into(), icon: "杆".into(), tags: "按键 摇杆 方向 手柄 joystick button".into(),
+        Extension { id: "joystick".into(), name: "摇杆".into(),
+            description: "摇杆 X/Y 轴模拟读与按下数字读（引脚参数；试运行为模拟值）".into(), category: "感知输入".into(), icon: "杆".into(), tags: "摇杆 按键 手柄 引脚 joystick".into(),
             available: true, colour: [255, 87, 34], sections: vec![
-            ExtensionSection { title: "方向按键".into(), blocks: vec![
-                ExtensionBlock::bool_sensor("ext_joy_up", "摇杆向上", "joystick.up()", false),
-                ExtensionBlock::bool_sensor("ext_joy_down", "摇杆向下", "joystick.down()", false),
-                ExtensionBlock::bool_sensor("ext_joy_left", "摇杆向左", "joystick.left()", false),
-                ExtensionBlock::bool_sensor("ext_joy_right", "摇杆向右", "joystick.right()", false),
-                ExtensionBlock::bool_sensor("ext_joy_pressed", "摇杆按下", "joystick.pressed()", false),
-            ]},
-            ExtensionSection { title: "摇杆轴向".into(), blocks: vec![
-                ExtensionBlock::sensor("ext_joy_x", "摇杆X轴", "joystick.x()", 0.0),
-                ExtensionBlock::sensor("ext_joy_y", "摇杆Y轴", "joystick.y()", 0.0),
+            ExtensionSection { title: "摇杆读数".into(), blocks: vec![
+                ExtensionBlock::sensor("ext_joy_x", "摇杆X轴 引脚",
+                    "joystick.x(\"{pin}\")", 512.0).with_param().with_default("A0"),
+                ExtensionBlock::sensor("ext_joy_y", "摇杆Y轴 引脚",
+                    "joystick.y(\"{pin}\")", 512.0).with_param().with_default("A1"),
+                ExtensionBlock::bool_sensor("ext_joy_pressed", "摇杆按下 引脚",
+                    "joystick.pressed(\"{pin}\")", false).with_param().with_default("2"),
             ]},
         ]},
-        Extension { id: "wifi".into(), name: "WiFi/物联网".into(),
-            description: "连接WiFi、发送消息与信号检测（试运行为模拟）".into(), category: "通信物联网".into(), icon: "网".into(), tags: "WiFi 物联网 网络 连接 消息 IoT".into(),
+        Extension { id: "wifi".into(), name: "WiFi".into(),
+            description: "连接 WiFi、断开与信号检测（ESP32；试运行为模拟）".into(), category: "通信物联网".into(), icon: "网".into(), tags: "WiFi 物联网 网络 连接 信号 IoT".into(),
             available: true, colour: [33, 150, 243], sections: vec![
             ExtensionSection { title: "网络连接".into(), blocks: vec![
-                ExtensionBlock::stmt_text("ext_wifi_connect", "连接WiFi 名称", "wifi.connect({param})"),
+                ExtensionBlock::stmt_text("ext_wifi_connect", "连接WiFi 名称 密码", "wifi.connect(\"{pin}\", {param})"),
                 ExtensionBlock::stmt_no_param("ext_wifi_disconnect", "断开WiFi", "wifi.disconnect()"),
                 ExtensionBlock::bool_sensor("ext_wifi_connected", "WiFi已连接", "wifi.is_connected()", false),
                 ExtensionBlock::sensor("ext_wifi_signal", "WiFi信号强度", "wifi.signal_strength()", -60.0),
-            ]},
-            ExtensionSection { title: "消息通信".into(), blocks: vec![
-                ExtensionBlock::stmt_text("ext_wifi_send", "发送消息", "wifi.send({param})"),
-                ExtensionBlock::sensor("ext_wifi_received_count", "收到消息数", "wifi.received_count()", 0.0),
             ]},
         ]},
     ]
@@ -845,6 +812,29 @@ pub(crate) fn collect_ext_kinds(block: &Block, out: &mut Vec<String>) {
 pub(crate) fn ext_kinds_in_canvas(canvas: &[Block]) -> Vec<String> {
     let mut out = Vec::new();
     for b in canvas { collect_ext_kinds(b, &mut out); }
+    out
+}
+
+/// 未知扩展积木（旧程序里已删除的模块积木等）：kind 以
+/// ext_ 开头但注册表查不到。下载/试运行据此真报错点名，
+/// 不崩、不静默丢弃。返回 (kind, label) 去重保序。
+pub(crate) fn collect_unknown_ext_kinds(
+    block: &Block, out: &mut Vec<(String, String)>) {
+    if block.kind.starts_with("ext_")
+        && ext_block_def(&block.kind).is_none()
+        && !out.iter().any(|(k, _)| k == &block.kind) {
+        out.push((block.kind.clone(), block.label.clone()));
+    }
+    for child in [&block.next, &block.body, &block.body2,
+                  &block.input, &block.input2] {
+        if let Some(c) = child { collect_unknown_ext_kinds(c, out); }
+    }
+}
+
+pub(crate) fn unknown_ext_kinds_in_canvas(
+    canvas: &[Block]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for b in canvas { collect_unknown_ext_kinds(b, &mut out); }
     out
 }
 
@@ -1479,9 +1469,20 @@ pub(crate) fn snap_candidates(targets: &[SnapTarget], drag: &Block,
                 // 锚点（左缘中点）理想位置随拖拽链高上移。
                 // 基础容差 24px 贴近才吸，与 Body/Next 一致；
                 // 旧版 48px 再等比放大老远就吸，手感差
+                // 双锚点就近：底边贴目标顶边（自上接近）与顶边
+                // 对齐目标顶边（拖链已压到插入位，如靠近程序开始
+                // 下方）取更近者。旧版只认底边，拖多块链时顶边
+                // 明明贴着插入位、底边却在几块之外，Before 直接
+                // 出局，反被下方 Body/Next 抢走，预览落到链尾。
+                let dy_top = (drag_pos.y - t.rect.min.y).abs();
+                let dy_bottom = (drag_pos.y + drag.chain_height()
+                    - t.rect.min.y).abs();
+                let ideal_y = if dy_top < dy_bottom {
+                    t.rect.min.y + drag.chain_height()
+                } else { t.rect.min.y };
                 (24.0, 2.0,
                  egui::pos2(t.rect.min.x + drag.chain_width() / 2.0,
-                            t.rect.min.y), None)
+                            ideal_y), None)
             }
         };
         // 大小等比：大插小容差减小、小吸大容差放大
@@ -1536,7 +1537,7 @@ fn snap_choose_dwell(cands: Vec<SnapHint>, dwell: &SnapDwell,
     }
     let challenger = &cands[0];
     let incumbent = &cands[pos];
-    let margin = (4.0 + 20.0 * strength) / zoom.max(0.1);
+    let margin = (2.0 + 6.0 * strength) / zoom.max(0.1); // 就近优先：滞回只防抖，不保远目标
     let decisively_nearer = challenger.score + margin < incumbent.score;
     let challenger_inside = challenger.gate <= challenger.limit;
     let incumbent_outside = incumbent.gate
@@ -2915,24 +2916,18 @@ impl Block {
             ("hw_pwm_write", Value) | ("hw_spi_write", Value)
             | ("hw_spi_transfer", Right) => (0, 255),
             // 重复次数不设上限，不给滑块、不钳制（只校验非负整数）
-            // 舵机角度 0-180 度，小车转弯角度 0-360 度
+            // 舵机角度 0-180 度；连续舵机速度 -100..100
+            // （负反转、0 停、正正转）
             ("ext_servo_angle", Value) => (0, 180),
-            ("ext_car_turn_left", Value)
-            | ("ext_car_turn_right", Value) => (0, 360),
-            // 速度/亮度/音量按百分比 0-100
-            ("ext_car_forward", Value) | ("ext_car_backward", Value)
-            | ("ext_car_set_speed", Value)
-            | ("ext_motor_run", Value) | ("ext_motor_reverse", Value)
-            | ("ext_servo_speed", Value)
-            | ("ext_display_brightness", Value)
-            | ("ext_buzzer_volume", Value) => (0, 100),
-            // LED 亮度 8 位 0-255；闪烁次数 1-100；
-            // 效果速度百分比 1-100（0 等于不动，不给）
-            ("ext_led_set_brightness", Value) => (0, 255),
-            ("ext_led_blink", Value)
-            | ("ext_led_breathe", Value)
-            | ("ext_led_rainbow", Value)
-            | ("ext_led_flow", Value) => (1, 100),
+            ("ext_servo_speed", Value) => (-100, 100),
+            // 电机速度按百分比 0-100（PWM 占空比换算）
+            ("ext_motor_run", Value)
+            | ("ext_motor_reverse", Value) => (0, 100),
+            // 蜂鸣频率 31-8000 Hz（tone 常用可闻范围）
+            ("ext_buzzer_beep", Value) => (31, 8000),
+            // LED/屏幕亮度 8 位 0-255
+            ("ext_led_set_brightness", Value)
+            | ("ext_display_brightness", Value) => (0, 255),
             _ => return None,
         })
     }
@@ -3220,15 +3215,68 @@ impl Block {
             _ => self.cmp_op(),
         }
     }
-    /// LED 通用模块引脚：双槽块存 left_text，点亮/熄灭
-    /// 存 value；旧程序无引脚时默认 48，不崩
-    pub(crate) fn led_pin(&self) -> String {
-        let raw = if self.is_two_slot() {
+    /// 通用模块第一槽（引脚；WiFi 连接为名称）：双槽块与
+    /// 摇杆表达式存 left_text，单槽块存 value；旧程序无
+    /// 引脚时回退该块默认引脚，不崩。WiFi 旧块只有名称
+    /// 一槽（存 value），left 空时按旧写法取 value 为名称。
+    pub(crate) fn ext_pin(&self) -> String {
+        if self.kind == "ext_wifi_connect" {
+            let (name, _) = self.wifi_name_password();
+            return name;
+        }
+        let raw = if self.is_two_slot() || self.is_unary_expr() {
             self.left_text.trim()
         } else {
             self.value.trim()
         };
-        if raw.is_empty() { "48".into() } else { raw.to_string() }
+        if raw.is_empty() {
+            ext_default_pin(&self.kind).unwrap_or("").into()
+        } else { raw.to_string() }
+    }
+    /// LED 引脚（ext_pin 的 LED 别名，旧调用点保留）
+    pub(crate) fn led_pin(&self) -> String { self.ext_pin() }
+    /// WiFi 名称/密码：新双槽 left=名称、value=密码；
+    /// 旧单槽 value=名称、密码为空；都空回退示例名，
+    /// 试运行/下载再真校验名称非空。
+    pub(crate) fn wifi_name_password(&self) -> (String, String) {
+        let name = self.left_text.trim();
+        if !name.is_empty() {
+            return (name.to_string(),
+                    self.value.trim().to_string());
+        }
+        let old = self.value.trim();
+        if !old.is_empty() {
+            return (old.to_string(), String::new());
+        }
+        ("MyWiFi".into(), String::new())
+    }
+    /// 通用模块引脚真校验：LED 引脚须数字（NeoPixel 对象
+    /// 按引脚生成），其余接受数字/D13/A0/GPIO21/PA5 等
+    /// 通用命名；不合法返回真报错文案。无引脚块直接通过。
+    pub(crate) fn validate_ext_pin(&self) -> Result<(), String> {
+        if ext_default_pin(&self.kind).is_none() {
+            return Ok(());
+        }
+        let pin = self.ext_pin();
+        if self.kind.starts_with("ext_led_") {
+            return match pin.parse::<i64>() {
+                Ok(v) if (0..=255).contains(&v) => Ok(()),
+                _ => Err(format!(
+                    "LED 引脚「{pin}」不是 0-255 的数字")),
+            };
+        }
+        if Self::hw_pin_key(&pin).is_none() {
+            return Err(format!(
+                "引脚「{pin}」不合法，可填数字/D13/A0/GPIO21 等"));
+        }
+        Ok(())
+    }
+    /// 单槽引脚块（点亮/熄灭/各停止）：value 就是引脚，
+    /// 旧程序空值回退默认引脚
+    pub(crate) fn is_ext_pin_only(&self) -> bool {
+        matches!(self.kind.as_str(),
+            "ext_led_on" | "ext_led_off" | "ext_servo_stop"
+            | "ext_buzzer_stop" | "ext_motor_stop")
     }
     pub(crate) fn has_param(&self) -> bool {
         if let Some(def) = ext_block_def(&self.kind) {
@@ -3251,8 +3299,10 @@ impl Block {
             | "hw_i2c_init" | "hw_i2c_write" | "hw_spi_init"
             | "hw_spi_write" | "hw_interrupt_enable" | "hw_timer_start"
             | "ext_led_color" | "ext_led_set_brightness"
-            | "ext_led_blink" | "ext_led_breathe"
-            | "ext_led_rainbow" | "ext_led_flow")
+            | "ext_servo_angle" | "ext_servo_speed"
+            | "ext_buzzer_beep"
+            | "ext_motor_run" | "ext_motor_reverse"
+            | "ext_wifi_connect")
     }
     /// 单槽表达式（非/长度/绝对值/取整/调用表达式）
     pub(crate) fn is_unary_expr(&self) -> bool {
@@ -3263,7 +3313,8 @@ impl Block {
             | "hw_digital_read" | "hw_analog_read"
             | "hw_serial_available" | "hw_serial_read"
             | "hw_i2c_read" | "hw_i2c_scan"
-            | "hw_interrupt_triggered" | "hw_timer_read")
+            | "hw_interrupt_triggered" | "hw_timer_read"
+            | "ext_joy_x" | "ext_joy_y" | "ext_joy_pressed")
     }
     pub(crate) fn unary_label(&self) -> String {
         match self.kind.as_str() {
@@ -3304,6 +3355,9 @@ impl Block {
             "hw_i2c_scan" => tr("扫描 I2C 总线", "scan I2C bus").into(),
             "hw_interrupt_triggered" => tr("引脚", "pin").into(),
             "hw_timer_read" => tr("定时器", "timer").into(),
+            "ext_joy_x" => "摇杆X轴 引脚".into(),
+            "ext_joy_y" => "摇杆Y轴 引脚".into(),
+            "ext_joy_pressed" => "摇杆按下 引脚".into(),
             "py_range" => format!("range({})", self.value),
             _ => self.label.clone(),
         }
@@ -3401,10 +3455,12 @@ impl Block {
             "list_method" => format!("{}.{}()", self.left_text, self.value),
             "ext_led_color" => "设置LED颜色 引脚".into(),
             "ext_led_set_brightness" => "设置LED亮度 引脚".into(),
-            "ext_led_blink" => "LED闪烁 引脚".into(),
-            "ext_led_breathe" => "LED呼吸灯 引脚".into(),
-            "ext_led_rainbow" => "LED彩虹灯 引脚".into(),
-            "ext_led_flow" => "LED流水灯 引脚".into(),
+            "ext_servo_angle" => "舵机转到 引脚".into(),
+            "ext_servo_speed" => "舵机速度 引脚".into(),
+            "ext_buzzer_beep" => "蜂鸣 引脚".into(),
+            "ext_motor_run" => "电机转动 引脚".into(),
+            "ext_motor_reverse" => "电机反转 引脚".into(),
+            "ext_wifi_connect" => "连接WiFi 名称".into(),
             "hw_pin" => tr("引脚", "pin").into(),
             "hw_pin_mode" => tr("将引脚", "set pin").into(),
             "hw_digital_write" | "hw_pwm_write" | "hw_pwm_frequency"
@@ -3537,9 +3593,11 @@ impl Block {
             "hw_timer_start" => tr("周期", "period"),
             "ext_led_color" => "色值",
             "ext_led_set_brightness" => "亮度",
-            "ext_led_blink" => "次数",
-            "ext_led_breathe" | "ext_led_rainbow"
-            | "ext_led_flow" => "速度",
+            "ext_servo_angle" => "角度",
+            "ext_servo_speed" => "速度",
+            "ext_buzzer_beep" => "频率",
+            "ext_motor_run" | "ext_motor_reverse" => "速度",
+            "ext_wifi_connect" => "密码",
             _ => tr("添加", "add"),
         }
     }
@@ -3945,9 +4003,19 @@ impl Extension {
                 blocks: sec.blocks.iter().map(|b| {
                     let mut blk = Block::new(
                         &b.kind, &b.label, self.colour, &b.default_value);
-                    if b.kind.starts_with("ext_led_")
-                        && blk.is_two_slot() {
-                        blk.left_text = "48".into();
+                    // 通用模块第一槽默认值：双槽/摇杆引脚填
+                    // 默认引脚，WiFi 名称填示例名，拖出即可用
+                    if blk.is_two_slot() || blk.is_unary_expr() {
+                        if b.kind == "ext_wifi_connect" {
+                            blk.left_text = "MyWiFi".into();
+                        } else if let Some(pin) =
+                            ext_default_pin(&b.kind) {
+                            blk.left_text = pin.into();
+                        }
+                        if blk.is_unary_expr() {
+                            // 摇杆引脚只存 left_text，value 清空
+                            blk.value = String::new();
+                        }
                     }
                     blk
                 }).collect(),
