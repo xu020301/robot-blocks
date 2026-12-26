@@ -935,13 +935,23 @@ pub(crate) fn kernel_download(
     }
 }
 
-/// 正常复位一次：DTR 保持释放（GPIO0 高电平进正常启动），
-/// RTS 脉冲拉 EN。解内核卡在半帧 read_byte 的状态。
+/// 正常复位一次（同 esptool hard_reset）：极性 true=置位，
+/// 经典自动复位电路 DTR->GPIO0、RTS->EN 均经三极管反相，
+/// 置位即拉低。顺序不能乱：先释放 DTR 让 GPIO0 回高电平，
+/// 再 RTS 置位把 EN 拉低 200ms，释放 RTS 时 GPIO0 仍是
+/// 高电平，芯片正常启动进内核；若释放 EN 时 GPIO0 还低，
+/// 就进 ROM 下载模式静默等 SLIP，host 一个字节都收不到
+/// （手动按 RST 却能看到 READY，正是这个差别）。
+/// EN 拉低期间清掉输入缓冲，旧 SLIP/启动字节不混进
+/// 后面的 READY 等待。解内核卡在半帧 read_byte 也靠它。
 fn reset_normal(port: &mut Box<dyn serialport::SerialPort>) {
-    let _ = port.write_data_terminal_ready(false);
-    let _ = port.write_request_to_send(true);
-    std::thread::sleep(Duration::from_millis(100));
-    let _ = port.write_request_to_send(false);
+    let _ = port.write_data_terminal_ready(false); // GPIO0 高
+    let _ = port.write_request_to_send(false); // EN 高
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = port.write_request_to_send(true); // EN 拉低
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = port.clear(serialport::ClearBuffer::Input);
+    let _ = port.write_request_to_send(false); // EN 释放，正常启动
 }
 
 /// 发帧；见 READY 但无 OK 时复位、等 READY、重发（最多
@@ -966,6 +976,9 @@ fn wait_kernel_ready(port: &mut Box<dyn serialport::SerialPort>,
     let deadline = Instant::now() + wait;
     let mut buf = String::new();
     let mut chunk = [0u8; 256];
+    // 内核固定 115200：连接可能来自串口监视的其他波特率，
+    // 等 READY 前先切回来，别拿错波特率干等
+    let _ = port.set_baud_rate(115200);
     let _ = port.set_timeout(Duration::from_millis(100));
     while Instant::now() < deadline {
         match port.read(&mut chunk) {
@@ -1294,20 +1307,24 @@ fn esp_flash(port_name: &str,
         send_progress(tx, pct, format!(
             "写入 ESP32-S3 内核固件 {}/{} 字节", end, firmware.len()));
     }
-    // FLASH_END 参数 0 = 烧完重启进内核
+    // FLASH_END 参数 1 = 烧完留在 ROM，不自行重启：参数 0
+    // 重启时 GPIO0 电平不受控（残留置位的 DTR 把它拉低就
+    // 进下载模式静默），且等 FLASH_END 响应的几秒里启动
+    // 日志/READY 被 EspRom 当非 SLIP 字节全吞。留在 ROM
+    // 拿到响应后，自己走 reset_normal 硬复位进内核，
+    // 时序和 GPIO0 电平都确定。
     let _ = rom.command(p, ESP_CMD_FLASH_END,
-                        &0u32.to_le_bytes(), 0,
+                        &1u32.to_le_bytes(), 0,
                         Duration::from_secs(5));
     // 不关/重开串口：关开会翻转 DTR/RTS，UART 转串口板
     // 重启后被控制线按在复位/下载模式，内核不启动且
     // host 读不到任何字节（seen 为空）。保持同一连接，
-    // 只释放控制线让 FLASH_END 的重启正常进内核；
+    // 显式硬复位：DTR 释放（GPIO0 高）+ RTS 脉冲拉 EN。
     // 原生 USB 口消失时读会报错，wait_kernel_ready 后
     // 的复位重试与发帧重试兜底，仍不行用户重选端口
     let _ = port_name;
     if let Some(p) = port.as_mut() {
-        let _ = p.write_data_terminal_ready(false);
-        let _ = p.write_request_to_send(false);
+        reset_normal(p);
     }
     std::thread::sleep(Duration::from_millis(300));
     Ok(format!("ESP32-S3 内核固件已烧录（{} 字节）", firmware.len()))
