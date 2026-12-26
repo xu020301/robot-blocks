@@ -851,6 +851,13 @@ pub(crate) fn kernel_download(
             Err(e) => return (Err(e), None, baud),
         },
     };
+    // 释放 DTR/RTS：监视/上次烧录残留的控制线状态可能把
+    // EN 拉低或 GPIO0 拉低，板子被按在复位/下载模式里，
+    // 内核根本不启动（串口监视手动按 RST 却能看到 READY）
+    if let Some(p) = port.as_mut() {
+        let _ = p.write_data_terminal_ready(false);
+        let _ = p.write_request_to_send(false);
+    }
     match kernel_send_once(port.as_mut().unwrap(), payload, tx, 30, 60) {
         KernelSend::Done(msg) => (Ok(msg), port, baud),
         KernelSend::Failed(e) => (Err(e), port, baud),
@@ -1238,22 +1245,18 @@ fn esp_flash(port_name: &str,
     let _ = rom.command(p, ESP_CMD_FLASH_END,
                         &0u32.to_le_bytes(), 0,
                         Duration::from_secs(5));
-    // 重启后原生 USB COM 口消失再出现：关旧连接重开
-    *port = None;
-    std::thread::sleep(Duration::from_millis(500));
-    *port = Some(reopen_serial(port_name).map_err(|e| {
-        format!("固件已烧录，但串口重连失败：{e}，\
-                 在串口菜单重新选端口后点下载")
-    })?);
-    // 释放 DTR/RTS 并正常复位一次：下载模式的控制线状态
-    // 若残留，板子重启会再次进 ROM 下载模式，内核不启动
+    // 不关/重开串口：关开会翻转 DTR/RTS，UART 转串口板
+    // 重启后被控制线按在复位/下载模式，内核不启动且
+    // host 读不到任何字节（seen 为空）。保持同一连接，
+    // 只释放控制线让 FLASH_END 的重启正常进内核；
+    // 原生 USB 口消失时读会报错，wait_kernel_ready 后
+    // 的复位重试与发帧重试兜底，仍不行用户重选端口
+    let _ = port_name;
     if let Some(p) = port.as_mut() {
         let _ = p.write_data_terminal_ready(false);
-        let _ = p.write_request_to_send(true);
-        std::thread::sleep(Duration::from_millis(100));
         let _ = p.write_request_to_send(false);
-        let _ = p.write_data_terminal_ready(false);
     }
+    std::thread::sleep(Duration::from_millis(300));
     Ok(format!("ESP32-S3 内核固件已烧录（{} 字节）", firmware.len()))
 }
 
