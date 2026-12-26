@@ -1069,6 +1069,8 @@ const ESP_CMD_FLASH_BEGIN: u8 = 0x02;
 const ESP_CMD_FLASH_DATA: u8 = 0x03;
 const ESP_CMD_FLASH_END: u8 = 0x04;
 const ESP_CMD_SYNC: u8 = 0x08;
+const ESP_CMD_WRITE_REG: u8 = 0x09;
+const ESP_CMD_READ_REG: u8 = 0x0A;
 const ESP_CMD_SPI_SET_PARAMS: u8 = 0x0B;
 const ESP_CMD_SPI_ATTACH: u8 = 0x0D;
 #[allow(dead_code)]
@@ -1179,6 +1181,15 @@ impl EspRom {
                port: &mut Box<dyn serialport::SerialPort>,
                cmd: u8, data: &[u8], checksum: u32,
                timeout: Duration) -> Result<Vec<u8>, String> {
+        self.command_value(port, cmd, data, checksum, timeout)
+            .map(|(_, body)| body)
+    }
+
+    /// 同 command，另返回响应包 value 字段（READ_REG 用）
+    fn command_value(&mut self,
+               port: &mut Box<dyn serialport::SerialPort>,
+               cmd: u8, data: &[u8], checksum: u32,
+               timeout: Duration) -> Result<(u32, Vec<u8>), String> {
         write_all(port, &esp_packet(cmd, data, checksum))?;
         let deadline = Instant::now() + timeout;
         loop {
@@ -1201,8 +1212,29 @@ impl EspRom {
                     "ESP32 ROM 命令 0x{cmd:02X} 失败，错误码 0x{:02X}",
                     body[body.len() - 3]));
             }
-            return Ok(body.to_vec());
+            let value = u32::from_le_bytes(
+                [pkt[4], pkt[5], pkt[6], pkt[7]]);
+            return Ok((value, body.to_vec()));
         }
+    }
+
+    fn read_reg(&mut self, port: &mut Box<dyn serialport::SerialPort>,
+                addr: u32) -> Result<u32, String> {
+        self.command_value(port, ESP_CMD_READ_REG,
+                           &addr.to_le_bytes(), 0,
+                           Duration::from_secs(5))
+            .map(|(value, _)| value)
+    }
+
+    fn write_reg(&mut self, port: &mut Box<dyn serialport::SerialPort>,
+                 addr: u32, value: u32) -> Result<(), String> {
+        // esptool write_reg 数据：地址、值、掩码、延时(us)
+        let mut data = Vec::with_capacity(16);
+        for v in [addr, value, 0xFFFF_FFFF, 0] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        self.command(port, ESP_CMD_WRITE_REG, &data, 0,
+                     Duration::from_secs(5)).map(|_| ())
     }
 
     fn sync(&mut self, port: &mut Box<dyn serialport::SerialPort>)
@@ -1212,6 +1244,37 @@ impl EspRom {
         self.command(port, ESP_CMD_SYNC, &data, 0,
                      Duration::from_millis(500)).map(|_| ())
     }
+}
+
+/// 看门狗全复位进内核（同 esptool --after watchdog-reset，
+/// ESP32S3ROM.watchdog_reset）：USB Serial/JTAG 的 DTR/RTS
+/// 硬复位只是 core reset，不重采样 GPIO0，下载模式采样到
+/// 的低电平一直有效，reset_normal 怎么脉冲都回下载模式
+/// 静默（esptool 官方 troubleshooting 明说）。改走 ROM
+/// 写 RTC 看门狗寄存器触发 full system reset，强制重采样
+/// strapping 引脚：先清 FORCE_DOWNLOAD_BOOT，再解锁 WDT、
+/// 设超时、使能 stage0 系统复位。最后一写芯片可能在
+/// 回响应前就复位，报错也算触发成功。
+fn esp_watchdog_reset(rom: &mut EspRom,
+                      port: &mut Box<dyn serialport::SerialPort>)
+    -> Result<(), String> {
+    const RTC_CNTL_WDTCONFIG0: u32 = 0x6000_8098;
+    const RTC_CNTL_WDTCONFIG1: u32 = 0x6000_809C;
+    const RTC_CNTL_WDTWPROTECT: u32 = 0x6000_80B0;
+    const RTC_CNTL_OPTION1: u32 = 0x6000_812C;
+    // GPIO0 高电平：全复位重采样时进 SPI 启动，不回下载模式
+    let _ = port.write_data_terminal_ready(false);
+    let _ = port.write_request_to_send(false);
+    // 清强制下载启动位（update_reg：读-改-写，失败不拦）
+    if let Ok(v) = rom.read_reg(port, RTC_CNTL_OPTION1) {
+        let _ = rom.write_reg(port, RTC_CNTL_OPTION1, v & !1);
+    }
+    rom.write_reg(port, RTC_CNTL_WDTWPROTECT, 0x50D8_3AA1)?;
+    rom.write_reg(port, RTC_CNTL_WDTCONFIG1, 2000)?;
+    // 使能 WDT | stage0=系统复位 | 2us 超时刻度，立即触发
+    let _ = rom.write_reg(port, RTC_CNTL_WDTCONFIG0,
+                          (1 << 31) | (5 << 28) | (1 << 8) | 2);
+    Ok(())
 }
 
 /// 经典自动复位电路（DTR->GPIO0、RTS->EN，均经三极管反相）
@@ -1348,20 +1411,21 @@ fn esp_flash(port_name: &str,
     // 重启时 GPIO0 电平不受控（残留置位的 DTR 把它拉低就
     // 进下载模式静默），且等 FLASH_END 响应的几秒里启动
     // 日志/READY 被 EspRom 当非 SLIP 字节全吞。留在 ROM
-    // 拿到响应后，自己走 reset_normal 硬复位进内核，
-    // 时序和 GPIO0 电平都确定。
+    // 拿到响应后走看门狗全复位进内核（见 esp_watchdog_reset：
+    // USB Serial/JTAG 硬复位不重采样 GPIO0，是之前多版
+    // 烧录成功却无响应的根因）。写寄存器失败（非 S3 ROM
+    // 等）回退 reset_normal 硬复位，经典 UART 板照常。
     let _ = rom.command(p, ESP_CMD_FLASH_END,
                         &1u32.to_le_bytes(), 0,
                         Duration::from_secs(5));
-    // 不关/重开串口：关开会翻转 DTR/RTS，UART 转串口板
-    // 重启后被控制线按在复位/下载模式，内核不启动且
-    // host 读不到任何字节（seen 为空）。保持同一连接，
-    // 显式硬复位：DTR 释放（GPIO0 高）+ RTS 脉冲拉 EN。
-    // 原生 USB 口消失时读会报错，wait_kernel_ready 后
-    // 的复位重试与发帧重试兜底，仍不行用户重选端口
+    // 不关/重开串口：关开会翻转 DTR/RTS 把板子按在复位/
+    // 下载模式。保持同一连接触发全复位；原生 USB 口消失
+    // 时读会报错，后面的等 READY 重试与发帧重试兜底
     let _ = port_name;
     if let Some(p) = port.as_mut() {
-        reset_normal(p);
+        if esp_watchdog_reset(&mut rom, p).is_err() {
+            reset_normal(p);
+        }
     }
     std::thread::sleep(Duration::from_millis(300));
     Ok(format!("ESP32-S3 内核固件已烧录（{} 字节）", firmware.len()))
