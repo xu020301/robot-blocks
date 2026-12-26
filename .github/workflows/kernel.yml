@@ -46,6 +46,15 @@ jobs:
         run: |
           source "$HOME/.cargo/env"
           source "$HOME/export-esp.sh"
+          # fromenv 模式靠 IDF_TOOLS_PATH 找镜像自带 tools，
+          # 必须先 source IDF 的 export.sh 激活环境，
+          # 否则 embuild 找不到 tools 又去下载安装而失败
+          echo "before export.sh: IDF_PATH=${IDF_PATH:-<unset>}"
+          echo "before export.sh: IDF_TOOLS_PATH=${IDF_TOOLS_PATH:-<unset>}"
+          ls -l "$IDF_PATH/export.sh"
+          source "$IDF_PATH/export.sh"
+          echo "after export.sh: IDF_PATH=${IDF_PATH:-<unset>}"
+          echo "after export.sh: IDF_TOOLS_PATH=${IDF_TOOLS_PATH:-<unset>}"
           cargo build --release
 
       # 合并镜像：bootloader + 分区表 + 内核，从 0x0 烧
