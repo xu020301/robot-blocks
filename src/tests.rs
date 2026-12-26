@@ -2186,6 +2186,29 @@
         let mid = canvas[idx].next.as_ref().expect("应有第二块");
         assert_eq!(mid.value, "B");
         assert_eq!(mid.next.as_ref().map(|x| x.value.as_str()), Some("C"));
+        // C 型插入链中间：下方整条链囊括进 body，不接在下面
+        let mut a2 = Block::new("text_print", "输出", [255,159,10], "A");
+        a2.x = 0.0; a2.y = 0.0;
+        let mut c2 = Block::new("text_print", "输出", [255,159,10], "C");
+        c2.next = Some(Box::new(
+            Block::new("text_print", "输出", [255,159,10], "D")));
+        a2.next = Some(Box::new(c2));
+        let rep = Block::new("repeat", "重复执行", [94,92,230], "3");
+        let mut ts5 = Vec::new();
+        collect_targets(&a2, egui::pos2(0.0, 0.0), 0,
+                        &mut Vec::new(), &mut ts5);
+        let t = find_snap(&ts5, &rep,
+            egui::pos2(0.0, BLOCK_H - rep.chain_height()))
+            .expect("C型链中间顶部应吸附");
+        assert!(t.kind == SnapKind::Before);
+        let mut canvas = vec![a2, rep];
+        let idx = apply_snap(&mut canvas, 1, &t).expect("应插入中间");
+        let mid = canvas[idx].next.as_ref().expect("应有重复块");
+        assert_eq!(mid.kind, "repeat");
+        assert!(mid.next.is_none());
+        let body = mid.body.as_ref().expect("下方链应进 body");
+        assert_eq!(body.value, "C");
+        assert_eq!(body.next.as_ref().map(|x| x.value.as_str()), Some("D"));
     }
 
     #[test]

@@ -1798,7 +1798,7 @@ pub(crate) fn apply_snap(canvas: &mut Vec<Block>, drag: usize,
             let old = canvas.remove(t);
             dragged.x = old.x;
             dragged.y = old.y - dragged.chain_height();
-            append_next(&mut dragged, old);
+            adopt_below(&mut dragged, old);
             canvas.insert(t, dragged);
             return Some(t);
         }
@@ -1814,7 +1814,7 @@ pub(crate) fn apply_snap(canvas: &mut Vec<Block>, drag: usize,
         return match slot {
             Some(slot) => match slot.take() {
                 Some(old) => {
-                    append_next(&mut dragged, *old);
+                    adopt_below(&mut dragged, *old);
                     *slot = Some(Box::new(dragged));
                     Some(t)
                 }
@@ -1904,6 +1904,21 @@ pub(crate) fn apply_snap(canvas: &mut Vec<Block>, drag: usize,
         canvas.push(old);
     }
     Some(t)
+}
+
+/// C 型积木插入链中间：吸附点下方整条链囊括进内嵌框
+/// （body 已有内容则接在其尾）；非 C 型按原样接链尾。
+fn adopt_below(dragged: &mut Block, old: Block) {
+    if dragged.shape() == Shape::CBlock {
+        match &mut dragged.body {
+            Some(body) => append_next(body, old),
+            None => dragged.body = Some(Box::new(old)),
+        }
+    } else if let Some(next) = &mut dragged.next {
+        adopt_below(next, old);
+    } else {
+        dragged.next = Some(Box::new(old));
+    }
 }
 
 pub(crate) fn append_next(block: &mut Block, new: Block) {
