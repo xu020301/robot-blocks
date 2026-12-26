@@ -779,12 +779,19 @@ enum KernelSend {
     Failed(String),
 }
 
+fn diag_preview(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let clean: String = text.chars().map(|c| if c.is_control() && c != '\n' { '.' } else { c }).collect();
+    let clean = clean.trim().replace('\n', " | ");
+    if clean.chars().count() > 120 { format!("{}…", clean.chars().take(120).collect::<String>()) } else { clean }
+}
+
 /// 发一帧字节码等执行结果。send_pct/exec_pct 是进度条位置
 /// （首次发送与烧录后重发在进度条上占不同段）。
 fn kernel_send_once(
     port: &mut Box<dyn serialport::SerialPort>,
     payload: &[u8], tx: &Sender<DownloadEvent>,
-    send_pct: u8, exec_pct: u8,
+    send_pct: u8, exec_pct: u8, diag: &mut Vec<String>,
 ) -> KernelSend {
     let _ = port.set_baud_rate(115200);
     let _ = port.set_timeout(Duration::from_millis(100));
@@ -801,12 +808,14 @@ fn kernel_send_once(
     let mut saw_ready = false;
     let mut chunk = [0u8; 512];
     let mut got_ok = false;
+    let mut raw: Vec<u8> = Vec::new();
     while Instant::now() < deadline {
         if !got_ok && start.elapsed() > Duration::from_secs(5) {
             break;
         }
         match port.read(&mut chunk) {
             Ok(n) if n > 0 => {
+                raw.extend_from_slice(&chunk[..n]);
                 buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
                 while let Some(pos) = buf.find('\n') {
                     let line: String = buf.drain(..=pos).collect();
@@ -839,6 +848,7 @@ fn kernel_send_once(
                 format!("串口读取失败：{e}")),
         }
     }
+    diag.push(format!("发帧阶段收到 {} 字节：{}", raw.len(), diag_preview(&raw)));
     if got_ok {
         KernelSend::Done(format!(
             "程序已下载到 内核（字节码 {} 字节，板上执行中）",
@@ -878,6 +888,7 @@ pub(crate) fn kernel_download(
     // 释放 DTR/RTS：监视/上次烧录残留的控制线状态可能把
     // EN 拉低或 GPIO0 拉低，板子被按在复位/下载模式里，
     // 内核根本不启动（串口监视手动按 RST 却能看到 READY）
+    let mut diag: Vec<String> = vec![format!("端口 {port_name} 控制线：DTR释放 RTS释放")];
     if let Some(p) = port.as_mut() {
         let _ = p.write_data_terminal_ready(false);
         let _ = p.write_request_to_send(false);
@@ -886,29 +897,30 @@ pub(crate) fn kernel_download(
     // 发的帧会被丢掉，旧实现直接发帧、5 秒无 OK 就误判无
     // 内核并重烧。等不到也照常发一次（旧内核可能不发 READY）
     if let Some(p) = port.as_mut() {
-        wait_kernel_ready(p, Duration::from_millis(2500));
+        wait_kernel_ready_diag(p, Duration::from_millis(2500), &mut diag, "首次");
     }
-    match send_with_recovery(port.as_mut().unwrap(), payload, tx, 30, 60) {
+    match send_with_recovery(port.as_mut().unwrap(), payload, tx, 30, 60, &mut diag) {
         KernelSend::Done(msg) => (Ok(msg), port, baud),
         KernelSend::Failed(e) => (Err(e), port, baud),
         KernelSend::ReadyNoOk(seen) => (Err(format!(
             "内核已就绪（{port_name} 收到 READY）但字节码帧未被确认，\
-             复位重发仍失败；收到：{seen}")), port, baud),
+             复位重发仍失败；收到：{seen}；诊断：{}", diag.join("；"))), port, baud),
         KernelSend::NoResponse(seen) => {
             send_progress(tx, 35, format!(
                 "未检测到 {} 内核，自动烧录固件", kind.label()));
             if let Err(e) = kernel_flash_firmware(
                 kind, port_name, &mut port, tx) {
                 return (Err(format!(
-                    "内核无响应，自动烧录失败：{e}；首次收到：{seen}")),
+                    "内核无响应，自动烧录失败：{e}；首次收到：{seen}；诊断：{}", diag.join("；"))),
                     port, baud);
             }
             // 烧完板子重启：等 RBK READY（等不到也继续发帧，
             // 内核主循环会自己找帧头）
             if let Some(p) = port.as_mut() {
-                if !wait_kernel_ready(p, Duration::from_secs(5)) {
+                if !wait_kernel_ready_diag(p, Duration::from_secs(5), &mut diag, "烧录后第1轮") {
+                    diag.push("烧录后第2轮：复位(DTR释放/RTS拉低200ms/释放)".into());
                     reset_normal(p);
-                    if !wait_kernel_ready(p, Duration::from_secs(5)) {
+                    if !wait_kernel_ready_diag(p, Duration::from_secs(5), &mut diag, "烧录后第2轮") {
                         // 兜底：关/重开串口再复位。Windows 驱动
                         // 可能残留控制线状态把板子按在复位，
                         // 同一连接怎么等都收不到字节
@@ -916,9 +928,10 @@ pub(crate) fn kernel_download(
                         if let Ok(p2) = reopen_serial(port_name) {
                             port = Some(p2);
                         }
+                        diag.push("烧录后第3轮：关/重开串口后复位".into());
                         if let Some(p) = port.as_mut() {
                             reset_normal(p);
-                            wait_kernel_ready(p, Duration::from_secs(5));
+                            wait_kernel_ready_diag(p, Duration::from_secs(5), &mut diag, "烧录后第3轮");
                         }
                     }
                 }
@@ -927,7 +940,7 @@ pub(crate) fn kernel_download(
                 return (Err("内核固件已烧录，但串口重连失败：\
                     在串口菜单重新选端口后点下载".into()), None, baud);
             };
-            match send_with_recovery(p, payload, tx, 80, 90) {
+            match send_with_recovery(p, payload, tx, 80, 90, &mut diag) {
                 KernelSend::Done(msg) => (Ok(format!(
                     "已自动烧录 {} 内核固件，{msg}", kind.label())),
                     port, baud),
@@ -936,11 +949,11 @@ pub(crate) fn kernel_download(
                     port, baud),
                 KernelSend::ReadyNoOk(seen2) => (Err(format!(
                     "内核固件已烧录且已就绪（{port_name} 收到 READY），\
-                     但字节码帧未被确认，复位重发仍失败；收到：{seen2}")),
+                     但字节码帧未被确认，复位重发仍失败；收到：{seen2}；诊断：{}", diag.join("；"))),
                     port, baud),
                 KernelSend::NoResponse(seen2) => (Err(format!(
                     "内核固件已烧录，但内核仍无响应：端口 {port_name}、\
-                     波特率 115200；收到：{seen2}")),
+                     波特率 115200；收到：{seen2}；诊断：{}", diag.join("；"))),
                     port, baud),
             }
         }
@@ -971,22 +984,29 @@ fn reset_normal(port: &mut Box<dyn serialport::SerialPort>) {
 fn send_with_recovery(
     port: &mut Box<dyn serialport::SerialPort>,
     payload: &[u8], tx: &Sender<DownloadEvent>,
-    send_pct: u8, exec_pct: u8,
+    send_pct: u8, exec_pct: u8, diag: &mut Vec<String>,
 ) -> KernelSend {
-    let mut result = kernel_send_once(port, payload, tx, send_pct, exec_pct);
-    for _ in 0..2 {
+    diag.push("发帧第1轮".into());
+    let mut result = kernel_send_once(port, payload, tx, send_pct, exec_pct, diag);
+    for round in 2..=3 {
         if !matches!(result, KernelSend::ReadyNoOk(_)) { break; }
+        diag.push(format!("发帧第{round}轮：复位(DTR释放/RTS拉低200ms/释放)后等READY"));
         reset_normal(port);
-        wait_kernel_ready(port, Duration::from_secs(10));
-        result = kernel_send_once(port, payload, tx, send_pct, exec_pct);
+        wait_kernel_ready_diag(port, Duration::from_secs(10), diag, "恢复");
+        result = kernel_send_once(port, payload, tx, send_pct, exec_pct, diag);
     }
     result
 }
 
 fn wait_kernel_ready(port: &mut Box<dyn serialport::SerialPort>,
                      wait: Duration) -> bool {
+    wait_kernel_ready_diag(port, wait, &mut Vec::new(), "")
+}
+fn wait_kernel_ready_diag(port: &mut Box<dyn serialport::SerialPort>,
+                     wait: Duration, diag: &mut Vec<String>, stage: &str) -> bool {
     let deadline = Instant::now() + wait;
     let mut buf = String::new();
+    let mut raw: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 256];
     // 内核固定 115200：连接可能来自串口监视的其他波特率，
     // 等 READY 前先切回来，别拿错波特率干等
@@ -995,6 +1015,7 @@ fn wait_kernel_ready(port: &mut Box<dyn serialport::SerialPort>,
     while Instant::now() < deadline {
         match port.read(&mut chunk) {
             Ok(n) if n > 0 => {
+                raw.extend_from_slice(&chunk[..n]);
                 buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
                 if buf.contains("RBK READY") { return true; }
             }
@@ -1002,6 +1023,7 @@ fn wait_kernel_ready(port: &mut Box<dyn serialport::SerialPort>,
             Err(_) => std::thread::sleep(Duration::from_millis(5)),
         }
     }
+    diag.push(format!("{stage}等READY {}ms 收到 {} 字节：{}", wait.as_millis(), raw.len(), diag_preview(&raw)));
     false
 }
 
