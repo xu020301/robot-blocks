@@ -885,13 +885,16 @@ pub(crate) fn kernel_download(
             Err(e) => return (Err(e), None, baud),
         },
     };
-    // 释放 DTR/RTS：监视/上次烧录残留的控制线状态可能把
-    // EN 拉低或 GPIO0 拉低，板子被按在复位/下载模式里，
-    // 内核根本不启动（串口监视手动按 RST 却能看到 READY）
-    let mut diag: Vec<String> = vec![format!("端口 {port_name} 控制线：DTR释放 RTS释放")];
+    // 开局硬复位进正常启动（同 esptool hard_reset 终态
+    // DTR/RTS 均释放）：极性核对无误，false=释放、GPIO0/EN
+    // 回高。只释放不够——上次烧录/监视残留 DTR 置位时板子
+    // 已进 ROM 下载模式，释放 DTR 没有复位边沿，板子仍静默
+    // 等 SLIP，全程 0 字节；手动按 RST 却能看到 READY。
+    // reset_normal 先释放 DTR（GPIO0 高）再 RTS 脉冲拉 EN，
+    // 释放 EN 时 GPIO0 高，正常启动进内核
+    let mut diag: Vec<String> = vec![format!("端口 {port_name} 控制线：硬复位(DTR释放/RTS拉低200ms/释放)")];
     if let Some(p) = port.as_mut() {
-        let _ = p.write_data_terminal_ready(false);
-        let _ = p.write_request_to_send(false);
+        reset_normal(p);
     }
     // 先等 READY 再发帧：刚释放控制线可能触发复位，启动期
     // 发的帧会被丢掉，旧实现直接发帧、5 秒无 OK 就误判无
