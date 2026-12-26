@@ -8087,39 +8087,42 @@ impl App {
                 ui.set_min_size(panel_fixed);
                 ui.set_max_width(panel_fixed.x);
                 ui.set_max_height(panel_fixed.y);
-                // 版型列表恢复：搜索+分类+56块目录（含参数），
-                // ESP32 版型下载走内核字节码，不下载工具链
+                ui.add(egui::TextEdit::singleline(&mut search)
+                    .hint_text(if en { "Search" } else { "搜索" })
+                    .desired_width(f32::INFINITY));
+                ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(if en { "Search" } else { "搜索" });
-                    ui.add(egui::TextEdit::singleline(&mut search)
-                        .desired_width(240.0));
-                });
-                ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(200.0);
                         egui::ScrollArea::vertical()
                             .id_salt("board_picker_cats")
+                            .auto_shrink([false, false])
+                            // min+max 同设才吃满高度（同模块面板）：
+                            // 只设 max 在横向布局里塌成内容高，
+                            // 窗口再高列表也不长
                             .min_scrolled_height(body_h)
                             .max_height(body_h)
                             .show(ui, |ui| {
                                 if ui.selectable_label(
-                                    current == DownloadTarget::MicroPython,
+                                    current
+                                        == DownloadTarget::MicroPython,
                                     "MicroPython").clicked() {
                                     chosen = Some(
                                         DownloadTarget::MicroPython);
                                 }
                                 if ui.selectable_label(
-                                    current == DownloadTarget::Esp32Kernel,
+                                    current
+                                        == DownloadTarget::Esp32Kernel,
                                     "ESP32 内核").clicked() {
                                     chosen = Some(
                                         DownloadTarget::Esp32Kernel);
                                 }
-                                ui.separator();
-                                let total = pio_boards().len();
                                 if ui.selectable_label(
                                     category.is_none(),
-                                    format!("{} ({total})",
-                                        if en { "All" } else { "全部" }))
+                                    format!("{} ({})",
+                                        if en { "All" }
+                                        else { "全部" },
+                                        pio_boards().len()))
                                     .clicked() {
                                     category = None;
                                 }
@@ -8130,23 +8133,33 @@ impl App {
                                         format!("{} ({})",
                                             cat.name, cat.count))
                                         .clicked() {
-                                        category = Some(
-                                            cat.name.to_string());
+                                        category =
+                                            Some(cat.name.to_string());
                                     }
                                 }
                             });
                     });
+                    ui.separator();
                     ui.vertical(|ui| {
-                        ui.set_width(right_w);
+                        let row_h = ui.text_style_height(
+                            &egui::TextStyle::Body) + 4.0;
                         egui::ScrollArea::vertical()
-                            .id_salt("board_picker_list")
+                            .id_salt("board_picker_boards")
+                            .auto_shrink([false, false])
                             .min_scrolled_height(body_h)
                             .max_height(body_h)
-                            .show(ui, |ui| {
-                                for &i in &filtered {
-                                    let board = &pio_boards()[i];
-                                    let text = if board.rom
-                                        >= 1024 * 1024
+                            .max_width(right_w)
+                            .show_rows(ui, row_h, filtered.len(),
+                                       |ui, range| {
+                                ui.set_max_width(right_w);
+                                ui.style_mut().wrap_mode = Some(
+                                    egui::TextWrapMode::Truncate);
+                                for &idx in &filtered[range] {
+                                    let board = &pio_boards()[idx];
+                                    let selected = current_id
+                                        .as_deref()
+                                        == Some(board.id.as_str());
+                                    let text = if board.rom >= 1024 * 1024
                                         && !board.name.contains("MB") {
                                         format!("{} ({} MB Flash)",
                                             board.short_name(),
@@ -8154,17 +8167,26 @@ impl App {
                                     } else {
                                         board.short_name().to_string()
                                     };
-                                    let selected = current_id.as_deref()
-                                        == Some(board.id.as_str());
-                                    if ui.add(egui::SelectableLabel::new(
-                                        selected, text)).clicked() {
-                                        chosen = Some(DownloadTarget::Pio(
-                                            board.id.clone()));
+                                    let resp = ui.add(
+                                        egui::SelectableLabel::new(
+                                            selected, text));
+                                    if resp.clicked() {
+                                        chosen = Some(
+                                            DownloadTarget::Pio(
+                                                board.id.clone()));
                                     }
                                 }
                             });
                     });
                 });
+                // 内容下方剩余空白作拖动区（同模块面板）
+                let rest = ui.available_size();
+                if rest.y > 12.0 {
+                    let (rest_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(rest.x.max(0.0), rest.y - 8.0),
+                        egui::Sense::hover());
+                    blank_rects.push(rest_rect);
+                }
             });
         if let Some(resp) = resp {
             // chrome 首帧校准一次后冻结（同模块面板），

@@ -192,8 +192,7 @@ pub(crate) fn pio_board_category(id: &str) -> &'static str {
         | "nano_every" | "zero" | "nano33ble" | "nano_33_iot"
         | "mkrwifi1010" | "nanorp2040connect"
         | "sparkfun_promicro16" | "digispark-tiny" => "Arduino",
-        "esp32dev" | "esp32-s3-devkitc-1"
-        | "esp32-s3-devkitc-1-n16r8v" | "esp32-c3-devkitm-1"
+        "esp32dev" | "esp32-s3-devkitc-1" | "esp32-c3-devkitm-1"
         | "esp32-c6-devkitc-1" | "esp32-s2-saola-1"
         | "esp32-h2-devkitm-1" | "lolin32" | "lolin_s3_mini"
         | "lolin_c3_mini" | "lolin_s2_mini"
