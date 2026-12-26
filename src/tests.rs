@@ -3836,4 +3836,24 @@
         assert_eq!(DownloadTarget::from_id("esp32-kernel"),
                    DownloadTarget::MicroPython);
     }
+    #[test]
+    fn wait_delay_unit_ms_seconds() {
+        // 默认毫秒、旧存档空单位=毫秒；切秒后各后端换算
+        let mut w = Block::new("time_wait", "等待", [255,159,10], "2");
+        assert_eq!(w.suffix(), "毫秒");
+        assert!(w.code(0).contains("time.sleep(2 / 1000)"));
+        w.left_text = "秒".into();
+        assert_eq!(w.suffix(), "秒");
+        assert!(w.code(0).contains("time.sleep(2)"));
+        let code = arduino_code_for(&[w.clone()],
+            pio_board_by_id("uno").unwrap()).unwrap();
+        assert!(code.contains("(2) * 1000"), "{code}");
+        let mut d = Block::new("hw_delay_ms", "延时", [0,0,0], "3");
+        d.left_text = "秒".into();
+        assert!(d.code(0).contains("hw.delay_ms((3) * 1000)"),
+                "{}", d.code(0));
+        let code = arduino_code_for(&[d],
+            pio_board_by_id("uno").unwrap()).unwrap();
+        assert!(code.contains("(3) * 1000"), "{code}");
+    }
 }

@@ -1804,11 +1804,9 @@ pub(crate) fn py_parse_stmt(lines: &[PyLine], idx: &mut usize,
             let mut b = Block::new("time_wait", "等待", [255,159,10], "");
             match factor {
                 None => py_set_param(&mut b, &args[0], no)?,
-                Some(f) => {
-                    b.value = format!("{} * {f}", args[0]);
-                    b.input = Some(Box::new(py_binary(
-                        "math_arith", "运算", [48,209,88], "*",
-                        &args[0], &f.to_string(), no)?));
+                Some(_f) => {
+                    b.left_text = "秒".into();
+                    py_set_param(&mut b, &args[0], no)?;
                 }
             }
             return Ok(Some(b));

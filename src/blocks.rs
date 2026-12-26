@@ -299,7 +299,7 @@ pub(crate) fn categories_lang(en: bool) -> Vec<Category> {
             ]},
             Section { title: t("输出与等待", "Output & wait").into(), blocks: vec![
                 Block::new("text_print", t("输出", "print"), l, ""),
-                Block::new("time_wait", t("等待", "wait"), l, ""),
+                Block::new("time_wait", t("等待", "wait"), l, "1000"),
             ]},
             Section { title: t("函数", "Functions").into(), blocks: vec![
                 Block::new("return", t("返回", "return"), l, ""),
@@ -3528,9 +3528,15 @@ impl Block {
             _ => tr("添加", "add"),
         }
     }
+    /// 等待/延时单位：left_text 存「秒」为秒，其余（含旧存档空）毫秒
+    pub(crate) fn delay_is_seconds(&self) -> bool {
+        matches!(self.left_text.trim(), "秒" | "s" | "sec")
+    }
     pub(crate) fn suffix(&self) -> &'static str {
         match self.kind.as_str() {
-            "time_wait" | "hw_delay_ms" => tr("毫秒", "ms"),
+            "time_wait" | "hw_delay_ms" => if self.delay_is_seconds() {
+                tr("秒", "s")
+            } else { tr("毫秒", "ms") },
             "hw_delay_us" => tr("微秒", "us"),
             "repeat" => tr("次", "times"),
             "hw_pwm_frequency" | "hw_i2c_init" | "hw_spi_init" => "Hz",

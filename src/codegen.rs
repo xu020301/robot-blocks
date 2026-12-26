@@ -90,6 +90,11 @@ impl Block {
         for extra in raw.iter().skip(spec.len()) {
             args.push(Self::hw_code_arg(extra, 'n'));
         }
+        // 延时切到秒：换算回毫秒再给 hw.delay_ms
+        if self.kind == "hw_delay_ms" && self.delay_is_seconds()
+            && !args.is_empty() {
+            args[0] = format!("({}) * 1000", args[0]);
+        }
         Some(format!("hw.{name}({})", args.join(", ")))
     }
     pub(crate) fn expr_code(&self) -> String {
@@ -425,7 +430,9 @@ impl Block {
                     "motor_turn_right" => format!("car.turn_right({p})"),
                     "motor_stop" => "car.stop()".into(),
                     "servo_angle" => format!("servo[0].angle({p})"),
-                    "time_wait" => format!("time.sleep({p} / 1000)"),
+                    "time_wait" => if self.delay_is_seconds() {
+                        format!("time.sleep({p})")
+                    } else { format!("time.sleep({p} / 1000)") },
                     "text_print" => format!("print({p})"),
                     "var_set" => format!("{} = {p}", self.var()),
                     "var_change" => format!("{} += {p}", self.var()),

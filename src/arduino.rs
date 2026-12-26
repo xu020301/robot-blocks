@@ -1581,6 +1581,9 @@ impl ArduinoGen {
             }
             "hw_delay_ms" => {
                 let ms = self.hw_arg_code(&args[0], block);
+                let ms = if block.delay_is_seconds() {
+                    format!("({ms}) * 1000")
+                } else { ms };
                 line(format!(
                     "delay((unsigned long)max(0.0, (double)({ms})))"))
             }
@@ -1775,7 +1778,10 @@ impl ArduinoGen {
                 out += &format!("{pad}continue;\n");
             }
             "time_wait" => {
-                let ms = self.param_expr(block, "等待毫秒");
+                let ms = self.param_expr(block, "等待时间");
+                let ms = if block.delay_is_seconds() {
+                    format!("({ms}) * 1000")
+                } else { ms };
                 out += &format!(
                     "{pad}delay((unsigned long)max(0.0, (double)({ms})));\n");
             }

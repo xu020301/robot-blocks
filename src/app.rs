@@ -3931,6 +3931,15 @@ impl eframe::App for App {
             ui.add_space(8.0);
             let cat_list: Vec<(String, [u8; 3])> =
                 self.cats.iter().map(|c| (c.name.clone(), c.colour)).collect();
+            // 分类过多时列表可滚动（滚轮+拖滚动条），
+            // 底部模块入口固定不随列表滚走
+            let cat_scroll_h =
+                (ui.available_height() - 74.0).max(80.0);
+            egui::ScrollArea::vertical().id_salt("cats_scroll")
+                .auto_shrink([false, false])
+                .min_scrolled_height(cat_scroll_h)
+                .max_height(cat_scroll_h)
+                .show(ui, |ui| {
             for (i, (cat_name, cat_colour)) in cat_list.into_iter().enumerate() {
                 let selected = self.selected_cat == Some(i);
                 let colour = egui::Color32::from_rgb(cat_colour[0], cat_colour[1], cat_colour[2]);
@@ -3979,8 +3988,9 @@ impl eframe::App for App {
                 }
                 ui.add_space(8.0);
             }
+            });
             // 模块面板入口锚定分类栏底部：无文字芯片图标 + 悬停提示
-            ui.add_space((ui.available_height() - 66.0).max(8.0));
+            ui.add_space(8.0);
             ui.separator();
             ui.add_space(6.0);
             let entry_clicked = ui.vertical_centered(|ui| {
@@ -6487,6 +6497,18 @@ impl eframe::App for App {
                                                 (menu_w - 12.0).max(240.0));
                                         interactive.extend(rects);
                                     } else {
+                                        // 等待/延时单位切换：毫秒/秒
+                                        if matches!(b.kind.as_str(),
+                                            "time_wait" | "hw_delay_ms") {
+                                            let cur = if b.delay_is_seconds()
+                                                { "秒" } else { "毫秒" };
+                                            let (chosen, rect) = menu_options(
+                                                ui, &["毫秒", "秒"], cur);
+                                            interactive.push(rect);
+                                            if let Some(op) = chosen {
+                                                b.left_text = op;
+                                            }
+                                        }
                                         let te = ui.add(egui::TextEdit::singleline(
                                             &mut b.value).desired_width(menu_w - 12.0));
                                         interactive.push(te.rect);
