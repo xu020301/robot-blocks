@@ -54,7 +54,7 @@ pub(crate) const HW_TRIGGERS: &[&str] =
     &["上升沿", "下降沿", "双边沿", "高电平", "低电平"];
 pub(crate) const HW_BUS0: &[&str] = &["0"];
 pub(crate) const HW_TIMERS: &[&str] = &["0", "1", "2"];
-/// 显示屏协议/分辨率下拉（SSD1306 通用模块）
+/// 显示屏协议下拉/分辨率快捷参数（SSD1306 通用模块）
 pub(crate) const DISPLAY_PROTOCOLS: &[&str] = &["I2C", "SPI"];
 pub(crate) const DISPLAY_RESOLUTIONS: &[&str] =
     &["128×64", "128×32"];
@@ -473,7 +473,7 @@ pub(crate) fn ext_default_pin(kind: &str) -> Option<&'static str> {
 }
 
 /// 显示屏设置解析（试运行/Arduino/MicroPython 校验共用）：
-/// 协议 I2C/SPI、分辨率 128×64/128×32，空值回退
+/// 协议 I2C/SPI、分辨率宽×高可自填，空值回退
 /// I2C 128×64（旧程序无设置块时的默认），非法真报错。
 pub(crate) fn parse_display_config(protocol: &str, resolution: &str)
     -> Result<(bool, u32, u32), String> {
@@ -483,12 +483,23 @@ pub(crate) fn parse_display_config(protocol: &str, resolution: &str)
         other => return Err(format!(
             "屏幕协议「{other}」不支持，只能选 I2C 或 SPI")),
     };
-    let (w, h) = match resolution.trim()
-        .replace('x', "×").replace('X', "×").as_str() {
-        "" | "128×64" => (128, 64),
-        "128×32" => (128, 32),
-        other => return Err(format!(
-            "屏幕分辨率「{other}」不支持，只能选 128×64 或 128×32")),
+    let res = resolution.trim()
+        .replace('x', "×").replace('X', "×")
+        .replace('*', "×").replace(' ', "");
+    let (w, h) = if res.is_empty() { (128, 64) } else {
+        let mut parts = res.split('×');
+        let parsed = (|| {
+            let w: u32 = parts.next()?.parse().ok()?;
+            let h: u32 = parts.next()?.parse().ok()?;
+            if parts.next().is_some() { return None; }
+            Some((w, h))
+        })();
+        match parsed {
+            Some((w, h)) if (8..=1024).contains(&w)
+                && (8..=1024).contains(&h) => (w, h),
+            _ => return Err(format!(
+                "屏幕分辨率「{resolution}」不合法，宽高填 8-1024 的整数，如 128×64")),
+        }
     };
     Ok((spi, w, h))
 }
@@ -2999,7 +3010,6 @@ impl Block {
             ("hw_timer_start", Left) | ("hw_timer_read", Left)
             | ("hw_timer_stop", Value) => HW_TIMERS,
             ("ext_display_config", Left) => DISPLAY_PROTOCOLS,
-            ("ext_display_config", Value) => DISPLAY_RESOLUTIONS,
             _ => return None,
         })
     }
@@ -3096,8 +3106,7 @@ impl Block {
             | ("hw_spi_write", Left) | ("hw_spi_transfer", Left)
             | ("hw_timer_start", Left) | ("hw_timer_read", Left)
             | ("hw_timer_stop", Value)
-            | ("ext_display_config", Left)
-            | ("ext_display_config", Value))
+            | ("ext_display_config", Left))
     }
     /// 锁定槽默认值（旧存档/导入时槽里误嵌表达式、文本已被顶掉时恢复）
     fn locked_slot_default(&self, field: EditField) -> &'static str {
@@ -3108,7 +3117,6 @@ impl Block {
             ("hw_serial_init", Value) => "115200",
             ("hw_interrupt_enable", Value) => "上升沿",
             ("ext_display_config", Left) => "I2C",
-            ("ext_display_config", Value) => "128×64",
             _ => "0", // 总线号 / 定时器编号
         }
     }

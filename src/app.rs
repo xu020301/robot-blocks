@@ -2,7 +2,7 @@
 
 use crate::*;
 
-pub(crate) const VERSION: &str = "1.02";
+pub(crate) const VERSION: &str = "1.03";
 
 /// AI 悬浮助手与模块面板共用启动开关：开启后显示右下角入口，
 /// 对话、查错与代码生成均与「AI 助手配置」使用同一模型和流程。
@@ -6432,7 +6432,48 @@ impl eframe::App for App {
                                             }
                                         }
                                         ui.label(if en { "Parameter:" } else { "参数:" });
-                                        if let Some(name) = &embedded_input {
+                                        if b.kind == "ext_display_config" {
+                                            // 分辨率宽高自填 + 快捷参数
+                                            let cur = b.value.clone();
+                                            let (chosen, rect) = menu_options(
+                                                ui, DISPLAY_RESOLUTIONS, &cur);
+                                            interactive.push(rect);
+                                            if let Some(op) = chosen {
+                                                b.value = op;
+                                            }
+                                            let norm = b.value.trim()
+                                                .replace('x', "×")
+                                                .replace('X', "×");
+                                            let mut wh = norm.split('×');
+                                            let mut w_text =
+                                                wh.next().unwrap_or("")
+                                                .trim().to_string();
+                                            let mut h_text =
+                                                wh.next().unwrap_or("")
+                                                .trim().to_string();
+                                            ui.horizontal(|ui| {
+                                                ui.label(if en { "Width:" }
+                                                    else { "宽:" });
+                                                let te = ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut w_text)
+                                                    .desired_width(52.0));
+                                                interactive.push(te.rect);
+                                                ui.label(if en { "Height:" }
+                                                    else { "高:" });
+                                                let te = ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut h_text)
+                                                    .desired_width(52.0));
+                                                interactive.push(te.rect);
+                                            });
+                                            let joined = format!(
+                                                "{}×{}", w_text.trim(),
+                                                h_text.trim());
+                                            if joined != b.value {
+                                                b.value = joined;
+                                            }
+                                        } else if let Some(name) = &embedded_input {
                                             ui.label(if en { format!("Embedded: {name}") } else { format!("已嵌入：{name}") });
                                             let db = ui.add_sized([menu_w, 26.0],
                                                 egui::Button::new(if en { "Detach embedded" } else { "拆卸嵌入" }));

@@ -1064,7 +1064,7 @@ class _RBMotor:
         _rb_pwm_stop(pin)
 
 class _RBDisplay:
-    # SSD1306：协议 I2C/SPI、分辨率 128x64/128x32、
+    # SSD1306：协议 I2C/SPI、分辨率宽x高可自填、
     # I2C 地址 0x3C/0x3D 或 SPI 引脚 DC/CS/RES 由
     # 屏幕设置/接线积木决定；无设置块默认 I2C 128x64 0x3C
     def __init__(self):
@@ -1082,11 +1082,17 @@ class _RBDisplay:
         proto = str(protocol).strip().upper()
         if proto not in ('I2C', 'SPI'):
             raise ValueError('屏幕协议只能选 I2C 或 SPI')
-        res = str(resolution).strip().replace('x', '×').replace('X', '×')
-        if res not in ('128×64', '128×32'):
-            raise ValueError('屏幕分辨率只能选 128×64 或 128×32')
+        res = str(resolution).strip().replace('x', '×').replace('X', '×').replace('*', '×').replace(' ', '')
+        parts = res.split('×')
+        try:
+            w, h = int(parts[0]), int(parts[1])
+            if len(parts) != 2 or not (8 <= w <= 1024 and 8 <= h <= 1024):
+                raise ValueError
+        except Exception:
+            raise ValueError('屏幕分辨率不合法，宽高填 8-1024 的整数，如 128×64')
         self._spi = proto == 'SPI'
-        self._h = 32 if res == '128×32' else 64
+        self._w = w
+        self._h = h
         self._fb = None
     def wiring(self, text):
         t = str(text).strip()
@@ -1142,14 +1148,14 @@ class _RBDisplay:
                 raise OSError(
                     'I2C 屏幕地址 0x%02X 无响应，检查接线/地址'
                     % self._addr)
-        mux = 0x3F if self._h == 64 else 0x1F
-        com = 0x12 if self._h == 64 else 0x02
+        mux = min(self._h - 1, 0x3F)
+        com = 0x12 if self._h >= 64 else 0x02
         for cmd in (0xAE, 0xD5, 0x80, 0xA8, mux, 0xD3, 0x00,
                     0x40, 0x8D, 0x14, 0x20, 0x00, 0xA1, 0xC8,
                     0xDA, com, 0x81, 0xCF, 0xD9, 0xF1, 0xDB,
                     0x40, 0xA4, 0xA6, 0xAF):
             self._cmd(cmd)
-        self._buf = bytearray(self._w * self._h // 8)
+        self._buf = bytearray(self._w * ((self._h + 7) // 8))
         self._fb = framebuf.FrameBuffer(
             self._buf, self._w, self._h, framebuf.MONO_VLSB)
         self.clear()
@@ -1163,7 +1169,7 @@ class _RBDisplay:
             self._bus.writeto(self._addr, bytes([0x00, cmd]))
     def _flush(self):
         self._cmd(0x21); self._cmd(0); self._cmd(self._w - 1)
-        self._cmd(0x22); self._cmd(0); self._cmd(self._h // 8 - 1)
+        self._cmd(0x22); self._cmd(0); self._cmd((self._h + 7) // 8 - 1)
         if self._spi:
             self._dc.value(1)
             self._cs.value(0)

@@ -4001,6 +4001,14 @@
         assert_eq!(parse_display_config("SPI", "128×32"),
                    Ok((true, 128, 32)));
         assert!(parse_display_config("UART", "128×64").is_err());
+        // 分辨率宽高自填：任意合法宽×高通过，非法真报错
+        assert_eq!(parse_display_config("I2C", "240×240"),
+                   Ok((false, 240, 240)));
+        assert_eq!(parse_display_config("I2C", "96x64"),
+                   Ok((false, 96, 64)));
+        assert!(parse_display_config("I2C", "0×64").is_err());
+        assert!(parse_display_config("I2C", "128").is_err());
+        assert!(parse_display_config("I2C", "宽×高").is_err());
         assert!(parse_display_wiring("0x3D", false).is_ok());
         assert!(parse_display_wiring("0x3E", false).is_err());
         assert_eq!(parse_display_wiring("DC9 CS10 RES8", true)
