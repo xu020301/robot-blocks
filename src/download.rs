@@ -41,14 +41,11 @@ impl DownloadTarget {
     /// 目录 id；目录里没有的 id/坏值回默认 MicroPython，
     /// 不影响老用户
     pub(crate) fn from_id(id: &str) -> Self {
+        // 下载不再走 PlatformIO：旧 pio 板子 id/坏值/无字段
+        // 一律迁移到默认 ESP32 内核，只保留 MicroPython
         match id {
-            "esp32-kernel" => DownloadTarget::Esp32Kernel,
-            "esp32-s3" => DownloadTarget::Pio(
-                "esp32-s3-devkitc-1".into()),
-            "arduino-uno" => DownloadTarget::Pio("uno".into()),
-            _ if pio_board_by_id(id).is_some() =>
-                DownloadTarget::Pio(id.to_string()),
-            _ => DownloadTarget::MicroPython,
+            "micropython" => DownloadTarget::MicroPython,
+            _ => DownloadTarget::Esp32Kernel,
         }
     }
     /// 串口菜单按钮名：板子目录里的 name，无括号注释；
@@ -57,18 +54,13 @@ impl DownloadTarget {
         match self {
             DownloadTarget::MicroPython => "MicroPython".into(),
             DownloadTarget::Esp32Kernel => "ESP32 内核".into(),
-            DownloadTarget::Pio(id) => pio_board_by_id(id)
-                .map(|b| b.short_name().to_string())
-                .unwrap_or_else(|| id.clone()),
+            DownloadTarget::Pio(_) => "ESP32 内核".into(),
         }
     }
     pub(crate) fn pio_board(&self)
         -> Option<&'static PioBoardInfo> {
-        match self {
-            DownloadTarget::MicroPython
-            | DownloadTarget::Esp32Kernel => None,
-            DownloadTarget::Pio(id) => pio_board_by_id(id),
-        }
+        // PlatformIO 分支保留但不可达：永不返回板子
+        None
     }
 }
 
