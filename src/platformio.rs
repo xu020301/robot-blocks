@@ -292,7 +292,7 @@ pub(crate) fn platformio_ini(board: &PioBoardInfo,
     let new_chip = mcu.contains("ESP32C6") || mcu.contains("ESP32H2")
         || mcu.contains("ESP32C61") || mcu.contains("ESP32P4");
     let platform = if board.platform == "espressif32" && new_chip {
-        "https://github.com/pioarduino/platform-espressif32/releases/download/stable/platform-espressif32.zip".to_string()
+        "https://github.com/pioarduino/platform-espressif32/releases/download/61.04.00/platform-espressif32.zip".to_string()
     } else if board.platform == "espressif32" {
         "espressif32@6.5.0".to_string()
     } else {

@@ -3471,7 +3471,7 @@
             let ini = platformio_ini(
                 pio_board_by_id(id).unwrap(), &[]);
             assert!(ini.contains(
-                "platform = https://github.com/pioarduino/platform-espressif32/releases/download/stable/platform-espressif32.zip"),
+                "platform = https://github.com/pioarduino/platform-espressif32/releases/download/61.04.00/platform-espressif32.zip"),
                 "{id}: {ini}");
             assert!(!ini.contains("espressif32@"), "{id}: {ini}");
         }
