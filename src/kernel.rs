@@ -947,6 +947,7 @@ const ESP_CMD_FLASH_END: u8 = 0x04;
 const ESP_CMD_SYNC: u8 = 0x08;
 const ESP_CMD_SPI_SET_PARAMS: u8 = 0x0B;
 const ESP_CMD_SPI_ATTACH: u8 = 0x0D;
+#[allow(dead_code)]
 const ESP_CMD_CHANGE_BAUDRATE: u8 = 0x0F;
 const ESP_FLASH_BLOCK: usize = 0x400; // ROM 模式块大小
 
@@ -1139,29 +1140,29 @@ fn esp_flash(port_name: &str,
     send_progress(tx, 38, "ESP32 进入下载模式");
     esp_enter_download_mode(port_name, port)?;
     let p = port.as_mut().unwrap();
-    // 提速到 921600（USB CDC 波特率只是名义值，桥接芯片
-    // 一般也支持）；失败就留在 115200 继续，不中断烧录
-    let mut baud_data = Vec::new();
-    baud_data.extend_from_slice(&921600u32.to_le_bytes());
-    baud_data.extend_from_slice(&0u32.to_le_bytes());
-    if esp_command(p, ESP_CMD_CHANGE_BAUDRATE, &baud_data, 0,
-                   Duration::from_secs(2)).is_ok() {
-        let _ = p.set_baud_rate(921600);
-        std::thread::sleep(Duration::from_millis(50));
-        let _ = p.clear(serialport::ClearBuffer::Input);
-    }
+    // 不提速：ROM CHANGE_BAUDRATE 第二参数需旧波特率，
+    // 填错会让后续命令无响应；USB CDC 提速无收益，
+    // 115200 写修剪后的镜像足够快
     // 挂载 SPI Flash 并设参数（S3 等新芯片 ROM 必需）
-    let _ = esp_command(p, ESP_CMD_SPI_ATTACH, &[0; 8], 0,
-                        Duration::from_secs(2));
+    esp_command(p, ESP_CMD_SPI_ATTACH, &[0; 8], 0,
+                Duration::from_secs(5))?;
     let total_size = ((firmware.len() as u32)
         .div_ceil(1024 * 1024) * 1024 * 1024).max(4 * 1024 * 1024);
     let mut params = Vec::new();
     for v in [0, total_size, 64 * 1024, 4 * 1024, 256, 0xFFFF] {
         params.extend_from_slice(&v.to_le_bytes());
     }
-    let _ = esp_command(p, ESP_CMD_SPI_SET_PARAMS, &params, 0,
-                        Duration::from_secs(2));
-    // FLASH_BEGIN 会擦除目标区，大镜像要等几秒
+    esp_command(p, ESP_CMD_SPI_SET_PARAMS, &params, 0,
+                Duration::from_secs(5))?;
+    // 合并镜像尾部是 0xFF 填充（可达 4MB），修剪到扇区
+    // 对齐的真实长度，擦除/写入都快得多
+    let mut fw_len = firmware.len();
+    while fw_len > 0 && firmware[fw_len - 1] == 0xFF {
+        fw_len -= 1;
+    }
+    let fw_len = fw_len.div_ceil(4096) * 4096;
+    let firmware = &firmware[..fw_len.min(firmware.len())];
+    // FLASH_BEGIN 会擦除目标区，按大小给足超时
     let blocks = firmware.len().div_ceil(ESP_FLASH_BLOCK);
     let mut begin = Vec::new();
     for v in [firmware.len() as u32, blocks as u32,
@@ -1170,7 +1171,7 @@ fn esp_flash(port_name: &str,
     }
     send_progress(tx, 40, "擦除并写入 ESP32 内核固件");
     esp_command(p, ESP_CMD_FLASH_BEGIN, &begin, 0,
-                Duration::from_secs(60))?;
+                Duration::from_secs(120))?;
     for seq in 0..blocks {
         let start = seq * ESP_FLASH_BLOCK;
         let end = (start + ESP_FLASH_BLOCK).min(firmware.len());
