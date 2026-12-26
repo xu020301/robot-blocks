@@ -1,14 +1,6 @@
+
 name: Kernel
 
-# 内核固件云端编译：kernel/esp32s3（esp-hal 裸机）与
-# kernel/stm32（stm32f1xx-hal）各产出一份 bin。
-# - 手动触发 / kernel 目录有推送：只构建并上传 artifact
-# - 推 v* 标签：构建固件 -> 把 bin 放进 assets/ 构建
-#   Windows exe（固件经 build.rs 探测后 include_bytes!
-#   嵌进 exe）-> 发布 Release（exe + 两份固件 bin）
-# 注意：与 release.yml 都会在标签时发 Release，二选一保留，
-# 否则两个工作流会抢着建同一个 Release。保留本文件时
-# 请删除或停用 release.yml。
 on:
   workflow_dispatch:
   push:
@@ -25,19 +17,26 @@ jobs:
   kernel-esp32s3:
     name: kernel (esp32s3)
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
 
-      # esp-hal 裸机：只需 xtensa Rust 工具链，无 esp-idf
-      - uses: esp-rs/xtensa-toolchain@v1.5
+      - name: Install ESP Xtensa toolchain
+        uses: esp-rs/xtensa-toolchain@v1.5
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           default: true
           buildtargets: esp32s3
 
+      - name: Verify toolchain
+        run: |
+          rustc --version
+          cargo --version
+          rustup target list --installed
+          rust-lld --version
 
-      - name: cargo build --release (esp32s3 kernel)
+      - name: Build ESP32-S3 kernel
         working-directory: kernel/esp32s3
         run: cargo build --release
 
@@ -46,14 +45,17 @@ jobs:
         with:
           tool: espflash
 
-      # 合并镜像：bootloader + 分区表 + 内核，从 0x0 烧
-      - name: espflash save-image (merged)
+      - name: Generate merged firmware
         run: |
           mkdir -p assets
-          espflash save-image --chip esp32s3 --merge \
+
+          espflash save-image \
+            --chip esp32s3 \
+            --merge \
             assets/kernel-esp32s3.bin \
             kernel/esp32s3/target/xtensa-esp32s3-none-elf/release/robotblocks-kernel-esp32s3
-          ls -l assets/kernel-esp32s3.bin
+
+          ls -lh assets/kernel-esp32s3.bin
 
       - uses: actions/upload-artifact@v4
         with:
@@ -64,6 +66,7 @@ jobs:
   kernel-stm32:
     name: kernel (stm32f103)
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
 
@@ -79,15 +82,18 @@ jobs:
       - name: Install cargo-binutils
         run: cargo install cargo-binutils --locked
 
-      - name: cargo objcopy (stm32 kernel bin)
+      - name: Build STM32 firmware
         working-directory: kernel/stm32
         run: |
           mkdir -p ../../assets
           cargo objcopy --release -- -O binary ../../assets/kernel-stm32.bin
-          ls -l ../../assets/kernel-stm32.bin
+
+          ls -lh ../../assets/kernel-stm32.bin
+
           size=$(stat -c%s ../../assets/kernel-stm32.bin)
+
           if [ "$size" -gt 65536 ]; then
-            echo "kernel-stm32.bin $size bytes exceeds F103 64KB flash"
+            echo "STM32 firmware exceeds 64KB: $size bytes"
             exit 1
           fi
 
@@ -97,12 +103,17 @@ jobs:
           path: assets/kernel-stm32.bin
           if-no-files-found: error
 
-  # 标签时：固件嵌进 exe 一起发布（一体化，用户只下 exe）
   package-windows:
     name: package (windows, firmware embedded)
+
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [kernel-esp32s3, kernel-stm32]
+
+    needs:
+      - kernel-esp32s3
+      - kernel-stm32
+
     runs-on: windows-latest
+
     steps:
       - uses: actions/checkout@v4
 
@@ -116,7 +127,7 @@ jobs:
           name: kernel-stm32
           path: assets
 
-      - name: Verify firmware present before build
+      - name: Verify firmware
         shell: pwsh
         run: |
           Get-Item assets/kernel-esp32s3.bin, assets/kernel-stm32.bin |
@@ -126,17 +137,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: cargo build --release
+      - name: Build Windows application
         run: cargo build --release
 
-      - name: Verify exe exists
+      - name: Verify executable
         shell: pwsh
         run: |
           if (-not (Test-Path "target/release/robot-blocks.exe")) {
-            throw "target/release/robot-blocks.exe not found"
+            throw "robot-blocks.exe not found"
           }
-          Get-Item "target/release/robot-blocks.exe" |
-            Format-List Name, Length, LastWriteTime
+
+          Get-Item target/release/robot-blocks.exe |
+            Format-List Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
@@ -149,11 +161,11 @@ jobs:
         with:
           name: RobotBlocks ${{ github.ref_name }}
           body: |
-            RobotBlocks ${{ github.ref_name }}（全 Rust 原生版，egui）
+            RobotBlocks ${{ github.ref_name }}
 
-            下载 `robot-blocks.exe` 后直接双击运行，无需安装。
-            ESP32/STM32 内核固件已嵌进 exe：选对应开发板点
-            「下载」，无内核时自动烧录固件再下程序。
+            Windows application with embedded ESP32-S3 and STM32 firmware.
+
+            Download robot-blocks.exe and run directly.
           files: |
             target/release/robot-blocks.exe
             assets/kernel-esp32s3.bin
