@@ -284,19 +284,32 @@ impl App {
             self.serial_log.drain(..excess);
         }
     }
-    /// 连接期间周期枚举端口查设备是否被拔掉：已连接端口从枚举中
-    /// 消失即断开（Windows COM 口/Linux tty 设备拔掉都会消失）。
-    /// 连续两次（约 1 秒）找不到才断，防驱动瞬时枚举抖动误报。
+    /// 周期枚举端口做插拔自动检测（连接与否都跑）：
+    /// 新端口出现自动刷新列表并提示；已连接端口消失
+    /// 连续两次（约 1 秒）确认后自动断开，防驱动瞬时
+    /// 枚举抖动误报；未连接时选中端口被拔掉自动改选
+    /// 第一个可用端口。
     pub(crate) fn poll_serial_connection(&mut self, now: f64) {
-        if self.serial_conn.is_none()
-            || self.serial_connected_port.is_empty()
-            || now - self.serial_last_check < 0.5 {
+        if now - self.serial_last_check < 0.5 {
             return;
         }
         self.serial_last_check = now;
-        if let Ok(ports) = serialport::available_ports() {
-            self.serial_ports =
-                ports.iter().map(|p| p.port_name.clone()).collect();
+        // 下载期间端口会被释放/重枚举，不做插拔判定
+        if self.download_rx.is_some() {
+            return;
+        }
+        let Ok(ports) = serialport::available_ports() else {
+            return;
+        };
+        let new_ports: Vec<String> = ports.iter()
+            .map(|p| p.port_name.clone()).collect();
+        let appeared: Vec<String> = new_ports.iter()
+            .filter(|p| !serial_port_present(&self.serial_ports, p))
+            .cloned().collect();
+        let changed = new_ports != self.serial_ports;
+        self.serial_ports = new_ports;
+        if self.serial_conn.is_some()
+            && !self.serial_connected_port.is_empty() {
             if serial_port_present(&self.serial_ports,
                                    &self.serial_connected_port) {
                 self.serial_missing_checks = 0;
@@ -304,8 +317,29 @@ impl App {
                 self.serial_missing_checks += 1;
                 if self.serial_missing_checks >= 2 {
                     let port = self.serial_connected_port.clone();
-                    self.serial_disconnect(format!("设备已断开：{port}"));
+                    self.serial_disconnect(
+                        format!("设备已断开：{port}"));
+                    return;
                 }
+            }
+        } else {
+            self.serial_missing_checks = 0;
+            if self.serial_selected.is_empty()
+                || !serial_port_present(&self.serial_ports,
+                                        &self.serial_selected) {
+                self.serial_selected = self.serial_ports.first()
+                    .cloned().unwrap_or_default();
+            }
+            if !appeared.is_empty() {
+                self.serial_msg = format!(
+                    "检测到新串口：{}", appeared.join("、"));
+            } else if changed {
+                self.serial_msg = if self.serial_ports.is_empty() {
+                    "未检测到串口设备".into()
+                } else {
+                    format!("检测到 {} 个串口",
+                            self.serial_ports.len())
+                };
             }
         }
     }

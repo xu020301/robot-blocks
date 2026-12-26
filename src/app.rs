@@ -2718,6 +2718,9 @@ impl eframe::App for App {
             self.serial_disconnect(format!("设备已断开：{port}（{e}）"));
         } else {
             self.poll_serial_connection(now);
+            // 空闲时也周期唤醒做端口插拔检测
+            ctx.request_repaint_after(
+                std::time::Duration::from_millis(500));
         }
         // 快捷键避开文本输入：填值/终端/搜索里 Ctrl+Z、Delete 是编辑文本，
         // 不能误撤画布或删积木
@@ -7972,8 +7975,7 @@ impl App {
         let current = self.download_target.clone();
         let current_id = match &current {
             DownloadTarget::Pio(id) => Some(id.clone()),
-            DownloadTarget::MicroPython
-            | DownloadTarget::Esp32Kernel => None,
+            DownloadTarget::MicroPython => None,
         };
         let mut search = self.board_picker_search.clone();
         let mut category = self.board_picker_category.clone();
@@ -8111,13 +8113,6 @@ impl App {
                                         DownloadTarget::MicroPython);
                                 }
                                 if ui.selectable_label(
-                                    current
-                                        == DownloadTarget::Esp32Kernel,
-                                    "ESP32 内核").clicked() {
-                                    chosen = Some(
-                                        DownloadTarget::Esp32Kernel);
-                                }
-                                if ui.selectable_label(
                                     category.is_none(),
                                     format!("{} ({})",
                                         if en { "All" }
@@ -8162,10 +8157,10 @@ impl App {
                                     let text = if board.rom >= 1024 * 1024
                                         && !board.name.contains("MB") {
                                         format!("{} ({} MB Flash)",
-                                            board.short_name(),
+                                            board.name.as_str(),
                                             board.rom / 1024 / 1024)
                                     } else {
-                                        board.short_name().to_string()
+                                        board.name.as_str().to_string()
                                     };
                                     let resp = ui.add(
                                         egui::SelectableLabel::new(

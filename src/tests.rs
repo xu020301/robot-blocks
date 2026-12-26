@@ -3831,44 +3831,9 @@
     }
 
     #[test]
-    fn kernel_compile_and_frame() {
-        // 变量/输出/延时/LED 颜色编译为字节码
-        let mut set = Block::var_block(
-            "var_set", "变量 A".into(), [255, 159, 10], "42", "A");
-        let print = Block::new("text_print", "输出",
-                               [255, 159, 10], "A");
-        set.next = Some(Box::new(print));
-        let payload = kernel_compile(&[set]).unwrap();
-        // u16 变量槽数 + 代码，末尾 HALT
-        assert_eq!(u16::from_le_bytes([payload[0], payload[1]]), 1);
-        assert_eq!(*payload.last().unwrap(), op::HALT);
-        assert!(payload.contains(&op::STORE_VAR));
-        assert!(payload.contains(&op::PRINT));
-        // 帧：magic + 长度 + payload + CRC
-        let frame = kernel_frame(&payload);
-        assert_eq!(&frame[0..4], b"RBK1");
-        assert_eq!(u32::from_le_bytes(
-            frame[4..8].try_into().unwrap()) as usize,
-            payload.len());
-        assert_eq!(u16::from_le_bytes(
-            frame[frame.len() - 2..].try_into().unwrap()),
-            crc16(&payload));
-        // LED 颜色带引脚
-        let mut led = Block::new("ext_led_color",
-            "设置LED颜色 引脚 色值", [255, 159, 10], "#00FF00");
-        led.left_text = "8".into();
-        let payload = kernel_compile(&[led]).unwrap();
-        assert!(payload.contains(&op::LED_COLOR));
-        // 不支持积木点名报错，不生成假程序
-        let bad = Block::new("ext_servo_angle", "舵机",
-                             [255, 159, 10], "90");
-        let err = kernel_compile(&[bad]).unwrap_err();
-        assert!(err.contains("ESP32 内核暂不支持"), "{err}");
-        // 下载目标往返
+    fn old_kernel_target_migrates_to_micropython() {
+        // 内核选项已去掉：旧 esp32-kernel 迁移到 MicroPython
         assert_eq!(DownloadTarget::from_id("esp32-kernel"),
-                   DownloadTarget::Esp32Kernel);
-        assert_eq!(DownloadTarget::Esp32Kernel.label(), "ESP32 内核");
-        assert_eq!(DownloadTarget::Esp32Kernel.pio_board(), None);
-        // 固件烧录占位真报错，不假装实现
-        assert!(kernel_flash_firmware().is_err());
+                   DownloadTarget::MicroPython);
     }
+}

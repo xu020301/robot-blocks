@@ -26,9 +26,7 @@ cargo run
 - `runtime.rs`：试运行求值与执行
 - `parser.rs`：Python 代码反向生成积木
 - `serial.rs`：串口连接/监视
-- `download.rs`：通用下载（按下载目标分发 MicroPython raw REPL / ESP32 内核字节码 / PlatformIO）
-- `kernel.rs`：ESP32 板端内核后端（积木编译字节码、串口协议帧；固件烧录入口预留未实现）
-- `kernel/esp32/`：板端内核固件（ESP-IDF 工程，字节码解释器；见其 README）
+- `download.rs`：通用下载（按下载目标分发 MicroPython raw REPL / PlatformIO）
 - `update.rs`：自动更新
 - `ai.rs`：AI 助手（默认关闭）
 - `tests.rs`：回归测试
