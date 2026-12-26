@@ -2,7 +2,9 @@
 //! 不用 esp-idf）：双串口收字节码帧并执行——
 //! UART0（GPIO43=TX / GPIO44=RX，115200，板载 USB 转串口
 //! 的 COM 口）与 USB Serial/JTAG（GPIO19/20，原生 USB 口）
-//! 任一口发帧都行，回行只回发帧的那个口；READY 两个口都发。
+//! 任一口发帧都行，回行只回发帧的那个口；READY 只在
+//! 启动时两个口各发几次（host 靠发探测帧确认内核在不在，
+//! 不再每秒刷屏占串口监视）。
 //! 帧：magic "RBK1" + u32 小端长度 + payload +
 //! u16 CRC16-CCITT。回行：RBK READY / RBK OK /
 //! RBK OUT ... / RBK ERR ... / RBK DONE。
@@ -110,7 +112,7 @@ impl Link {
     }
 
     /// 读一字节，2 秒超时返回 None（帧头锁定通道后读帧体
-    /// 用）：半帧/丢字节时回帧头搜索并恢复 READY 重发，
+    /// 用）：半帧/丢字节时回帧头搜索，host 重发探测帧即可；
     /// 旧实现死等，host 重发多少帧都无人处理
     fn read_byte(&mut self, chan: Chan) -> Option<u8> {
         let start = esp_hal::time::Instant::now();
@@ -216,14 +218,16 @@ fn main() -> ! {
     let rest = unsafe { esp_hal::peripherals::Peripherals::steal() };
     let mut vm = vm::Vm::new(rest);
     raw_uart("RBK VM");
+    // READY 只启动发 3 次（间隔 500ms，烧录后 host 重连
+    // 慢也大概率能撞见一次）；之后不再发，串口监视不刷屏。
+    // host 确认内核靠发探测帧等 OK，不依赖 READY 心跳
     link.reply_both("RBK READY");
+    let mut ready_sent = 1u8;
+    let mut last_ready = esp_hal::time::Instant::now();
     static mut PAYLOAD: [u8; MAX_PAYLOAD] = [0u8; MAX_PAYLOAD];
     let payload = unsafe { &mut *core::ptr::addr_of_mut!(PAYLOAD) };
-    let mut last_ready = esp_hal::time::Instant::now();
     loop {
-        // 双口轮询等帧头，哪个口先凑齐 "RBK1" 就锁定哪个口；
-        // 等待时每秒两口都重发 READY：烧录后 host 重连较慢，
-        // 只发一次会被错过，看起来像内核没启动
+        // 双口轮询等帧头，哪个口先凑齐 "RBK1" 就锁定哪个口
         let mut matched = [0usize; 2];
         let chan = loop {
             let mut got = false;
@@ -247,21 +251,24 @@ fn main() -> ! {
                 break Chan::Usb;
             }
             if !got {
-                // 两口都无数据时才计时重发 READY；
-                // 有数据在收（哪怕是启动日志回显）就不打扰
-                if last_ready.elapsed()
-                    > esp_hal::time::Duration::from_secs(1)
+                // 启动 READY 补发：两口都无数据、距上次
+                // 500ms 才发，发满 3 次为止；有数据在收
+                // （哪怕是启动日志回显）就不打扰
+                if ready_sent < 3
+                    && last_ready.elapsed()
+                        > esp_hal::time::Duration::from_millis(500)
                 {
-                    // 空闲 1 秒必重发：噪声字节可能让 matched
-                    // 停在半帧头，旧条件会让 READY 永远不再发，
-                    // host 错过首次 READY 后干等到超时
                     matched = [0, 0];
                     link.reply_both("RBK READY");
+                    ready_sent += 1;
                     last_ready = esp_hal::time::Instant::now();
                 }
                 core::hint::spin_loop();
             }
         };
+        // 已收到帧头：启动 READY 不再补发，避免程序
+        // 执行完串口监视里又冒出 READY
+        ready_sent = 3;
         let mut len_buf = [0u8; 4];
         let mut frame_ok = true;
         for i in 0..4 {
@@ -271,8 +278,8 @@ fn main() -> ! {
             }
         }
         if !frame_ok {
-            last_ready = esp_hal::time::Instant::now();
-            link.reply_both("RBK READY");
+            // 半帧超时：回帧头搜索，不发 READY（host 重发
+            // 探测帧/字节码帧即可确认）
             continue;
         }
         let len = u32::from_le_bytes(len_buf) as usize;
@@ -294,8 +301,8 @@ fn main() -> ! {
             }
         }
         if !frame_ok {
-            last_ready = esp_hal::time::Instant::now();
-            link.reply_both("RBK READY");
+            // 半帧超时：回帧头搜索，不发 READY（host 重发
+            // 探测帧/字节码帧即可确认）
             continue;
         }
         let crc = u16::from_le_bytes([len_buf[0], len_buf[1]]);
