@@ -1,6 +1,6 @@
 [package]
 name = "robotblocks-kernel-stm32"
-version = "1.8.0"
+version = "1.9.0"
 edition = "2021"
 
 [dependencies]
