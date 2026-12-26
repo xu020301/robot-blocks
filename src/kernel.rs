@@ -537,11 +537,16 @@ pub(crate) fn kernel_download(
     }
     // 等执行完成：程序可能跑很久（循环延时），上限 60 秒，
     // 超时不算失败——程序可能还在板上跑，连接还给监视
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(60);
     let mut buf = String::new();
     let mut chunk = [0u8; 512];
     let mut got_ok = false;
     while Instant::now() < deadline {
+        // 5 秒没收到 OK 就报错，不干等 60 秒
+        if !got_ok && start.elapsed() > Duration::from_secs(5) {
+            break;
+        }
         match port.read(&mut chunk) {
             Ok(n) if n > 0 => {
                 buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
@@ -574,8 +579,8 @@ pub(crate) fn kernel_download(
         (Ok(format!("程序已下载到 ESP32 内核（字节码 {} 字节，板上执行中）",
                     payload.len())), Some(port), baud)
     } else {
-        (Err("ESP32 内核无响应：确认板子已烧内核固件、\
-              端口和波特率（115200）正确".into()),
+        (Err(format!("ESP32 内核无响应：确认板子已烧内核固件、\
+              端口和波特率（115200）正确；收到：{}", buf.trim())),
          Some(port), baud)
     }
 }
