@@ -25,6 +25,10 @@ use esp_hal::Blocking;
 esp_bootloader_esp_idf::esp_app_desc!();
 
 const MAX_PAYLOAD: usize = 16 * 1024;
+/// 内核协议版本：host 探测帧查它，低于 host 期望值自动重烧。
+/// 改内核行为（修 bug/加操作码）时递增，与 host
+/// src/kernel.rs 的 KERNEL_VERSION 同步
+const KERNEL_VERSION: u32 = 2;
 
 /// UART0 寄存器直写（ROM 已配 115200）：esp_hal::init 之前
 /// 和 panic 时都能出日志，定位卡在哪一步
@@ -311,6 +315,30 @@ fn main() -> ! {
             continue;
         }
         link.reply(chan, "RBK OK");
+        // 版本查询探测帧（0 变量槽 + 0xFF）：回版本行，
+        // host 据此判断旧内核并自动重烧；旧内核不认
+        // 0xFF 只回 OK/DONE 或 ERR，host 见不到版本行
+        // 即判旧
+        if payload[..len] == [0, 0, 0xFF] {
+            let mut line = [0u8; 16];
+            let text = b"RBK VER ";
+            line[..text.len()].copy_from_slice(text);
+            let mut n = KERNEL_VERSION;
+            let mut digits = [0u8; 10];
+            let mut d = 0;
+            loop {
+                digits[d] = b'0' + (n % 10) as u8;
+                n /= 10; d += 1;
+                if n == 0 { break; }
+            }
+            for i in 0..d {
+                line[text.len() + i] = digits[d - 1 - i];
+            }
+            link.write_all(chan, &line[..text.len() + d]);
+            link.reply(chan, "");
+            link.reply(chan, "RBK DONE");
+            continue;
+        }
         let result = {
             let mut out = ChanOut { link: &mut link, chan };
             vm.run(&payload[..len], &mut out)

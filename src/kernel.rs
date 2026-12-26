@@ -868,24 +868,39 @@ fn kernel_send_once(
     }
 }
 
-/// 探测内核在不在：发一帧无副作用字节码（0 个变量槽 +
-/// HALT），等 RBK OK/DONE。内核 READY 只启动发几次，
-/// 不再靠监听心跳判断（串口监视不刷屏）；探测帧本身
-/// 就是确认手段，烧录后/扫描端口认领也走它。
-/// wait 内没等到 OK 返回 false；写失败/口失效早退。
+/// host 期望的内核协议版本，与 kernel/*/src/main.rs 的
+/// KERNEL_VERSION 同步。探测查到低于此值（或旧内核根本
+/// 不回版本行）就自动重烧新固件，不用用户手动处理
+const KERNEL_VERSION: u32 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeResult {
+    /// 内核在且版本达标
+    Current,
+    /// 内核在但版本旧（或不回版本行）：自动重烧
+    Old,
+    /// 无响应
+    None,
+}
+
+/// 探测内核在不在、版本够不够：发版本查询帧（0 个变量
+/// 槽 + 0xFF），新内核回 RBK OK / RBK VER <n> / RBK DONE；
+/// 旧内核不认 0xFF，只回 OK/DONE 或 ERR（见不到版本行
+/// 即判旧）。内核 READY 只启动发几次，不靠监听心跳。
+/// wait 内没等到响应返回 None；写失败/口失效早退。
 fn kernel_probe(
     port: &mut Box<dyn serialport::SerialPort>,
     wait: Duration, diag: &mut Vec<String>, stage: &str,
-) -> bool {
+) -> ProbeResult {
     let _ = port.set_baud_rate(115200);
     let _ = port.set_timeout(Duration::from_millis(100));
     // 清掉残留输入（旧 READY/启动日志），别把旧 OK
     // 误认成本次探测的响应
     let _ = port.clear(serialport::ClearBuffer::Input);
-    let probe_payload = [0u8, 0, op::HALT];
+    let probe_payload = [0u8, 0, 0xFF];
     if let Err(e) = write_all(port, &kernel_frame(&probe_payload)) {
         diag.push(format!("{stage}探测帧写入失败：{e}"));
-        return false;
+        return ProbeResult::None;
     }
     let deadline = Instant::now() + wait;
     let mut buf = String::new();
@@ -901,11 +916,22 @@ fn kernel_probe(
                 while let Some(pos) = buf.find('\n') {
                     let line: String = buf.drain(..=pos).collect();
                     let line = line.trim();
-                    if line == "RBK OK" || line == "RBK DONE" {
+                    if let Some(v) = line.strip_prefix("RBK VER ") {
+                        let ver: u32 = v.trim().parse().unwrap_or(0);
+                        if ver >= KERNEL_VERSION {
+                            diag.push(format!(
+                                "{stage}探测：内核版本 {ver} 达标"));
+                            return ProbeResult::Current;
+                        }
                         diag.push(format!(
-                            "{stage}探测帧有响应（{line}），收到 {} 字节",
-                            raw.len()));
-                        return true;
+                            "{stage}探测：内核版本 {ver} 旧（需 {KERNEL_VERSION}），自动重烧"));
+                        return ProbeResult::Old;
+                    }
+                    if line == "RBK DONE" || line.starts_with("RBK ERR") {
+                        // 回了 DONE 却没版本行：旧内核
+                        diag.push(format!(
+                            "{stage}探测：内核无版本行（旧内核），自动重烧"));
+                        return ProbeResult::Old;
                     }
                 }
             }
@@ -922,7 +948,7 @@ fn kernel_probe(
                     diag.push(format!(
                         "{stage}探测口失效早退（{e}），收到 {} 字节：{}",
                         raw.len(), diag_preview(&raw)));
-                    return false;
+                    return ProbeResult::None;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -930,7 +956,7 @@ fn kernel_probe(
     }
     diag.push(format!("{stage}探测 {}ms 无响应，收到 {} 字节：{}",
         wait.as_millis(), raw.len(), diag_preview(&raw)));
-    false
+    ProbeResult::None
 }
 
 /// 一体化下载：先发探测帧确认内核在跑，在就直接发字节码；
@@ -967,10 +993,12 @@ pub(crate) fn kernel_download(
     let mut alive = false;
     if let Some(p) = port.as_mut() {
         for round in 1..=2 {
-            if kernel_probe(p, Duration::from_millis(1200),
+            match kernel_probe(p, Duration::from_millis(1200),
                             &mut diag, &format!("首次第{round}轮")) {
-                alive = true;
-                break;
+                ProbeResult::Current => { alive = true; break; }
+                // 旧内核：直接重烧，不再探第二轮
+                ProbeResult::Old => break,
+                ProbeResult::None => {}
             }
         }
     }
@@ -990,7 +1018,7 @@ pub(crate) fn kernel_download(
     // 探测无响应：板上没内核（或在 ROM 下载模式静默），
     // 走自动烧录
     send_progress(tx, 35, format!(
-        "未检测到 {} 内核，自动烧录固件", kind.label()));
+        "未检测到 {} 内核或版本旧，自动烧录固件", kind.label()));
     if let Err(e) = kernel_flash_firmware(
         kind, port_name, &mut port, tx) {
         return (Err(format!(
@@ -1001,8 +1029,13 @@ pub(crate) fn kernel_download(
     // 旧句柄失效、COM 号可能变。先在原连接发探测帧，
     // 探不到就扫描端口重开、逐个发探测帧认领新口，
     // 全程不再硬复位（复位只会再触发一次重枚举）
-    probe_after_flash(&mut port, port_name,
-                      &mut active_port, &mut diag);
+    if probe_after_flash(&mut port, port_name,
+                      &mut active_port, &mut diag)
+        == ProbeResult::Old {
+        return (Err(format!(
+            "内核固件已烧录，但板上仍是旧版本内核：固件文件过旧，             更新软件或换新 kernel 固件文件后重试；诊断：{}",
+            diag.join("；"))), port, baud);
+    }
     let Some(p) = port.as_mut() else {
         return (Err(format!(
             "内核固件已烧录，但串口重连失败：扫描端口未找到设备，             在串口菜单重新选端口后点下载；诊断：{}",
@@ -1038,15 +1071,18 @@ fn probe_after_flash(
     port: &mut Option<Box<dyn serialport::SerialPort>>,
     port_name: &str, active_port: &mut String,
     diag: &mut Vec<String>,
-) -> bool {
+) -> ProbeResult {
     if let Some(p) = port.as_mut() {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut round = 0;
         while Instant::now() < deadline {
             round += 1;
-            if kernel_probe(p, Duration::from_millis(1000), diag,
+            match kernel_probe(p, Duration::from_millis(1000), diag,
                             &format!("烧录后原连接第{round}轮")) {
-                return true;
+                ProbeResult::Current => return ProbeResult::Current,
+                // 烧完还是旧版本：固件文件本身旧，停下来点名
+                ProbeResult::Old => return ProbeResult::Old,
+                ProbeResult::None => {}
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -1087,13 +1123,21 @@ fn probe_after_flash(
                     let wait = Duration::from_millis(1200).min(
                         deadline.saturating_duration_since(
                             Instant::now()));
-                    if kernel_probe(&mut p, wait, diag,
+                    match kernel_probe(&mut p, wait, diag,
                                     &format!("扫描重开 {name}")) {
-                        diag.push(format!(
-                            "扫描认领端口 {name}（原 {port_name}）"));
-                        *active_port = name.clone();
-                        *port = Some(p);
-                        return true;
+                        ProbeResult::Current => {
+                            diag.push(format!(
+                                "扫描认领端口 {name}（原 {port_name}）"));
+                            *active_port = name.clone();
+                            *port = Some(p);
+                            return ProbeResult::Current;
+                        }
+                        ProbeResult::Old => {
+                            *active_port = name.clone();
+                            *port = Some(p);
+                            return ProbeResult::Old;
+                        }
+                        ProbeResult::None => {}
                     }
                     // 没响应先留着这个口（可能是内核还没
                     // 起来），下一轮扫描会重开它
@@ -1105,7 +1149,7 @@ fn probe_after_flash(
         }
         if Instant::now() >= deadline {
             diag.push("扫描端口 15 秒探测无响应".into());
-            return false;
+            return ProbeResult::None;
         }
         std::thread::sleep(Duration::from_millis(500));
     }

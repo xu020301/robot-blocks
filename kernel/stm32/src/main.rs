@@ -12,6 +12,8 @@ use panic_halt as _;
 use stm32f1xx_hal::{pac, prelude::*, serial::{Config, Serial}};
 
 const MAX_PAYLOAD: usize = 4096;
+/// 内核协议版本，与 host src/kernel.rs KERNEL_VERSION 同步
+const KERNEL_VERSION: u32 = 2;
 
 fn crc16(data: &[u8]) -> u16 {
     let mut crc: u16 = 0xFFFF;
@@ -68,6 +70,26 @@ fn main() -> ! {
             continue;
         }
         reply(&mut tx, "RBK OK");
+        if payload[..len] == [0, 0, 0xFF] {
+            // 版本查询探测帧：回 RBK VER <n>
+            for b in b"RBK VER ".iter().copied() {
+                nb::block!(tx.write(b)).ok();
+            }
+            let mut n = KERNEL_VERSION;
+            let mut digits = [0u8; 10];
+            let mut d = 0;
+            loop {
+                digits[d] = b'0' + (n % 10) as u8;
+                n /= 10; d += 1;
+                if n == 0 { break; }
+            }
+            for i in 0..d {
+                nb::block!(tx.write(digits[d - 1 - i])).ok();
+            }
+            nb::block!(tx.write(b'\n')).ok();
+            reply(&mut tx, "RBK DONE");
+            continue;
+        }
         match vm.run(&payload[..len], &mut tx) {
             Ok(()) => reply(&mut tx, "RBK DONE"),
             Err(e) => {
