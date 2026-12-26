@@ -1,8 +1,8 @@
 //! 通用下载：一个「下载」按键按串口菜单选的下载目标分发——
 //! MicroPython 经串口 raw REPL 写入开发板 main.py 并重启
-//! 运行；板子目录里选的开发板走 PlatformIO 后端编译上传
-//! Arduino 程序。不是独立烧录软件：不选文件、不写固件
-//! bin，只用串口菜单已选的端口/波特率一键下载。
+//! 运行；有内核固件的开发板走内核字节码；无内核版型
+//! 真报错。不是独立烧录软件：不选文件、不写固件 bin，
+//! 只用串口菜单已选的端口/波特率一键下载。
 
 use crate::*;
 use std::io::{Read, Write};
@@ -21,7 +21,8 @@ pub(crate) enum DownloadEvent {
 
 /// 下载目标（串口菜单里选，持久化 settings.json）：
 /// 默认 MicroPython 保持原有行为；选开发板（存板子目录
-/// 的 board id）则走 PlatformIO 后端，下载按钮仍只有一个。
+/// 的 board id）有内核走内核字节码、无内核下载真报错，
+/// 下载按钮仍只有一个。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum DownloadTarget {
     MicroPython,
@@ -51,14 +52,19 @@ impl DownloadTarget {
             _ => DownloadTarget::MicroPython,
         }
     }
-    /// 串口菜单按钮名：板子目录里的 name，无括号注释；
-    /// 目录里找不到（不应发生）显示 id 本身
+    /// 串口菜单按钮名：板子目录里的 name；无内核版型
+    /// 备注「无内核」，有内核不备注；目录里找不到
+    /// （不应发生）显示 id 本身
     pub(crate) fn label(&self) -> String {
         match self {
             DownloadTarget::MicroPython => "MicroPython".into(),
-            DownloadTarget::Esp32Kernel => "ESP32 内核".into(),
+            DownloadTarget::Esp32Kernel => "ESP32-S3 内核".into(),
             DownloadTarget::Pio(id) => pio_board_by_id(id)
-                .map(|b| b.name.clone())
+                .map(|b| if b.has_kernel() {
+                    b.name.clone()
+                } else {
+                    format!("{}（无内核）", b.name)
+                })
                 .unwrap_or_else(|| id.clone()),
         }
     }
@@ -74,6 +80,14 @@ impl DownloadTarget {
 
 pub(crate) fn send_progress(tx: &Sender<DownloadEvent>, percent: u8, text: impl Into<String>) {
     let _ = tx.send(DownloadEvent::Progress(percent.min(100), text.into()));
+}
+
+/// 无内核版型下载真报错：点名版型与可选路线，
+/// 不启动下载线程、不碰串口
+pub(crate) fn no_kernel_error(board: &PioBoardInfo) -> String {
+    format!("{} 无内核，暂不支持下载；请选择有内核的\
+             开发板（ESP32-S3/STM32F103）或 MicroPython",
+            board.name)
 }
 
 pub(crate) fn open_serial(port: &str, baud: u32)
@@ -553,14 +567,20 @@ impl App {
             return;
         }
         // 按下载目标分发：MicroPython 走原 raw REPL 路；
-        // PlatformIO 目标先生成 Arduino 代码，不支持积木
-        // 在这里真报错点名、不启动线程、不碰串口
-        // ESP32/STM32 版型走内核字节码，其余走 PlatformIO
-        let kernel_board = self.download_target.pio_board()
-            .filter(|b| matches!(b.platform.as_str(),
-                "espressif32" | "ststm32"));
-        let board = if kernel_board.is_some() { None }
-            else { self.download_target.pio_board() };
+        // 有内核固件的芯片（ESP32-S3/STM32F103）走内核
+        // 字节码；无内核版型真报错点名，不启动线程、
+        // 不碰串口（同列表「无内核」标注判定）
+        let selected_board = self.download_target.pio_board();
+        if let Some(board) = selected_board {
+            if !board.has_kernel() {
+                let e = no_kernel_error(board);
+                self.download_status =
+                    e.lines().next().unwrap_or(&e).to_string();
+                self.output.push(format!("错误：{e}").into());
+                return;
+            }
+        }
+        let kernel_board = selected_board;
         let kernel = self.download_target
             == DownloadTarget::Esp32Kernel
             || kernel_board.is_some();
@@ -569,39 +589,10 @@ impl App {
         let kernel_kind = kernel_board
             .and_then(|b| KernelKind::for_platform(&b.platform))
             .unwrap_or(KernelKind::Esp32);
-        // 不支持 arduino 框架的板子（选择器里灰显，旧
-        // settings 残留也可能选到）下载前真报错点名，
-        // 不生成代码、不启动线程、不碰串口
-        if let Some(board) = board {
-            if let Err(e) = check_arduino_board(board) {
-                self.download_status =
-                    e.lines().next().unwrap_or(&e).to_string();
-                self.output.push(format!("错误：{e}").into());
-                return;
-            }
-        }
-        // MicroPython 保持原顺序（先端口后代码）；PlatformIO
-        // 先生成代码报错点名，再选端口
-        let mut port = String::new();
-        if board.is_none() {
-            let Some(p) = self.download_port() else { return };
-            port = p;
-        }
-        let mut lib_deps: Vec<String> = Vec::new();
-        let code = match board {
-            Some(board) => match arduino_program_for(&self.canvas, board) {
-                Ok(program) => {
-                    lib_deps = program.lib_deps;
-                    program.code
-                }
-                Err(e) => {
-                    self.download_status =
-                        e.lines().next().unwrap_or(&e).to_string();
-                    self.output.push(format!("错误：{e}").into());
-                    return;
-                }
-            },
-            None if kernel => match kernel_compile(&self.canvas) {
+        // 先端口后代码（同 MicroPython 原顺序）
+        let Some(port) = self.download_port() else { return };
+        let code = if kernel {
+            match kernel_compile(&self.canvas) {
                 Ok(payload) => {
                     // 字节码以 latin1 塞进 code 串传给线程，
                     // 线程里还原（避免改下载线程签名大动）
@@ -613,43 +604,31 @@ impl App {
                     self.output.push(format!("错误：{e}").into());
                     return;
                 }
-            },
-            None => match self.micropython_download_code() {
+            }
+        } else {
+            match self.micropython_download_code() {
                 Ok(code) => code,
                 Err(e) => {
                     self.download_status = e.clone();
                     self.output.push(format!("错误：{e}").into());
                     return;
                 }
-            },
+            }
         };
-        if board.is_some() {
-            let Some(p) = self.download_port() else { return };
-            port = p;
-        }
         // 下载并入串口：直接用串口菜单选定的波特率，不另设参数。
         let baud = self.serial_baud;
-        // MicroPython 已连接时把监视的同一条连接交给下载线程、
-        // 结束再还回，全程不关/重开串口——关开会翻转 DTR/RTS，
-        // ESP32 类板子被自动复位，启动字节拼在日志前面显示成
-        // 一串符号。PlatformIO 相反：pio 要独占端口编译上传，
-        // 必须释放监视连接，下载结束再重开监视（见
-        // schedule_serial_reopen，成功开 resync 过滤
-        // 板子重启的启动字节）。
-        let existing = if board.is_none()
-            && self.serial_connected_port == port {
+        // 已连接时把监视的同一条连接交给下载线程、结束再
+        // 还回，全程不关/重开串口——关开会翻转 DTR/RTS，
+        // ESP32 类板子被自动复位，启动字节拼在日志前面
+        // 显示成一串符号
+        let existing = if self.serial_connected_port == port {
             self.serial_conn.take()
         } else { None };
-        if board.is_some() {
-            // 释放串口给 pio：连接直接关掉，端口名留作状态显示
-            self.serial_conn = None;
-            self.serial_connected_port = port.clone();
-            self.serial_msg = "下载中，串口已释放给 PlatformIO".into();
-        } else if existing.is_some() {
+        if existing.is_some() {
             self.serial_msg = "下载中，串口监视已暂停".into();
         }
-        self.download_reopen_serial = board.is_some();
-        // 下载期间板端输出被握手层/pio 消费，旧半行不能再拼到
+        self.download_reopen_serial = false;
+        // 下载期间板端输出被握手层消费，旧半行不能再拼到
         // 恢复监视后的第一行前面
         self.serial_partial.clear();
         self.serial_rx_pending.clear();
@@ -665,31 +644,24 @@ impl App {
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(
                 std::panic::AssertUnwindSafe(|| {
-                    match board {
-                        Some(board) => platformio_upload(
-                            board, &code, &lib_deps, &port, &tx)
-                            .map(|msg| (msg, None, baud))
-                            .map_err(|e| (e, None, baud)),
-                        None if kernel => {
-                            let payload: Vec<u8> = code.chars()
-                                .map(|c| c as u8).collect();
-                            let (result, conn, baud) = kernel_download(
-                                kernel_kind, &port, baud, &payload,
-                                &tx, existing);
-                            match result {
-                                Ok(msg) => Ok((msg, conn, baud)),
-                                Err(e) => Err((e, conn, baud)),
-                            }
+                    if kernel {
+                        let payload: Vec<u8> = code.chars()
+                            .map(|c| c as u8).collect();
+                        let (result, conn, baud) = kernel_download(
+                            kernel_kind, &port, baud, &payload,
+                            &tx, existing);
+                        match result {
+                            Ok(msg) => Ok((msg, conn, baud)),
+                            Err(e) => Err((e, conn, baud)),
                         }
-                        None => {
-                            let (result, conn, baud) = download_program(
-                                &port, baud, &code, &tx, existing);
-                            // conn 非 Copy，map/map_err 两闭包
-                            // 都捕获会 moved value，用 match 分流
-                            match result {
-                                Ok(msg) => Ok((msg, conn, baud)),
-                                Err(e) => Err((e, conn, baud)),
-                            }
+                    } else {
+                        let (result, conn, baud) = download_program(
+                            &port, baud, &code, &tx, existing);
+                        // conn 非 Copy，map/map_err 两闭包
+                        // 都捕获会 moved value，用 match 分流
+                        match result {
+                            Ok(msg) => Ok((msg, conn, baud)),
+                            Err(e) => Err((e, conn, baud)),
                         }
                     }
                 }));
@@ -757,9 +729,9 @@ impl App {
         }
     }
 
-    /// PlatformIO 下载结束重开串口监视：pio 独占端口期间
-    /// 监视连接已释放，结束（成功/失败/中断）后以原波特率
-    /// 重开。成功时板子刚被 pio 重启跑新程序，开 resync
+    /// 下载结束重开串口监视：监视连接已释放时，结束
+    /// （成功/失败/中断）后以原波特率重开。成功时板子
+    /// 刚重启跑新程序，开 resync
     /// 过滤启动字节；失败时板子没重启，不滤、直接显示，
     /// 与 MicroPython restore 逻辑对齐。ESP32-S3 原生 USB
     /// 重启后 COM 口会消失再出现，立即重开常失败，所以
@@ -867,8 +839,7 @@ impl App {
                 DownloadEvent::Failed(err, conn, baud) => {
                     self.download_rx = None;
                     self.download_progress = None;
-                    // 状态行只显示首行短报错，完整错误（含 pio
-                    // 最后若干行）进输出区
+                    // 状态行只显示首行短报错，完整错误进输出区
                     self.download_status =
                         err.lines().next().unwrap_or(&err).to_string();
                     self.output.push(format!("错误：{err}").into());

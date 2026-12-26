@@ -698,7 +698,7 @@ pub(crate) fn validate_firmware(kind: KernelKind, bytes: &[u8])
     match kind {
         KernelKind::Esp32 => {
             if bytes[0] != 0xE9 {
-                return Err("ESP32 内核固件不合法：不是合并镜像\
+                return Err("ESP32-S3 内核固件不合法：不是合并镜像\
                     （首字节应为 0xE9），确认 assets/kernel-esp32s3.bin \
                     是 espflash save-image --merge 产出的文件".into());
             }
@@ -1169,7 +1169,7 @@ fn esp_flash(port_name: &str,
               ESP_FLASH_BLOCK as u32, 0, 0] {
         begin.extend_from_slice(&v.to_le_bytes());
     }
-    send_progress(tx, 40, "擦除并写入 ESP32 内核固件");
+    send_progress(tx, 40, "擦除并写入 ESP32-S3 内核固件");
     esp_command(p, ESP_CMD_FLASH_BEGIN, &begin, 0,
                 Duration::from_secs(120))?;
     for seq in 0..blocks {
@@ -1189,7 +1189,7 @@ fn esp_flash(port_name: &str,
         })?;
         let pct = 40 + ((seq + 1) * 35 / blocks) as u8;
         send_progress(tx, pct, format!(
-            "写入 ESP32 内核固件 {}/{} 字节", end, firmware.len()));
+            "写入 ESP32-S3 内核固件 {}/{} 字节", end, firmware.len()));
     }
     // FLASH_END 参数 0 = 烧完重启进内核
     let _ = esp_command(p, ESP_CMD_FLASH_END,
@@ -1202,7 +1202,7 @@ fn esp_flash(port_name: &str,
         format!("固件已烧录，但串口重连失败：{e}，\
                  在串口菜单重新选端口后点下载")
     })?);
-    Ok(format!("ESP32 内核固件已烧录（{} 字节）", firmware.len()))
+    Ok(format!("ESP32-S3 内核固件已烧录（{} 字节）", firmware.len()))
 }
 
 // ---------- STM32 串口 bootloader（AN3155） ----------

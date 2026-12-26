@@ -2004,7 +2004,7 @@ pub(crate) struct App {
     pub(crate) board_picker_minimized: bool,
     pub(crate) board_picker_min_pos: Option<egui::Pos2>,
     pub(crate) board_picker_min_drag: Option<(egui::Pos2, egui::Pos2)>,
-    pub(crate) download_reopen_serial: bool, // PlatformIO 下载结束需重开串口监视
+    pub(crate) download_reopen_serial: bool, // 下载结束需重开串口监视
     // 下载后重连串口重试队列：(波特率, 成功开 resync, 已重试次数, 下次时间)
     pub(crate) download_reopen: Option<(u32, bool, u8, f64)>,
     pub(crate) auto_update: bool,
@@ -8237,7 +8237,7 @@ impl App {
                                 if ui.selectable_label(
                                     current
                                         == DownloadTarget::Esp32Kernel,
-                                    "ESP32 内核").clicked() {
+                                    "ESP32-S3 内核").clicked() {
                                     chosen = Some(
                                         DownloadTarget::Esp32Kernel);
                                 }
@@ -8283,7 +8283,8 @@ impl App {
                                     let selected = current_id
                                         .as_deref()
                                         == Some(board.id.as_str());
-                                    let text = if board.rom >= 1024 * 1024
+                                    let mut text =
+                                        if board.rom >= 1024 * 1024
                                         && !board.name.contains("MB") {
                                         format!("{} ({} MB Flash)",
                                             board.name.as_str(),
@@ -8291,6 +8292,14 @@ impl App {
                                     } else {
                                         board.name.as_str().to_string()
                                     };
+                                    // 无内核版型备注「无内核」
+                                    // （下载真报错）；有内核正常
+                                    // 显示不备注（同路由判定）
+                                    if !board.has_kernel() {
+                                        text.push_str(if en {
+                                            " (No kernel)"
+                                        } else { "（无内核）" });
+                                    }
                                     let resp = ui.add(
                                         egui::SelectableLabel::new(
                                             selected, text));

@@ -3623,13 +3623,17 @@
         assert_eq!(DownloadTarget::MicroPython.pio_board(), None);
         assert_eq!(DownloadTarget::from_id("uno").pio_board()
             .map(|b| b.id.as_str()), Some("uno"));
-        // 标签只显示板子名，无括号注释
+        // 标签：无内核版型备注「无内核」，有内核不备注
         assert_eq!(DownloadTarget::MicroPython.label(),
                    "MicroPython");
         assert_eq!(DownloadTarget::from_id("uno").label(),
-                   "Arduino Uno");
+                   "Arduino Uno（无内核）");
         assert!(!DownloadTarget::from_id("esp32-s3").label()
-            .contains("PlatformIO"));
+            .contains("无内核"));
+        // 无内核下载真报错点名版型
+        let err = no_kernel_error(
+            pio_board_by_id("uno").unwrap());
+        assert!(err.contains("Arduino Uno 无内核"), "{err}");
         // 不支持 arduino 的板子下载前真报错点名（精选表
         // 全支持，构造数据测兜底校验函数）
         let mut board = pio_board_by_id("uno").unwrap().clone();
@@ -4192,7 +4196,22 @@
     fn kernel_target_roundtrip_and_compile() {
         assert_eq!(DownloadTarget::from_id("esp32-kernel"),
                    DownloadTarget::Esp32Kernel);
-        assert_eq!(DownloadTarget::Esp32Kernel.label(), "ESP32 内核");
+        assert_eq!(DownloadTarget::Esp32Kernel.label(), "ESP32-S3 内核");
+        // 内核标注判定：ESP32-S3/STM32F103 有内核，
+        // 其余 ESP32/STM32 与其他版型走 PlatformIO
+        for (id, kernel) in [
+            ("esp32-s3-devkitc-1-n16r8v", true),
+            ("seeed_xiao_esp32s3", true),
+            ("bluepill_f103c8", true),
+            ("nucleo_f103rb", true),
+            ("esp32dev", false),
+            ("esp32-c3-devkitm-1", false),
+            ("blackpill_f411ce", false),
+            ("uno", false),
+        ] {
+            assert_eq!(pio_board_by_id(id).unwrap().has_kernel(),
+                       kernel, "{id}");
+        }
         // 点亮 LED 引脚 48 + 等待 -> 字节码含 LED_ON 48
         let mut led = Block::new("ext_led_on", "点亮LED",
                                  [255, 159, 10], "48");
