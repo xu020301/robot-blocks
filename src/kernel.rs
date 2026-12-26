@@ -533,6 +533,12 @@ pub(crate) fn kernel_download(
     // 内核固定 115200，不跟随串口监视的波特率设置
     let _ = port.set_baud_rate(115200);
     let _ = port.set_timeout(Duration::from_millis(100));
+    // 复位板子打断正在跑的程序，等内核重新就绪
+    let _ = port.write_data_terminal_ready(false);
+    let _ = port.write_request_to_send(true);
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = port.write_request_to_send(false);
+    std::thread::sleep(Duration::from_millis(500));
     send_progress(tx, 30, "发送字节码到 ESP32 内核");
     if let Err(e) = write_all(&mut port, &kernel_frame(payload)) {
         return (Err(e), Some(port), baud);

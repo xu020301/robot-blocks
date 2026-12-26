@@ -5,12 +5,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "vm.h"
 
-#define UART_NUM UART_NUM_0
 #define MAX_PAYLOAD (64 * 1024)
 
 static uint16_t crc16(const uint8_t *data, size_t len)
@@ -30,9 +28,10 @@ static int read_exact(uint8_t *buf, size_t len)
 {
     size_t got = 0;
     while (got < len) {
-        int n = uart_read_bytes(UART_NUM, buf + got,
-                                len - got, portMAX_DELAY);
-        if (n <= 0) return -1;
+        /* stdin 即 USB Serial/JTAG 控制台（见
+           sdkconfig.defaults），原生 USB 口收帧 */
+        size_t n = fread(buf + got, 1, len - got, stdin);
+        if (n == 0) return -1;
         got += n;
     }
     return 0;
@@ -40,16 +39,8 @@ static int read_exact(uint8_t *buf, size_t len)
 
 void app_main(void)
 {
-    uart_config_t cfg = {
-        .baud_rate = 115200,
-        .data_bits = UART_DATA_8_BITS,
-        .parity = UART_PARITY_DISABLE,
-        .stop_bits = UART_STOP_BITS_1,
-        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
-        .source_clk = UART_SCLK_DEFAULT,
-    };
-    uart_param_config(UART_NUM, &cfg);
-    uart_driver_install(UART_NUM, 4096, 0, 0, NULL, 0);
+    setvbuf(stdin, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IONBF, 0);
     printf("RBK READY\n");
     fflush(stdout);
 
