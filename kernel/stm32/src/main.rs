@@ -39,7 +39,7 @@ fn main() -> ! {
         Config::default().baudrate(115200.bps()), &clocks);
     let (mut tx, mut rx) = serial.split();
     let mut vm = vm::Vm::new();
-    let mut reply = |tx: &mut stm32f1xx_hal::serial::Tx<pac::USART1>, s: &str| {
+    let reply = |tx: &mut stm32f1xx_hal::serial::Tx<pac::USART1>, s: &str| {
         for b in s.bytes().chain(core::iter::once(b'\n')) {
             nb::block!(tx.write(b)).ok();
         }

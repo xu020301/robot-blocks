@@ -8,6 +8,7 @@ cortex-m = "0.7"
 cortex-m-rt = "0.7"
 panic-halt = "0.2"
 nb = "1"
+libm = "0.2"
 stm32f1xx-hal = { version = "0.10", features = ["stm32f103", "rt"] }
 
 [profile.release]

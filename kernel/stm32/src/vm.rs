@@ -1,7 +1,7 @@
 //! 字节码 VM（no_std 固定栈）：操作码同 src/kernel.rs。
 //! GPIO/ADC/PWM 直接寄存器操作，引脚编码 端口*16+脚号。
 
-use stm32f1xx_hal::{pac, prelude::*};
+use stm32f1xx_hal::pac;
 
 mod op {
     pub const HALT: u8 = 0; pub const PUSH: u8 = 1;
@@ -291,11 +291,11 @@ impl Vm {
                     self.rng ^= self.rng >> 17;
                     self.rng ^= self.rng << 5;
                     let r = self.rng as f64 / u32::MAX as f64;
-                    push!((lo + r * (hi - lo + 1.0)).floor().min(hi));
+                    push!(libm::floor(lo + r * (hi - lo + 1.0)).min(hi));
                 }
                 op::ABS => { let a = pop!(); push!(a.abs()); }
-                op::FLOOR => { let a = pop!(); push!(a.floor()); }
-                op::ROUND => { let a = pop!(); push!(a.round()); }
+                op::FLOOR => { let a = pop!(); push!(libm::floor(a)); }
+                op::ROUND => { let a = pop!(); push!(libm::round(a)); }
                 _ => return Err("未知操作码"),
             }
         }
@@ -314,7 +314,7 @@ fn read_u32(code: &[u8], pc: &mut usize) -> Result<u32, &'static str> {
 }
 fn libm_pow(a: f64, b: f64) -> f64 {
     // 整数指数快速路径，其余近似（真机校准）
-    if b == b.trunc() && b.abs() < 64.0 {
+    if b == libm::trunc(b) && b.abs() < 64.0 {
         let mut r = 1.0;
         let mut n = b as i32;
         let mut base = a;
