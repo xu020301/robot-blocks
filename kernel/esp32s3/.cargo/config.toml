@@ -1,8 +1,12 @@
+
 [build]
 target = "xtensa-esp32s3-none-elf"
 
 [target.xtensa-esp32s3-none-elf]
 runner = "espflash flash --monitor"
+rustflags = [
+    "-C", "linker=rust-lld",
+]
 
 [unstable]
 build-std = ["core"]
