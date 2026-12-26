@@ -8151,10 +8151,8 @@ impl App {
                                     let selected = current_id
                                         .as_deref()
                                         == Some(board.id.as_str());
-                                    let text = format!(
-                                        "{}  {}  {}", board.name,
-                                        board.mcu,
-                                        board.frameworks.join(", "));
+                                    let text =
+                                        board.short_name().to_string();
                                     let resp = ui.add(
                                         egui::SelectableLabel::new(
                                             selected, text));

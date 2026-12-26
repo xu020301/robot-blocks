@@ -41,6 +41,16 @@ pub(crate) struct PioBoardInfo {
 }
 
 impl PioBoardInfo {
+    /// 显示名：去掉厂商前缀，列表不再叠芯片/框架后缀
+    pub(crate) fn short_name(&self) -> &str {
+        let mut n = self.name.as_str();
+        for pre in ["Espressif ", "WEMOS ", "Seeed Studio ",
+                    "Arduino ", "Adafruit ", "SparkFun ",
+                    "DFRobot ", "Heltec "] {
+            if let Some(r) = n.strip_prefix(pre) { n = r; break; }
+        }
+        n
+    }
     pub(crate) fn supports_arduino(&self) -> bool {
         self.frameworks.iter().any(|f| f == "arduino")
     }
@@ -305,6 +315,10 @@ pub(crate) fn platformio_ini(board: &PioBoardInfo,
     // 避免 PlatformIO registry 海外下载反复中断
     if board.platform == "espressif32" && !new_chip {
         ini += "platform_packages =\n    framework-arduinoespressif32@https://dl.espressif.cn/github_assets/espressif/arduino-esp32/releases/download/2.0.14/esp32-2.0.14.zip\n";
+    }
+    if board.platform == "espressif32" && new_chip {
+        // pioarduino 的框架包默认走 GitHub，换乐鑫国内镜像
+        ini += "platform_packages =\n    framework-arduinoespressif32@https://dl.espressif.cn/github_assets/espressif/arduino-esp32/releases/download/4.0.0/esp32-core-4.0.0.tar.xz\n    framework-arduinoespressif32-libs@https://dl.espressif.cn/github_assets/espressif/arduino-esp32/releases/download/4.0.0/esp32-core-4.0.0-libs.tar.xz\n";
     }
     // lib_deps 只在真用到库时加（如 LED 颜色的 NeoPixel），
     // 普通下载不拉无关依赖

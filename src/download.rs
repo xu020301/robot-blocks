@@ -54,7 +54,7 @@ impl DownloadTarget {
         match self {
             DownloadTarget::MicroPython => "MicroPython".into(),
             DownloadTarget::Pio(id) => pio_board_by_id(id)
-                .map(|b| b.name.clone())
+                .map(|b| b.short_name().to_string())
                 .unwrap_or_else(|| id.clone()),
         }
     }
