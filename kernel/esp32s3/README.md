@@ -1,6 +1,6 @@
 # RobotBlocks ESP32 内核（Rust）
 
-板端内核固件，esp-idf-hal 实现，全 Rust，无 C 文件。
+板端内核固件，esp-hal no_std 裸机实现（不用 esp-idf），全 Rust，无 C 文件。
 第一次烧进板子后，RobotBlocks 里选「ESP32 内核」下载，
 积木编译成几 KB 字节码经串口发送执行，电脑端零工具链。
 

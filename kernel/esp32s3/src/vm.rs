@@ -1,255 +1,293 @@
-//! 字节码 VM：栈式 f64 解释器。
-//! 操作码与软件端 src/kernel.rs 的 op 模块保持一致。
+//! 字节码 VM（no_std 固定栈，esp-hal 裸机）：
+//! 操作码同 src/kernel.rs。GPIO 用 Flex 动态引脚，
+//! PWM 用 LEDC，模拟读 ADC1（GPIO1-10），LED 为
+//! WS2812 位带。输出走 USB Serial/JTAG。
 
-use esp_idf_hal::adc::attenuation::DB_11;
-use esp_idf_hal::adc::oneshot::config::AdcChannelConfig;
-use esp_idf_hal::adc::oneshot::{AdcChannelDriver, AdcDriver};
-use esp_idf_hal::delay::FreeRtos;
-use esp_idf_hal::gpio::{AnyIOPin, PinDriver, Pull};
-use esp_idf_hal::ledc::{LedcDriver, LedcTimerDriver, Resolution};
-use esp_idf_hal::peripherals::Peripherals;
-use esp_idf_hal::prelude::*;
-use std::collections::HashMap;
-use std::time::Duration;
+use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
+use esp_hal::delay::Delay;
+use esp_hal::gpio::{AnyPin, DriveMode, Flex, Pull};
+use esp_hal::ledc::channel::{self, ChannelIFace};
+use esp_hal::ledc::timer::{self, TimerIFace};
+use esp_hal::ledc::{LSGlobalClkSource, Ledc, LowSpeed};
+use esp_hal::rng::Rng;
+use esp_hal::time::{Instant, Rate};
+use esp_hal::usb_serial_jtag::UsbSerialJtagTx;
+use esp_hal::Blocking;
 
-// 操作码（同 src/kernel.rs）
 mod op {
-    pub const HALT: u8 = 0;
-    pub const PUSH: u8 = 1;
-    pub const LOAD: u8 = 2;
-    pub const STORE: u8 = 3;
-    pub const ADD: u8 = 4;
-    pub const SUB: u8 = 5;
-    pub const MUL: u8 = 6;
-    pub const DIV: u8 = 7;
-    pub const MOD: u8 = 8;
-    pub const POW: u8 = 9;
-    pub const NEG: u8 = 10;
-    pub const EQ: u8 = 11;
-    pub const NE: u8 = 12;
-    pub const LT: u8 = 13;
-    pub const LE: u8 = 14;
-    pub const GT: u8 = 15;
-    pub const GE: u8 = 16;
-    pub const AND: u8 = 17;
-    pub const OR: u8 = 18;
-    pub const NOT: u8 = 19;
-    pub const JMP: u8 = 20;
-    pub const JZ: u8 = 21;
-    pub const POP: u8 = 22;
-    pub const OUT: u8 = 23;
-    pub const DELAY_MS: u8 = 24;
-    pub const GPIO_MODE: u8 = 25;
-    pub const DIGITAL_WRITE: u8 = 26;
-    pub const DIGITAL_READ: u8 = 27;
-    pub const ANALOG_READ: u8 = 28;
-    pub const PWM_WRITE: u8 = 29;
-    pub const LED_COLOR: u8 = 30;
-    pub const LED_BRIGHTNESS: u8 = 31;
-    pub const LED_ON: u8 = 32;
-    pub const LED_OFF: u8 = 33;
-    pub const MILLIS: u8 = 34;
-    pub const RANDOM: u8 = 35;
-    pub const DUP: u8 = 36;
-    pub const ABS: u8 = 37;
-    pub const FLOOR: u8 = 38;
-    pub const ROUND: u8 = 39;
+    pub const HALT: u8 = 0; pub const PUSH: u8 = 1;
+    pub const LOAD: u8 = 2; pub const STORE: u8 = 3;
+    pub const ADD: u8 = 4; pub const SUB: u8 = 5;
+    pub const MUL: u8 = 6; pub const DIV: u8 = 7;
+    pub const MOD: u8 = 8; pub const POW: u8 = 9;
+    pub const NEG: u8 = 10; pub const EQ: u8 = 11;
+    pub const NE: u8 = 12; pub const LT: u8 = 13;
+    pub const LE: u8 = 14; pub const GT: u8 = 15;
+    pub const GE: u8 = 16; pub const AND: u8 = 17;
+    pub const OR: u8 = 18; pub const NOT: u8 = 19;
+    pub const JMP: u8 = 20; pub const JZ: u8 = 21;
+    pub const POP: u8 = 22; pub const OUT: u8 = 23;
+    pub const DELAY_MS: u8 = 24; pub const GPIO_MODE: u8 = 25;
+    pub const DIGITAL_WRITE: u8 = 26; pub const DIGITAL_READ: u8 = 27;
+    pub const ANALOG_READ: u8 = 28; pub const PWM_WRITE: u8 = 29;
+    pub const LED_COLOR: u8 = 30; pub const LED_BRIGHTNESS: u8 = 31;
+    pub const LED_ON: u8 = 32; pub const LED_OFF: u8 = 33;
+    pub const MILLIS: u8 = 34; pub const RANDOM: u8 = 35;
+    pub const DUP: u8 = 36; pub const ABS: u8 = 37;
+    pub const FLOOR: u8 = 38; pub const ROUND: u8 = 39;
 }
 
 pub struct Vm {
-    pins: HashMap<u8, PinDriver<'static, AnyIOPin, esp_idf_hal::gpio::InputOutput>>,
-    led_pin: u8,
+    pins: [Option<Flex<'static>>; 49],
+    ledc_timer: timer::Timer<'static, LowSpeed>,
+    ledc_channel: Option<channel::Channel<'static, LowSpeed>>,
+    adc1: Option<esp_hal::peripherals::ADC1<'static>>,
+    delay: Delay,
+    rng: Rng,
     led_color: [u8; 3],
     led_brightness: u8,
-    start_us: i64,
 }
-
 impl Vm {
-    pub fn new() -> Self {
+    pub fn new(p: esp_hal::peripherals::Peripherals) -> Self {
+        let mut ledc = Ledc::new(p.LEDC);
+        ledc.set_global_slow_clock(LSGlobalClkSource::APBClk);
+        let mut ledc_timer = ledc.timer::<LowSpeed>(timer::Number::Timer0);
+        let _ = ledc_timer.configure(timer::config::Config {
+            duty: timer::config::Duty::Duty8Bit,
+            clock_source: timer::LSClockSource::APBClk,
+            frequency: Rate::from_khz(5),
+        });
+        // Ledc 本体只需配置全局时钟，timer/channel 独立持有
+        core::mem::forget(ledc);
         Self {
-            pins: HashMap::new(),
-            led_pin: 48,
-            led_color: [255, 255, 255],
+            pins: [const { None }; 49],
+            ledc_timer,
+            ledc_channel: None,
+            adc1: Some(p.ADC1),
+            delay: Delay::new(),
+            rng: Rng::new(),
+            led_color: [255; 3],
             led_brightness: 255,
-            start_us: unsafe { esp_idf_sys::esp_timer_get_time() },
         }
     }
-
-    fn pin(&mut self, n: u8)
-        -> Result<&mut PinDriver<'static, AnyIOPin,
-                   esp_idf_hal::gpio::InputOutput>, String> {
-        if !self.pins.contains_key(&n) {
-            // SAFETY: 引脚号来自字节码，同一引脚只建一次驱动；
-            // Peripherals 只取一次，AnyIOPin 由引脚号构造
-            let peripherals = unsafe { Peripherals::new() };
-            let _ = peripherals;
-            let pin = unsafe { AnyIOPin::new(n as i32) };
-            let driver = PinDriver::input_output(pin)
-                .map_err(|e| format!("引脚 {n} 初始化失败：{e}"))?;
-            self.pins.insert(n, driver);
+    fn flex(&mut self, pin: u8) -> Result<&mut Flex<'static>, &'static str> {
+        if pin > 48 { return Err("引脚越界"); }
+        if self.pins[pin as usize].is_none() {
+            // SAFETY: 同一引脚只建一个 Flex 并缓存
+            let any = unsafe { AnyPin::steal(pin) };
+            self.pins[pin as usize] = Some(Flex::new(any));
         }
-        Ok(self.pins.get_mut(&n).unwrap())
+        Ok(self.pins[pin as usize].as_mut().unwrap())
     }
-
-    fn ws2812(&mut self, pin: u8, rgb: [u8; 3]) -> Result<(), String> {
-        // WS2812 单线时序位带：关中断忙等，近似时序需真机校准
+    fn pin_mode(&mut self, pin: u8, mode: i32) -> Result<(), &'static str> {
+        let f = self.flex(pin)?;
+        match mode {
+            1 => { f.set_input_enable(false); f.set_output_enable(true); }
+            2 => { f.set_output_enable(false); f.set_input_enable(true);
+                   f.set_pull(Pull::Up); }
+            3 => { f.set_output_enable(false); f.set_input_enable(true);
+                   f.set_pull(Pull::Down); }
+            _ => { f.set_output_enable(false); f.set_input_enable(true);
+                   f.set_pull(Pull::None); }
+        }
+        Ok(())
+    }
+    fn pin_write(&mut self, pin: u8, high: bool) -> Result<(), &'static str> {
+        let f = self.flex(pin)?;
+        if high { f.set_high(); } else { f.set_low(); }
+        Ok(())
+    }
+    fn pin_read(&mut self, pin: u8) -> Result<bool, &'static str> {
+        Ok(self.flex(pin)?.is_high())
+    }
+    fn analog_read(&mut self, pin: u8) -> Result<u16, &'static str> {
+        // ADC1: GPIO1-10 = CH0-9
+        let adc1 = self.adc1.take().ok_or("ADC 忙")?;
+        let mut config = AdcConfig::new();
+        macro_rules! read_pin {
+            ($gpio:expr) => {{
+                let mut p = config.enable_pin($gpio, Attenuation::_11dB);
+                let mut adc = Adc::new(adc1, config);
+                let v = adc.read_blocking(&mut p);
+                self.adc1 = Some(unsafe {
+                    esp_hal::peripherals::ADC1::steal()
+                });
+                return Ok(v);
+            }};
+        }
+        unsafe {
+            match pin {
+                1 => read_pin!(esp_hal::peripherals::GPIO1::steal()),
+                2 => read_pin!(esp_hal::peripherals::GPIO2::steal()),
+                3 => read_pin!(esp_hal::peripherals::GPIO3::steal()),
+                4 => read_pin!(esp_hal::peripherals::GPIO4::steal()),
+                5 => read_pin!(esp_hal::peripherals::GPIO5::steal()),
+                6 => read_pin!(esp_hal::peripherals::GPIO6::steal()),
+                7 => read_pin!(esp_hal::peripherals::GPIO7::steal()),
+                8 => read_pin!(esp_hal::peripherals::GPIO8::steal()),
+                9 => read_pin!(esp_hal::peripherals::GPIO9::steal()),
+                10 => read_pin!(esp_hal::peripherals::GPIO10::steal()),
+                _ => { self.adc1 = Some(adc1);
+                       Err("引脚不是 ADC 引脚") }
+            }
+        }
+    }
+    fn pwm_write(&mut self, pin: u8, duty: u32) -> Result<(), &'static str> {
+        if pin > 48 { return Err("引脚越界"); }
+        self.pins[pin as usize] = None;
+        // SAFETY: 引脚已从 Flex 缓存移除，LEDC 独占
+        let any = unsafe { AnyPin::steal(pin) };
+        let ledc = unsafe { esp_hal::peripherals::LEDC::steal() };
+        let mut ledc = Ledc::new(ledc);
+        let mut ch = ledc.channel(channel::Number::Channel0, any);
+        core::mem::forget(ledc);
+        ch.configure(channel::config::Config {
+            timer: &self.ledc_timer,
+            duty_pct: (duty * 100 / 255) as u8,
+            drive_mode: DriveMode::PushPull,
+        }).map_err(|_| "PWM 配置失败")?;
+        self.ledc_channel = Some(ch);
+        Ok(())
+    }
+    fn ws2812(&mut self, pin: u8, rgb: [u8; 3])
+        -> Result<(), &'static str> {
+        self.pin_mode(pin, 1)?;
         let scale = self.led_brightness as u16;
         let bytes = [
-            (rgb[1] as u16 * scale / 255) as u8, // G
-            (rgb[0] as u16 * scale / 255) as u8, // R
-            (rgb[2] as u16 * scale / 255) as u8, // B
-        ];
-        let driver = self.pin(pin)?;
-        driver.set_low().map_err(|e| e.to_string())?;
-        FreeRtos::delay_us(60);
+            (rgb[1] as u16 * scale / 255) as u8,
+            (rgb[0] as u16 * scale / 255) as u8,
+            (rgb[2] as u16 * scale / 255) as u8];
+        self.pin_write(pin, false)?;
+        self.delay.delay_micros(60);
         for byte in bytes {
             for i in (0..8).rev() {
                 let bit = byte >> i & 1 == 1;
-                driver.set_high().map_err(|e| e.to_string())?;
-                busy_wait_ns(if bit { 800 } else { 400 });
-                driver.set_low().map_err(|e| e.to_string())?;
-                busy_wait_ns(if bit { 450 } else { 850 });
+                self.pin_write(pin, true)?;
+                self.delay.delay_nanos(if bit { 800 } else { 400 });
+                self.pin_write(pin, false)?;
+                self.delay.delay_nanos(if bit { 450 } else { 850 });
             }
         }
-        FreeRtos::delay_us(60);
+        self.delay.delay_micros(60);
         Ok(())
     }
-
-    pub fn run(&mut self, payload: &[u8]) -> Result<(), String> {
-        if payload.len() < 2 {
-            return Err("字节码为空".into());
-        }
+    pub fn run(&mut self, payload: &[u8],
+               tx: &mut UsbSerialJtagTx<'static, Blocking>)
+        -> Result<(), &'static str> {
+        if payload.len() < 2 { return Err("字节码为空"); }
         let slots = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+        if slots > 256 { return Err("变量太多"); }
         let code = &payload[2..];
-        let mut vars = vec![0.0f64; slots];
-        let mut stack: Vec<f64> = Vec::new();
+        let mut vars = [0.0f64; 256];
+        let mut stack = [0.0f64; 128];
+        let mut sp = 0usize;
         let mut pc = 0usize;
         let mut steps: u64 = 0;
-        let pop = |stack: &mut Vec<f64>| -> Result<f64, String> {
-            stack.pop().ok_or_else(|| "栈下溢".to_string())
-        };
+        macro_rules! push { ($v:expr) => {{
+            if sp >= 128 { return Err("栈溢出"); }
+            stack[sp] = $v; sp += 1;
+        }}}
+        macro_rules! pop { () => {{
+            if sp == 0 { return Err("栈下溢"); }
+            sp -= 1; stack[sp]
+        }}}
         while pc < code.len() {
             steps += 1;
-            if steps > 100_000_000 {
-                return Err("执行步数超限".into());
-            }
-            let opcode = code[pc];
-            pc += 1;
+            if steps > 100_000_000 { return Err("执行步数超限"); }
+            let opcode = code[pc]; pc += 1;
             match opcode {
                 op::HALT => return Ok(()),
                 op::PUSH => {
-                    let b = code.get(pc..pc + 8)
-                        .ok_or("字节码截断")?;
-                    stack.push(f64::from_le_bytes(b.try_into().unwrap()));
+                    let b = code.get(pc..pc + 8).ok_or("字节码截断")?;
+                    push!(f64::from_le_bytes(b.try_into().unwrap()));
                     pc += 8;
                 }
                 op::LOAD => {
-                    let s = read_u16(code, &mut pc)?;
-                    stack.push(*vars.get(s as usize)
-                        .ok_or("变量槽越界")?);
+                    let s = read_u16(code, &mut pc)? as usize;
+                    push!(*vars.get(s).ok_or("变量槽越界")?);
                 }
                 op::STORE => {
                     let s = read_u16(code, &mut pc)? as usize;
-                    let v = pop(&mut stack)?;
+                    let v = pop!();
                     *vars.get_mut(s).ok_or("变量槽越界")? = v;
                 }
-                op::ADD => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push(a + b); }
-                op::SUB => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push(a - b); }
-                op::MUL => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push(a * b); }
-                op::DIV => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push(a / b); }
-                op::MOD => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push(a % b); }
-                op::POW => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push(a.powf(b)); }
-                op::NEG => { let a = pop(&mut stack)?; stack.push(-a); }
-                op::EQ => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push((a == b) as i32 as f64); }
-                op::NE => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push((a != b) as i32 as f64); }
-                op::LT => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push((a < b) as i32 as f64); }
-                op::LE => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push((a <= b) as i32 as f64); }
-                op::GT => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push((a > b) as i32 as f64); }
-                op::GE => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push((a >= b) as i32 as f64); }
-                op::AND => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push((a != 0.0 && b != 0.0) as i32 as f64); }
-                op::OR => { let b = pop(&mut stack)?; let a = pop(&mut stack)?; stack.push((a != 0.0 || b != 0.0) as i32 as f64); }
-                op::NOT => { let a = pop(&mut stack)?; stack.push((a == 0.0) as i32 as f64); }
+                op::ADD => { let b = pop!(); let a = pop!(); push!(a + b); }
+                op::SUB => { let b = pop!(); let a = pop!(); push!(a - b); }
+                op::MUL => { let b = pop!(); let a = pop!(); push!(a * b); }
+                op::DIV => { let b = pop!(); let a = pop!(); push!(a / b); }
+                op::MOD => { let b = pop!(); let a = pop!(); push!(a % b); }
+                op::POW => { let b = pop!(); let a = pop!();
+                    push!(libm_pow(a, b)); }
+                op::NEG => { let a = pop!(); push!(-a); }
+                op::EQ => { let b = pop!(); let a = pop!();
+                    push!((a == b) as i32 as f64); }
+                op::NE => { let b = pop!(); let a = pop!();
+                    push!((a != b) as i32 as f64); }
+                op::LT => { let b = pop!(); let a = pop!();
+                    push!((a < b) as i32 as f64); }
+                op::LE => { let b = pop!(); let a = pop!();
+                    push!((a <= b) as i32 as f64); }
+                op::GT => { let b = pop!(); let a = pop!();
+                    push!((a > b) as i32 as f64); }
+                op::GE => { let b = pop!(); let a = pop!();
+                    push!((a >= b) as i32 as f64); }
+                op::AND => { let b = pop!(); let a = pop!();
+                    push!((a != 0.0 && b != 0.0) as i32 as f64); }
+                op::OR => { let b = pop!(); let a = pop!();
+                    push!((a != 0.0 || b != 0.0) as i32 as f64); }
+                op::NOT => { let a = pop!();
+                    push!((a == 0.0) as i32 as f64); }
                 op::JMP => { pc = read_u32(code, &mut pc)? as usize; }
                 op::JZ => {
-                    let target = read_u32(code, &mut pc)? as usize;
-                    if pop(&mut stack)? == 0.0 { pc = target; }
+                    let t = read_u32(code, &mut pc)? as usize;
+                    if pop!() == 0.0 { pc = t; }
                 }
-                op::POP => { pop(&mut stack)?; }
-                op::DUP => {
-                    let v = *stack.last().ok_or("栈下溢")?;
-                    stack.push(v);
-                }
+                op::POP => { pop!(); }
+                op::DUP => { let v = stack[sp - 1]; push!(v); }
                 op::OUT => {
-                    let v = pop(&mut stack)?;
-                    if v == v.trunc() && v.abs() < 1e15 {
-                        println!("RBK OUT {}", v as i64);
-                    } else {
-                        println!("RBK OUT {v}");
-                    }
+                    let v = pop!();
+                    let _ = tx.write_bytes(b"RBK OUT ");
+                    write_num(tx, v);
+                    let _ = tx.write_bytes(b"\n");
                 }
                 op::DELAY_MS => {
-                    let ms = pop(&mut stack)?.max(0.0) as u64;
-                    FreeRtos::delay(Duration::from_millis(ms));
+                    let ms = pop!().max(0.0) as u64;
+                    self.delay.delay_millis(ms.min(u32::MAX as u64) as u32);
                 }
                 op::GPIO_MODE => {
-                    let mode = pop(&mut stack)? as i32;
-                    let pin = pop(&mut stack)? as u8;
-                    let driver = self.pin(pin)?;
-                    match mode {
-                        1 => driver.set_output()
-                            .map_err(|e| e.to_string())?,
-                        2 => {
-                            driver.set_input()
-                                .map_err(|e| e.to_string())?;
-                            driver.set_pull(Pull::Up)
-                                .map_err(|e| e.to_string())?;
-                        }
-                        3 => {
-                            driver.set_input()
-                                .map_err(|e| e.to_string())?;
-                            driver.set_pull(Pull::Down)
-                                .map_err(|e| e.to_string())?;
-                        }
-                        _ => driver.set_input()
-                            .map_err(|e| e.to_string())?,
-                    }
+                    let mode = pop!() as i32;
+                    let pin = pop!() as u8;
+                    self.pin_mode(pin, mode)?;
                 }
                 op::DIGITAL_WRITE => {
-                    let level = pop(&mut stack)?;
-                    let pin = pop(&mut stack)? as u8;
-                    let driver = self.pin(pin)?;
-                    if level != 0.0 {
-                        driver.set_high().map_err(|e| e.to_string())?;
-                    } else {
-                        driver.set_low().map_err(|e| e.to_string())?;
-                    }
+                    let level = pop!();
+                    let pin = pop!() as u8;
+                    self.pin_mode(pin, 1)?;
+                    self.pin_write(pin, level != 0.0)?;
                 }
                 op::DIGITAL_READ => {
-                    let pin = pop(&mut stack)? as u8;
-                    let level = self.pin(pin)?.is_high();
-                    stack.push(level as i32 as f64);
+                    let pin = pop!() as u8;
+                    push!(self.pin_read(pin)? as i32 as f64);
                 }
                 op::ANALOG_READ => {
-                    let pin = pop(&mut stack)? as u8;
-                    stack.push(analog_read(pin)? as f64);
+                    let pin = pop!() as u8;
+                    push!(self.analog_read(pin)? as f64);
                 }
                 op::PWM_WRITE => {
-                    let duty = pop(&mut stack)?.clamp(0.0, 255.0) as u32;
-                    let pin = pop(&mut stack)? as u8;
-                    pwm_write(pin, duty)?;
+                    let duty = pop!().clamp(0.0, 255.0) as u32;
+                    let pin = pop!() as u8;
+                    self.pwm_write(pin, duty)?;
                 }
                 op::LED_COLOR => {
                     let b = code.get(pc..pc + 4).ok_or("字节码截断")?;
                     let (pin, rgb) = (b[0], [b[1], b[2], b[3]]);
                     pc += 4;
-                    self.led_pin = pin;
                     self.led_color = rgb;
                     self.ws2812(pin, rgb)?;
                 }
                 op::LED_BRIGHTNESS => {
-                    let v = pop(&mut stack)?.clamp(0.0, 255.0) as u8;
-                    let pin = pop(&mut stack)? as u8;
-                    self.led_pin = pin;
+                    let v = pop!().clamp(0.0, 255.0) as u8;
+                    let pin = pop!() as u8;
                     self.led_brightness = v;
                     let rgb = self.led_color;
                     self.ws2812(pin, rgb)?;
@@ -257,7 +295,6 @@ impl Vm {
                 op::LED_ON => {
                     let pin = *code.get(pc).ok_or("字节码截断")?;
                     pc += 1;
-                    self.led_pin = pin;
                     let rgb = self.led_color;
                     self.ws2812(pin, rgb)?;
                 }
@@ -266,72 +303,52 @@ impl Vm {
                     pc += 1;
                     self.ws2812(pin, [0, 0, 0])?;
                 }
-                op::MILLIS => {
-                    let now = unsafe { esp_idf_sys::esp_timer_get_time() };
-                    stack.push(((now - self.start_us) / 1000) as f64);
-                }
+                op::MILLIS => push!(Instant::now().duration_since_epoch().as_millis() as f64),
                 op::RANDOM => {
-                    let hi = pop(&mut stack)?;
-                    let lo = pop(&mut stack)?;
-                    let r = unsafe { esp_idf_sys::esp_random() } as f64
-                        / u32::MAX as f64;
-                    stack.push((lo + r * (hi - lo + 1.0)).floor().min(hi));
+                    let hi = pop!(); let lo = pop!();
+                    let r = self.rng.random() as f64 / u32::MAX as f64;
+                    push!(libm::floor(lo + r * (hi - lo + 1.0)).min(hi));
                 }
-                op::ABS => { let a = pop(&mut stack)?; stack.push(a.abs()); }
-                op::FLOOR => { let a = pop(&mut stack)?; stack.push(a.floor()); }
-                op::ROUND => { let a = pop(&mut stack)?; stack.push(a.round()); }
-                _ => return Err(format!("未知操作码 {opcode}")),
+                op::ABS => { let a = pop!(); push!(a.abs()); }
+                op::FLOOR => { let a = pop!(); push!(libm::floor(a)); }
+                op::ROUND => { let a = pop!(); push!(libm::round(a)); }
+                _ => return Err("未知操作码"),
             }
         }
         Ok(())
     }
 }
-
-fn read_u16(code: &[u8], pc: &mut usize) -> Result<u16, String> {
+fn read_u16(code: &[u8], pc: &mut usize) -> Result<u16, &'static str> {
     let b = code.get(*pc..*pc + 2).ok_or("字节码截断")?;
     *pc += 2;
     Ok(u16::from_le_bytes([b[0], b[1]]))
 }
-fn read_u32(code: &[u8], pc: &mut usize) -> Result<u32, String> {
+fn read_u32(code: &[u8], pc: &mut usize) -> Result<u32, &'static str> {
     let b = code.get(*pc..*pc + 4).ok_or("字节码截断")?;
     *pc += 4;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
-
-fn busy_wait_ns(ns: u32) {
-    let start = unsafe { esp_idf_sys::esp_timer_get_time() };
-    let target = (ns as i64 + 999) / 1000;
-    while unsafe { esp_idf_sys::esp_timer_get_time() } - start < target {}
+fn libm_pow(a: f64, b: f64) -> f64 {
+    // 整数指数快速路径，其余近似（真机校准）
+    if b == libm::trunc(b) && b.abs() < 64.0 {
+        let mut r = 1.0;
+        let mut n = b as i32;
+        let mut base = a;
+        if n < 0 { base = 1.0 / a; n = -n; }
+        while n > 0 {
+            if n & 1 == 1 { r *= base; }
+            base *= base;
+            n >>= 1;
+        }
+        r
+    } else { a }
 }
-
-fn analog_read(pin: u8) -> Result<u16, String> {
-    // ADC1 通道按引脚号近似映射（S3: GPIO1-10 = ADC1_CH0-9）
-    let peripherals = unsafe { Peripherals::new() };
-    let adc = AdcDriver::new(peripherals.adc1)
-        .map_err(|e| format!("ADC 初始化失败：{e}"))?;
-    let config = AdcChannelConfig {
-        attenuation: DB_11,
-        ..Default::default()
-    };
-    // SAFETY: 引脚号来自字节码，仅作 ADC 通道读取
-    let gpio = unsafe { AnyIOPin::new(pin as i32) };
-    let mut channel = AdcChannelDriver::new(&adc, gpio, &config)
-        .map_err(|e| format!("引脚 {pin} 不是 ADC 引脚：{e}"))?;
-    channel.read().map_err(|e| format!("ADC 读取失败：{e}"))
-}
-
-fn pwm_write(pin: u8, duty: u32) -> Result<(), String> {
-    let peripherals = unsafe { Peripherals::new() };
-    let timer = LedcTimerDriver::new(
-        peripherals.ledc.timer0,
-        &esp_idf_hal::ledc::config::TimerConfig::new()
-            .frequency(5.kHz().into())
-            .resolution(Resolution::Bits8),
-    ).map_err(|e| format!("PWM 定时器失败：{e}"))?;
-    // SAFETY: 引脚号来自字节码
-    let gpio = unsafe { AnyIOPin::new(pin as i32) };
-    let mut driver = LedcDriver::new(
-        peripherals.ledc.channel0, &timer, gpio)
-        .map_err(|e| format!("引脚 {pin} PWM 失败：{e}"))?;
-    driver.set_duty(duty).map_err(|e| e.to_string())
+fn write_num(tx: &mut UsbSerialJtagTx<'static, Blocking>, v: f64) {
+    let mut n = v as i64;
+    if n < 0 { let _ = tx.write_bytes(b"-"); n = -n; }
+    let mut buf = [0u8; 20];
+    let mut i = 0;
+    if n == 0 { buf[0] = b'0'; i = 1; }
+    while n > 0 { buf[i] = b'0' + (n % 10) as u8; n /= 10; i += 1; }
+    while i > 0 { i -= 1; let _ = tx.write_bytes(&buf[i..i + 1]); }
 }

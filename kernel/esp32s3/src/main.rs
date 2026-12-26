@@ -1,15 +1,29 @@
-//! RobotBlocks ESP32 内核（Rust / esp-idf-hal）：
-//! 串口收字节码帧并执行。帧：magic "RBK1" + u32 小端
-//! 长度 + payload + u16 CRC16-CCITT。回行：RBK READY /
-//! RBK OK / RBK OUT ... / RBK ERR ... / RBK DONE。
-//! 控制台走 USB Serial/JTAG（sdkconfig.defaults），
-//! stdin/stdout 即原生 USB 串口。
+//! RobotBlocks ESP32-S3 内核（Rust / esp-hal no_std 裸机，
+//! 不用 esp-idf）：USB Serial/JTAG 收字节码帧并执行。
+//! 帧：magic "RBK1" + u32 小端长度 + payload +
+//! u16 CRC16-CCITT。回行：RBK READY / RBK OK /
+//! RBK OUT ... / RBK ERR ... / RBK DONE。
+
+#![no_std]
+#![no_main]
 
 mod vm;
 
-use std::io::{Read, Write};
+use esp_hal::clock::CpuClock;
+use esp_hal::main;
+use esp_hal::usb_serial_jtag::{UsbSerialJtag, UsbSerialJtagTx};
+use esp_hal::Blocking;
 
-const MAX_PAYLOAD: usize = 64 * 1024;
+esp_bootloader_esp_idf::esp_app_desc!();
+
+const MAX_PAYLOAD: usize = 16 * 1024;
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
 
 fn crc16(data: &[u8]) -> u16 {
     let mut crc: u16 = 0xFFFF;
@@ -26,65 +40,80 @@ fn crc16(data: &[u8]) -> u16 {
     crc
 }
 
-fn read_exact(input: &mut impl Read, buf: &mut [u8]) -> bool {
-    let mut got = 0;
-    while got < buf.len() {
-        match input.read(&mut buf[got..]) {
-            Ok(0) | Err(_) => return false,
-            Ok(n) => got += n,
-        }
-    }
-    true
+fn reply(tx: &mut UsbSerialJtagTx<'static, Blocking>, line: &str) {
+    let _ = tx.write_bytes(line.as_bytes());
+    let _ = tx.write_bytes(b"\n");
+    let _ = tx.flush_tx();
 }
 
-fn reply(line: &str) {
-    println!("{line}");
-    let _ = std::io::stdout().flush();
-}
-
-fn main() {
-    esp_idf_hal::sys::link_patches();
-    let mut input = std::io::stdin();
-    let mut vm = vm::Vm::new();
-    reply("RBK READY");
+#[main]
+fn main() -> ! {
+    let config = esp_hal::Config::default()
+        .with_cpu_clock(CpuClock::max());
+    let peripherals = esp_hal::init(config);
+    let usb = UsbSerialJtag::new(peripherals.USB_DEVICE);
+    let (mut rx, mut tx) = usb.split();
+    // VM 需要 LEDC/ADC1，USB 已拆走，余下外设整体传入
+    let rest = unsafe { esp_hal::peripherals::Peripherals::steal() };
+    let mut vm = vm::Vm::new(rest);
+    reply(&mut tx, "RBK READY");
+    let mut payload = [0u8; MAX_PAYLOAD];
     loop {
-        // 同步找 magic，跳过启动日志等杂字节
         let mut matched = 0usize;
         while matched < 4 {
-            let mut ch = [0u8; 1];
-            if !read_exact(&mut input, &mut ch) {
-                continue;
-            }
-            if ch[0] == b"RBK1"[matched] {
+            let b = loop {
+                match rx.read_byte() {
+                    Ok(b) => break b,
+                    Err(_) => core::hint::spin_loop(),
+                }
+            };
+            if b == b"RBK1"[matched] {
                 matched += 1;
             } else {
-                matched = if ch[0] == b'R' { 1 } else { 0 };
+                matched = if b == b'R' { 1 } else { 0 };
             }
         }
         let mut len_buf = [0u8; 4];
-        if !read_exact(&mut input, &mut len_buf) {
-            continue;
+        for i in 0..4 {
+            len_buf[i] = loop {
+                match rx.read_byte() {
+                    Ok(b) => break b,
+                    Err(_) => core::hint::spin_loop(),
+                }
+            };
         }
         let len = u32::from_le_bytes(len_buf) as usize;
         if len == 0 || len > MAX_PAYLOAD {
-            reply("RBK ERR 字节码长度不合法");
+            reply(&mut tx, "RBK ERR 字节码长度不合法");
             continue;
         }
-        let mut payload = vec![0u8; len];
-        let mut crc_buf = [0u8; 2];
-        if !read_exact(&mut input, &mut payload)
-            || !read_exact(&mut input, &mut crc_buf) {
-            reply("RBK ERR 接收失败");
+        for i in 0..len + 2 {
+            let b = loop {
+                match rx.read_byte() {
+                    Ok(b) => break b,
+                    Err(_) => core::hint::spin_loop(),
+                }
+            };
+            if i < len {
+                payload[i] = b;
+            } else if i == len {
+                len_buf[0] = b;
+            } else {
+                len_buf[1] = b;
+            }
+        }
+        let crc = u16::from_le_bytes([len_buf[0], len_buf[1]]);
+        if crc16(&payload[..len]) != crc {
+            reply(&mut tx, "RBK ERR CRC 校验失败");
             continue;
         }
-        if crc16(&payload) != u16::from_le_bytes(crc_buf) {
-            reply("RBK ERR CRC 校验失败");
-            continue;
-        }
-        reply("RBK OK");
-        match vm.run(&payload) {
-            Ok(()) => reply("RBK DONE"),
-            Err(e) => reply(&format!("RBK ERR {e}")),
+        reply(&mut tx, "RBK OK");
+        match vm.run(&payload[..len], &mut tx) {
+            Ok(()) => reply(&mut tx, "RBK DONE"),
+            Err(e) => {
+                let _ = tx.write_bytes(b"RBK ERR ");
+                reply(&mut tx, e);
+            }
         }
     }
 }
