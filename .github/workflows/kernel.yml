@@ -29,12 +29,14 @@ jobs:
           default: true
           buildtargets: esp32s3
 
-      - name: Verify toolchain
+      - name: Verify ESP toolchain
         run: |
           rustc --version
           cargo --version
+          rustup show
           rustup target list --installed
-          rust-lld --version
+          which xtensa-esp32s3-elf-gcc
+          xtensa-esp32s3-elf-gcc --version
 
       - name: Build ESP32-S3 kernel
         working-directory: kernel/esp32s3
