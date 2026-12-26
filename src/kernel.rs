@@ -980,91 +980,114 @@ fn esp_packet(cmd: u8, data: &[u8], checksum: u32) -> Vec<u8> {
     slip_encode(&pkt)
 }
 
-/// 读一帧 SLIP 响应（帧外字节如启动日志直接丢弃）。
-/// 返回解码后的包：[0x01, cmd, size u16, value u32, data...]
-fn esp_read_packet(port: &mut Box<dyn serialport::SerialPort>,
+/// ROM 响应读取器：必须跨命令保留未消费字节。
+/// USB CDC 一次 read 常把多帧 SLIP 响应装进同一包
+/// （SYNC 的重复响应 + 下一条命令的响应），旧实现读到
+/// 第一帧就 return、同包剩余字节全丢，下一条命令
+/// （SPI_ATTACH）响应被吞，表现为无响应。
+struct EspRom {
+    pending: std::collections::VecDeque<u8>,
+    frame: Vec<u8>,
+    in_frame: bool,
+    escaped: bool,
+}
+
+impl EspRom {
+    fn new() -> Self {
+        Self { pending: Default::default(), frame: Vec::new(),
+               in_frame: false, escaped: false }
+    }
+
+    /// 读一帧 SLIP 响应（帧外字节如启动日志直接丢弃）。
+    /// 返回解码后的包：[0x01, cmd, size u16, value u32, data...]
+    fn read_packet(&mut self,
+                   port: &mut Box<dyn serialport::SerialPort>,
                    timeout: Duration) -> Result<Vec<u8>, String> {
-    let deadline = Instant::now() + timeout;
-    let mut frame: Vec<u8> = Vec::new();
-    let mut in_frame = false;
-    let mut escaped = false;
-    let mut chunk = [0u8; 512];
-    while Instant::now() < deadline {
-        match port.read(&mut chunk) {
-            Ok(n) if n > 0 => {
-                for &b in &chunk[..n] {
-                    if !in_frame {
-                        if b == 0xC0 {
-                            in_frame = true;
-                            frame.clear();
-                            escaped = false;
-                        }
-                        continue;
+        let deadline = Instant::now() + timeout;
+        let mut chunk = [0u8; 512];
+        loop {
+            while let Some(b) = self.pending.pop_front() {
+                if !self.in_frame {
+                    if b == 0xC0 {
+                        self.in_frame = true;
+                        self.frame.clear();
+                        self.escaped = false;
                     }
-                    if escaped {
-                        frame.push(match b {
-                            0xDC => 0xC0,
-                            0xDD => 0xDB,
-                            other => other,
-                        });
-                        escaped = false;
-                    } else if b == 0xDB {
-                        escaped = true;
-                    } else if b == 0xC0 {
-                        if frame.len() >= 8 {
-                            return Ok(frame);
-                        }
-                        frame.clear(); // 空帧/短帧，继续等
-                    } else {
-                        frame.push(b);
+                    continue;
+                }
+                if self.escaped {
+                    self.frame.push(match b {
+                        0xDC => 0xC0,
+                        0xDD => 0xDB,
+                        other => other,
+                    });
+                    self.escaped = false;
+                } else if b == 0xDB {
+                    self.escaped = true;
+                } else if b == 0xC0 {
+                    self.in_frame = false;
+                    if self.frame.len() >= 8 {
+                        return Ok(std::mem::take(&mut self.frame));
                     }
+                    self.frame.clear(); // 空帧/短帧，继续等
+                } else {
+                    self.frame.push(b);
                 }
             }
-            Ok(_) => std::thread::sleep(Duration::from_millis(2)),
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => return Err(format!("串口读取失败：{e}")),
+            if Instant::now() >= deadline {
+                return Err("timeout".into());
+            }
+            match port.read(&mut chunk) {
+                Ok(n) if n > 0 => {
+                    self.pending.extend(&chunk[..n]);
+                }
+                Ok(_) => std::thread::sleep(Duration::from_millis(2)),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => return Err(format!("串口读取失败：{e}")),
+            }
         }
     }
-    Err("timeout".into())
-}
 
-/// 发命令等同 cmd 的响应；响应数据尾部 2 字节是状态，
-/// 状态首字节非 0 即 ROM 报错，带错误码真报错。
-fn esp_command(port: &mut Box<dyn serialport::SerialPort>,
+    /// 发命令等同 cmd 的响应。ROM 响应数据尾部 4 字节
+    /// 是状态区（status, reason, 保留, 保留），status
+    /// 非 0 即 ROM 报错，带 reason 真报错。
+    fn command(&mut self,
+               port: &mut Box<dyn serialport::SerialPort>,
                cmd: u8, data: &[u8], checksum: u32,
                timeout: Duration) -> Result<Vec<u8>, String> {
-    write_all(port, &esp_packet(cmd, data, checksum))?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        let remain = deadline.saturating_duration_since(Instant::now());
-        if remain.is_zero() {
-            return Err(format!("ESP32 ROM 命令 0x{cmd:02X} 无响应"));
+        write_all(port, &esp_packet(cmd, data, checksum))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                return Err(format!("ESP32 ROM 命令 0x{cmd:02X} 无响应"));
+            }
+            let pkt = self.read_packet(port, remain).map_err(|e| {
+                if e == "timeout" {
+                    format!("ESP32 ROM 命令 0x{cmd:02X} 无响应")
+                } else { e }
+            })?;
+            if pkt[0] != 0x01 || pkt[1] != cmd {
+                continue; // 不是这条命令的响应（如 SYNC 重复响应）
+            }
+            let size = u16::from_le_bytes([pkt[2], pkt[3]]) as usize;
+            let body = &pkt[8..(8 + size).min(pkt.len())];
+            if body.len() >= 4 && body[body.len() - 4] != 0 {
+                return Err(format!(
+                    "ESP32 ROM 命令 0x{cmd:02X} 失败，错误码 0x{:02X}",
+                    body[body.len() - 3]));
+            }
+            return Ok(body.to_vec());
         }
-        let pkt = esp_read_packet(port, remain).map_err(|e| {
-            if e == "timeout" {
-                format!("ESP32 ROM 命令 0x{cmd:02X} 无响应")
-            } else { e }
-        })?;
-        if pkt[0] != 0x01 || pkt[1] != cmd {
-            continue; // 不是这条命令的响应，继续等
-        }
-        let size = u16::from_le_bytes([pkt[2], pkt[3]]) as usize;
-        let body = &pkt[8..(8 + size).min(pkt.len())];
-        if body.len() >= 2 && body[body.len() - 2] != 0 {
-            return Err(format!(
-                "ESP32 ROM 命令 0x{cmd:02X} 失败，错误码 0x{:02X}",
-                body[body.len() - 1]));
-        }
-        return Ok(body.to_vec());
     }
-}
 
-fn esp_sync(port: &mut Box<dyn serialport::SerialPort>)
-    -> Result<(), String> {
-    let mut data = vec![0x07, 0x07, 0x12, 0x20];
-    data.extend_from_slice(&[0x55; 32]);
-    esp_command(port, ESP_CMD_SYNC, &data, 0,
-                Duration::from_millis(500)).map(|_| ())
+    fn sync(&mut self, port: &mut Box<dyn serialport::SerialPort>)
+        -> Result<(), String> {
+        let mut data = vec![0x07, 0x07, 0x12, 0x20];
+        data.extend_from_slice(&[0x55; 32]);
+        self.command(port, ESP_CMD_SYNC, &data, 0,
+                     Duration::from_millis(500)).map(|_| ())
+    }
 }
 
 /// 经典自动复位电路（DTR->GPIO0、RTS->EN，均经三极管反相）
@@ -1096,6 +1119,7 @@ fn esp_reset_usb_jtag(port: &mut Box<dyn serialport::SerialPort>) {
 fn esp_enter_download_mode(
     port_name: &str,
     port: &mut Option<Box<dyn serialport::SerialPort>>,
+    rom: &mut EspRom,
 ) -> Result<(), String> {
     // 两种复位时序轮流试，每轮同步 3 次；原生 USB 板进
     // 下载模式时 COM 口可能消失重现，连接断了就重开再试
@@ -1115,8 +1139,12 @@ fn esp_enter_download_mode(
         }
         std::thread::sleep(Duration::from_millis(200));
         let _ = p.clear(serialport::ClearBuffer::Input);
+        rom.pending.clear();
+        rom.frame.clear();
+        rom.in_frame = false;
+        rom.escaped = false;
         for _ in 0..3 {
-            match esp_sync(p) {
+            match rom.sync(p) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.contains("串口读取失败")
                     || e.contains("串口写入失败") => {
@@ -1138,13 +1166,14 @@ fn esp_flash(port_name: &str,
              firmware: &[u8], tx: &Sender<DownloadEvent>)
     -> Result<String, String> {
     send_progress(tx, 38, "ESP32 进入下载模式");
-    esp_enter_download_mode(port_name, port)?;
+    let mut rom = EspRom::new();
+    esp_enter_download_mode(port_name, port, &mut rom)?;
     let p = port.as_mut().unwrap();
     // 不提速：ROM CHANGE_BAUDRATE 第二参数需旧波特率，
     // 填错会让后续命令无响应；USB CDC 提速无收益，
     // 115200 写修剪后的镜像足够快
     // 挂载 SPI Flash 并设参数（S3 等新芯片 ROM 必需）
-    esp_command(p, ESP_CMD_SPI_ATTACH, &[0; 8], 0,
+    rom.command(p, ESP_CMD_SPI_ATTACH, &[0; 8], 0,
                 Duration::from_secs(5))?;
     let total_size = ((firmware.len() as u32)
         .div_ceil(1024 * 1024) * 1024 * 1024).max(4 * 1024 * 1024);
@@ -1152,7 +1181,7 @@ fn esp_flash(port_name: &str,
     for v in [0, total_size, 64 * 1024, 4 * 1024, 256, 0xFFFF] {
         params.extend_from_slice(&v.to_le_bytes());
     }
-    esp_command(p, ESP_CMD_SPI_SET_PARAMS, &params, 0,
+    rom.command(p, ESP_CMD_SPI_SET_PARAMS, &params, 0,
                 Duration::from_secs(5))?;
     // 合并镜像尾部是 0xFF 填充（可达 4MB），修剪到扇区
     // 对齐的真实长度，擦除/写入都快得多
@@ -1170,7 +1199,7 @@ fn esp_flash(port_name: &str,
         begin.extend_from_slice(&v.to_le_bytes());
     }
     send_progress(tx, 40, "擦除并写入 ESP32-S3 内核固件");
-    esp_command(p, ESP_CMD_FLASH_BEGIN, &begin, 0,
+    rom.command(p, ESP_CMD_FLASH_BEGIN, &begin, 0,
                 Duration::from_secs(120))?;
     for seq in 0..blocks {
         let start = seq * ESP_FLASH_BLOCK;
@@ -1183,7 +1212,7 @@ fn esp_flash(port_name: &str,
             data.extend_from_slice(&v.to_le_bytes());
         }
         data.extend_from_slice(&block);
-        esp_command(p, ESP_CMD_FLASH_DATA, &data, checksum,
+        rom.command(p, ESP_CMD_FLASH_DATA, &data, checksum,
                     Duration::from_secs(5)).map_err(|e| {
             format!("写入第 {}/{} 块失败：{e}", seq + 1, blocks)
         })?;
@@ -1192,7 +1221,7 @@ fn esp_flash(port_name: &str,
             "写入 ESP32-S3 内核固件 {}/{} 字节", end, firmware.len()));
     }
     // FLASH_END 参数 0 = 烧完重启进内核
-    let _ = esp_command(p, ESP_CMD_FLASH_END,
+    let _ = rom.command(p, ESP_CMD_FLASH_END,
                         &0u32.to_le_bytes(), 0,
                         Duration::from_secs(5));
     // 重启后原生 USB COM 口消失再出现：关旧连接重开

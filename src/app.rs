@@ -8235,13 +8235,6 @@ impl App {
                                         DownloadTarget::MicroPython);
                                 }
                                 if ui.selectable_label(
-                                    current
-                                        == DownloadTarget::Esp32Kernel,
-                                    "ESP32-S3 内核").clicked() {
-                                    chosen = Some(
-                                        DownloadTarget::Esp32Kernel);
-                                }
-                                if ui.selectable_label(
                                     category.is_none(),
                                     format!("{} ({})",
                                         if en { "All" }
