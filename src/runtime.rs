@@ -4866,12 +4866,11 @@ impl App {
                         if v != 0.0 { "True".into() } else { "False".into() }
                     } else { fmt_num(Some(v)) })))
                 .collect();
-            initial.push(if sims.is_empty() {
-                "提示：扩展积木试运行为模拟执行（非真机动作）".into()
-            } else {
-                format!("提示：扩展积木试运行使用模拟值（非真机数据）：{}",
-                        sims.join("、"))
-            });
+            if !sims.is_empty() {
+                initial.push(format!(
+                    "提示：扩展积木试运行使用模拟值（非真机数据）：{}",
+                    sims.join("、")));
+            }
         }
         let has_hat = blocks.iter().any(|b| b.is_hat());
         if !has_hat {

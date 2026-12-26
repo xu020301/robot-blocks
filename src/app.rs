@@ -7972,7 +7972,8 @@ impl App {
         let current = self.download_target.clone();
         let current_id = match &current {
             DownloadTarget::Pio(id) => Some(id.clone()),
-            DownloadTarget::MicroPython => None,
+            DownloadTarget::MicroPython
+            | DownloadTarget::Esp32Kernel => None,
         };
         let mut search = self.board_picker_search.clone();
         let mut category = self.board_picker_category.clone();
@@ -8108,6 +8109,13 @@ impl App {
                                     "MicroPython").clicked() {
                                     chosen = Some(
                                         DownloadTarget::MicroPython);
+                                }
+                                if ui.selectable_label(
+                                    current
+                                        == DownloadTarget::Esp32Kernel,
+                                    "ESP32 内核").clicked() {
+                                    chosen = Some(
+                                        DownloadTarget::Esp32Kernel);
                                 }
                                 if ui.selectable_label(
                                     category.is_none(),
