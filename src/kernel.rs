@@ -638,29 +638,157 @@ pub(crate) fn kernel_frame(payload: &[u8]) -> Vec<u8> {
     f
 }
 
-/// 串口发字节码帧，等板端回 RBK DONE/ERR。
-/// 内核固定 115200，不跟随串口监视波特率。
-pub(crate) fn kernel_download(
-    port_name: &str, baud: u32, payload: &[u8],
-    tx: &Sender<DownloadEvent>,
-    existing: Option<Box<dyn serialport::SerialPort>>,
-) -> (Result<String, String>,
-      Option<Box<dyn serialport::SerialPort>>, u32) {
-    let mut port = match existing {
-        Some(p) => p,
-        None => match open_serial(port_name, 115200) {
-            Ok(p) => p,
-            Err(e) => return (Err(e), None, baud),
-        },
-    };
+/// 内核种类：按芯片家族分固件，同芯片板子共用一份。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum KernelKind {
+    Esp32,
+    Stm32,
+}
+
+impl KernelKind {
+    pub(crate) fn for_platform(platform: &str) -> Option<Self> {
+        match platform {
+            "espressif32" => Some(KernelKind::Esp32),
+            "ststm32" => Some(KernelKind::Stm32),
+            _ => None,
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            KernelKind::Esp32 => "ESP32",
+            KernelKind::Stm32 => "STM32",
+        }
+    }
+    fn file_name(&self) -> &'static str {
+        match self {
+            KernelKind::Esp32 => "kernel-esp32s3.bin",
+            KernelKind::Stm32 => "kernel-stm32.bin",
+        }
+    }
+    fn embedded(&self) -> &'static [u8] {
+        match self {
+            KernelKind::Esp32 => FIRMWARE_ESP32S3,
+            KernelKind::Stm32 => FIRMWARE_STM32,
+        }
+    }
+}
+
+// 固件在构建时由 build.rs 探测 assets/kernel-*.bin 是否存在，
+// 存在才置 cfg 并 include_bytes! 嵌进 exe；不存在嵌空切片，
+// 运行时改找 exe 旁文件，都没有就真报错（见 load_firmware）。
+#[cfg(rb_kernel_esp32s3)]
+const FIRMWARE_ESP32S3: &[u8] =
+    include_bytes!("../assets/kernel-esp32s3.bin");
+#[cfg(not(rb_kernel_esp32s3))]
+const FIRMWARE_ESP32S3: &[u8] = &[];
+#[cfg(rb_kernel_stm32)]
+const FIRMWARE_STM32: &[u8] =
+    include_bytes!("../assets/kernel-stm32.bin");
+#[cfg(not(rb_kernel_stm32))]
+const FIRMWARE_STM32: &[u8] = &[];
+
+/// 固件合法性校验：ESP32 合并镜像以 0xE9 魔数开头；
+/// STM32 向量表首字是初始栈顶，必须落在 SRAM 0x2000_0000
+/// 段。拿错文件/空文件在烧录前就点名，不写进板子。
+pub(crate) fn validate_firmware(kind: KernelKind, bytes: &[u8])
+    -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err(format!("{} 内核固件为空", kind.label()));
+    }
+    match kind {
+        KernelKind::Esp32 => {
+            if bytes[0] != 0xE9 {
+                return Err("ESP32 内核固件不合法：不是合并镜像\
+                    （首字节应为 0xE9），确认 assets/kernel-esp32s3.bin \
+                    是 espflash save-image --merge 产出的文件".into());
+            }
+        }
+        KernelKind::Stm32 => {
+            if bytes.len() > 64 * 1024 {
+                return Err(format!(
+                    "STM32 内核固件 {} 字节，超过 F103 的 64KB Flash",
+                    bytes.len()));
+            }
+            if bytes.len() < 8 {
+                return Err("STM32 内核固件不合法：文件太小".into());
+            }
+            let sp = u32::from_le_bytes(
+                [bytes[0], bytes[1], bytes[2], bytes[3]]);
+            if !(0x2000_0000..0x2001_0000).contains(&sp) {
+                return Err("STM32 内核固件不合法：初始栈顶不在 \
+                    SRAM 段，确认 assets/kernel-stm32.bin 是 \
+                    objcopy -O binary 产出的文件".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 取内核固件：优先构建时嵌入的；没有则找 exe 旁
+/// assets/、exe 同目录、当前目录 assets/、
+/// ~/.robotblocks/kernel/。都没有真报错并说明去哪拿，
+/// 不假装烧录。
+pub(crate) fn load_firmware(kind: KernelKind)
+    -> Result<Vec<u8>, String> {
+    let embedded = kind.embedded();
+    if !embedded.is_empty() {
+        validate_firmware(kind, embedded)?;
+        return Ok(embedded.to_vec());
+    }
+    let name = kind.file_name();
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("assets").join(name));
+            candidates.push(dir.join(name));
+        }
+    }
+    candidates.push(
+        std::path::PathBuf::from("assets").join(name));
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME")) {
+        candidates.push(std::path::PathBuf::from(home)
+            .join(".robotblocks").join("kernel").join(name));
+    }
+    for path in &candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                validate_firmware(kind, &bytes).map_err(|e| {
+                    format!("{e}（文件：{}）", path.display())
+                })?;
+                return Ok(bytes);
+            }
+        }
+    }
+    Err(format!(
+        "未找到 {} 内核固件 {name}：软件构建时未嵌入，\
+         exe 旁也没有。把 GitHub Actions「Kernel」工作流产出的 \
+         {name} 放到 exe 同目录或 assets/ 下再点下载",
+        kind.label()))
+}
+
+enum KernelSend {
+    Done(String),
+    /// 5 秒没收到 RBK OK：板子多半没烧内核，触发自动烧录
+    NoResponse(String),
+    Failed(String),
+}
+
+/// 发一帧字节码等执行结果。send_pct/exec_pct 是进度条位置
+/// （首次发送与烧录后重发在进度条上占不同段）。
+fn kernel_send_once(
+    port: &mut Box<dyn serialport::SerialPort>,
+    payload: &[u8], tx: &Sender<DownloadEvent>,
+    send_pct: u8, exec_pct: u8,
+) -> KernelSend {
     let _ = port.set_baud_rate(115200);
     let _ = port.set_timeout(Duration::from_millis(100));
-    send_progress(tx, 30, "发送字节码到 内核");
-    if let Err(e) = write_all(&mut port, &kernel_frame(payload)) {
-        return (Err(e), Some(port), baud);
+    send_progress(tx, send_pct, "发送字节码到 内核");
+    if let Err(e) = write_all(port, &kernel_frame(payload)) {
+        return KernelSend::Failed(e);
     }
     // 等执行完成：程序可能跑很久，上限 60 秒；
-    // 5 秒没收到 OK 就报错，不干等
+    // 5 秒没收到 OK 就判定无内核，不干等
     let start = Instant::now();
     let deadline = start + Duration::from_secs(60);
     let mut buf = String::new();
@@ -677,40 +805,554 @@ pub(crate) fn kernel_download(
                     let line: String = buf.drain(..=pos).collect();
                     let line = line.trim();
                     if let Some(out) = line.strip_prefix("RBK OUT ") {
-                        send_progress(tx, 80, out.to_string());
+                        send_progress(tx, exec_pct, out.to_string());
                     } else if line == "RBK OK" {
                         got_ok = true;
-                        send_progress(tx, 60, "内核已接收，执行中");
+                        send_progress(tx, exec_pct, "内核已接收，执行中");
                     } else if let Some(e) = line.strip_prefix("RBK ERR") {
-                        return (Err(format!(
-                            "内核执行错误：{}", e.trim())),
-                            Some(port), baud);
+                        return KernelSend::Failed(format!(
+                            "内核执行错误：{}", e.trim()));
                     } else if line == "RBK DONE" {
-                        return (Ok(format!(
+                        return KernelSend::Done(format!(
                             "程序已下载到 内核（字节码 {} 字节，执行完成）",
-                            payload.len())), Some(port), baud);
+                            payload.len()));
                     }
                 }
             }
             Ok(_) => std::thread::sleep(Duration::from_millis(5)),
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => return (Err(format!("串口读取失败：{e}")),
-                              Some(port), baud),
+            Err(e) => return KernelSend::Failed(
+                format!("串口读取失败：{e}")),
         }
     }
     if got_ok {
-        (Ok(format!("程序已下载到 内核（字节码 {} 字节，板上执行中）",
-                    payload.len())), Some(port), baud)
+        KernelSend::Done(format!(
+            "程序已下载到 内核（字节码 {} 字节，板上执行中）",
+            payload.len()))
     } else {
-        (Err(format!("内核无响应：确认板子已烧内核固件、\
-              端口和波特率（115200）正确；收到：{}", buf.trim())),
-         Some(port), baud)
+        KernelSend::NoResponse(buf.trim().to_string())
     }
 }
 
-/// 内置烧录内核固件：占位真报错，不假装烧录。
-/// 固件打包进软件后在此实现 espflash/STM32 串口烧录。
-pub(crate) fn kernel_flash_firmware() -> Result<String, String> {
-    Err("内置烧录尚未打包固件：请先手动烧 kernel/esp32s3 \
-         或 kernel/stm32 固件".into())
+/// 一体化下载：先发字节码；无内核响应就自动用内置固件
+/// 烧录内核（ESP32 ROM SLIP 协议 / STM32 AN3155 串口
+/// bootloader），烧完重发字节码。用户不用装任何烧录软件。
+/// 内核固定 115200，不跟随串口监视波特率。
+pub(crate) fn kernel_download(
+    kind: KernelKind, port_name: &str, baud: u32,
+    payload: &[u8], tx: &Sender<DownloadEvent>,
+    existing: Option<Box<dyn serialport::SerialPort>>,
+) -> (Result<String, String>,
+      Option<Box<dyn serialport::SerialPort>>, u32) {
+    let mut port = match existing {
+        Some(p) => Some(p),
+        None => match open_serial(port_name, 115200) {
+            Ok(p) => Some(p),
+            Err(e) => return (Err(e), None, baud),
+        },
+    };
+    match kernel_send_once(port.as_mut().unwrap(), payload, tx, 30, 60) {
+        KernelSend::Done(msg) => (Ok(msg), port, baud),
+        KernelSend::Failed(e) => (Err(e), port, baud),
+        KernelSend::NoResponse(seen) => {
+            send_progress(tx, 35, format!(
+                "未检测到 {} 内核，自动烧录固件", kind.label()));
+            if let Err(e) = kernel_flash_firmware(
+                kind, port_name, &mut port, tx) {
+                return (Err(format!(
+                    "内核无响应，自动烧录失败：{e}；首次收到：{seen}")),
+                    port, baud);
+            }
+            // 烧完板子重启：等 RBK READY（等不到也继续发帧，
+            // 内核主循环会自己找帧头）
+            if let Some(p) = port.as_mut() {
+                wait_kernel_ready(p, Duration::from_secs(3));
+            }
+            let Some(p) = port.as_mut() else {
+                return (Err("内核固件已烧录，但串口重连失败：\
+                    在串口菜单重新选端口后点下载".into()), None, baud);
+            };
+            match kernel_send_once(p, payload, tx, 80, 90) {
+                KernelSend::Done(msg) => (Ok(format!(
+                    "已自动烧录 {} 内核固件，{msg}", kind.label())),
+                    port, baud),
+                KernelSend::Failed(e) => (Err(format!(
+                    "内核固件已烧录，但字节码下载失败：{e}")),
+                    port, baud),
+                KernelSend::NoResponse(seen2) => (Err(format!(
+                    "内核固件已烧录，但内核仍无响应：确认端口选的是\
+                     这块板、波特率 115200；收到：{seen2}")),
+                    port, baud),
+            }
+        }
+    }
+}
+
+fn wait_kernel_ready(port: &mut Box<dyn serialport::SerialPort>,
+                     wait: Duration) {
+    let deadline = Instant::now() + wait;
+    let mut buf = String::new();
+    let mut chunk = [0u8; 256];
+    let _ = port.set_timeout(Duration::from_millis(100));
+    while Instant::now() < deadline {
+        match port.read(&mut chunk) {
+            Ok(n) if n > 0 => {
+                buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                if buf.contains("RBK READY") { return; }
+            }
+            Ok(_) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// 内置烧录内核固件。port 可能在烧录后被换成重连的新连接
+/// （ESP32 原生 USB 重启后 COM 口消失再出现）。
+pub(crate) fn kernel_flash_firmware(
+    kind: KernelKind, port_name: &str,
+    port: &mut Option<Box<dyn serialport::SerialPort>>,
+    tx: &Sender<DownloadEvent>,
+) -> Result<String, String> {
+    let firmware = load_firmware(kind)?;
+    match kind {
+        KernelKind::Esp32 =>
+            esp_flash(port_name, port, &firmware, tx),
+        KernelKind::Stm32 =>
+            stm32_flash(port_name, port, &firmware, tx),
+    }
+}
+
+/// 烧录后重开串口：原生 USB 板重启时 COM 口会消失几秒，
+/// 每 0.5 秒重试、最多约 15 秒，不阻塞界面（在下载线程里）。
+fn reopen_serial(port_name: &str)
+    -> Result<Box<dyn serialport::SerialPort>, String> {
+    let mut last_err = String::new();
+    for _ in 0..30 {
+        match open_serial(port_name, 115200) {
+            Ok(p) => return Ok(p),
+            Err(e) => {
+                last_err = e;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+    Err(last_err)
+}
+
+// ---------- ESP32 ROM bootloader（SLIP 协议，同 esptool） ----------
+
+const ESP_CMD_FLASH_BEGIN: u8 = 0x02;
+const ESP_CMD_FLASH_DATA: u8 = 0x03;
+const ESP_CMD_FLASH_END: u8 = 0x04;
+const ESP_CMD_SYNC: u8 = 0x08;
+const ESP_CMD_SPI_SET_PARAMS: u8 = 0x0B;
+const ESP_CMD_SPI_ATTACH: u8 = 0x0D;
+const ESP_CMD_CHANGE_BAUDRATE: u8 = 0x0F;
+const ESP_FLASH_BLOCK: usize = 0x400; // ROM 模式块大小
+
+pub(crate) fn slip_encode(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 2);
+    out.push(0xC0);
+    for &b in data {
+        match b {
+            0xC0 => out.extend_from_slice(&[0xDB, 0xDC]),
+            0xDB => out.extend_from_slice(&[0xDB, 0xDD]),
+            _ => out.push(b),
+        }
+    }
+    out.push(0xC0);
+    out
+}
+
+/// FLASH_DATA 校验：数据逐字节 XOR，种子 0xEF
+pub(crate) fn esp_flash_checksum(data: &[u8]) -> u8 {
+    data.iter().fold(0xEFu8, |acc, b| acc ^ b)
+}
+
+fn esp_packet(cmd: u8, data: &[u8], checksum: u32) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(data.len() + 8);
+    pkt.push(0x00); // 方向：请求
+    pkt.push(cmd);
+    pkt.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    pkt.extend_from_slice(&checksum.to_le_bytes());
+    pkt.extend_from_slice(data);
+    slip_encode(&pkt)
+}
+
+/// 读一帧 SLIP 响应（帧外字节如启动日志直接丢弃）。
+/// 返回解码后的包：[0x01, cmd, size u16, value u32, data...]
+fn esp_read_packet(port: &mut Box<dyn serialport::SerialPort>,
+                   timeout: Duration) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + timeout;
+    let mut frame: Vec<u8> = Vec::new();
+    let mut in_frame = false;
+    let mut escaped = false;
+    let mut chunk = [0u8; 512];
+    while Instant::now() < deadline {
+        match port.read(&mut chunk) {
+            Ok(n) if n > 0 => {
+                for &b in &chunk[..n] {
+                    if !in_frame {
+                        if b == 0xC0 {
+                            in_frame = true;
+                            frame.clear();
+                            escaped = false;
+                        }
+                        continue;
+                    }
+                    if escaped {
+                        frame.push(match b {
+                            0xDC => 0xC0,
+                            0xDD => 0xDB,
+                            other => other,
+                        });
+                        escaped = false;
+                    } else if b == 0xDB {
+                        escaped = true;
+                    } else if b == 0xC0 {
+                        if frame.len() >= 8 {
+                            return Ok(frame);
+                        }
+                        frame.clear(); // 空帧/短帧，继续等
+                    } else {
+                        frame.push(b);
+                    }
+                }
+            }
+            Ok(_) => std::thread::sleep(Duration::from_millis(2)),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => return Err(format!("串口读取失败：{e}")),
+        }
+    }
+    Err("timeout".into())
+}
+
+/// 发命令等同 cmd 的响应；响应数据尾部 2 字节是状态，
+/// 状态首字节非 0 即 ROM 报错，带错误码真报错。
+fn esp_command(port: &mut Box<dyn serialport::SerialPort>,
+               cmd: u8, data: &[u8], checksum: u32,
+               timeout: Duration) -> Result<Vec<u8>, String> {
+    write_all(port, &esp_packet(cmd, data, checksum))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return Err(format!("ESP32 ROM 命令 0x{cmd:02X} 无响应"));
+        }
+        let pkt = esp_read_packet(port, remain).map_err(|e| {
+            if e == "timeout" {
+                format!("ESP32 ROM 命令 0x{cmd:02X} 无响应")
+            } else { e }
+        })?;
+        if pkt[0] != 0x01 || pkt[1] != cmd {
+            continue; // 不是这条命令的响应，继续等
+        }
+        let size = u16::from_le_bytes([pkt[2], pkt[3]]) as usize;
+        let body = &pkt[8..(8 + size).min(pkt.len())];
+        if body.len() >= 2 && body[body.len() - 2] != 0 {
+            return Err(format!(
+                "ESP32 ROM 命令 0x{cmd:02X} 失败，错误码 0x{:02X}",
+                body[body.len() - 1]));
+        }
+        return Ok(body.to_vec());
+    }
+}
+
+fn esp_sync(port: &mut Box<dyn serialport::SerialPort>)
+    -> Result<(), String> {
+    let mut data = vec![0x07, 0x07, 0x12, 0x20];
+    data.extend_from_slice(&[0x55; 32]);
+    esp_command(port, ESP_CMD_SYNC, &data, 0,
+                Duration::from_millis(500)).map(|_| ())
+}
+
+/// 经典自动复位电路（DTR->GPIO0、RTS->EN，均经三极管反相）
+fn esp_reset_classic(port: &mut Box<dyn serialport::SerialPort>) {
+    let _ = port.write_data_terminal_ready(false);
+    let _ = port.write_request_to_send(true); // EN 拉低
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = port.write_data_terminal_ready(true); // GPIO0 拉低
+    let _ = port.write_request_to_send(false); // EN 释放
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = port.write_data_terminal_ready(false);
+}
+
+/// 原生 USB Serial/JTAG（ESP32-S3/C3/C6 直连 USB）复位时序
+fn esp_reset_usb_jtag(port: &mut Box<dyn serialport::SerialPort>) {
+    let _ = port.write_data_terminal_ready(false);
+    let _ = port.write_request_to_send(false);
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = port.write_data_terminal_ready(true);
+    let _ = port.write_request_to_send(false);
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = port.write_data_terminal_ready(false);
+    let _ = port.write_request_to_send(true);
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = port.write_data_terminal_ready(false);
+    let _ = port.write_request_to_send(false);
+}
+
+fn esp_enter_download_mode(
+    port_name: &str,
+    port: &mut Option<Box<dyn serialport::SerialPort>>,
+) -> Result<(), String> {
+    // 两种复位时序轮流试，每轮同步 3 次；原生 USB 板进
+    // 下载模式时 COM 口可能消失重现，连接断了就重开再试
+    for round in 0..4 {
+        if port.is_none() {
+            *port = Some(reopen_serial(port_name).map_err(|e| {
+                format!("串口重连失败：{e}")
+            })?);
+        }
+        let p = port.as_mut().unwrap();
+        let _ = p.set_baud_rate(115200);
+        let _ = p.set_timeout(Duration::from_millis(100));
+        if round % 2 == 0 {
+            esp_reset_usb_jtag(p);
+        } else {
+            esp_reset_classic(p);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = p.clear(serialport::ClearBuffer::Input);
+        for _ in 0..3 {
+            match esp_sync(p) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.contains("串口读取失败")
+                    || e.contains("串口写入失败") => {
+                    *port = None; // 连接已断，外层重开
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    Err("ESP32 进不了下载模式：按住 BOOT 键、点按 RST、\
+         松开 BOOT 后再点下载；确认端口选的是这块板".into())
+}
+
+/// ESP32 内置烧录：合并镜像（bootloader+分区表+内核）
+/// 从 0x0 写入，ROM SLIP 协议，进度按真实写入字节。
+fn esp_flash(port_name: &str,
+             port: &mut Option<Box<dyn serialport::SerialPort>>,
+             firmware: &[u8], tx: &Sender<DownloadEvent>)
+    -> Result<String, String> {
+    send_progress(tx, 38, "ESP32 进入下载模式");
+    esp_enter_download_mode(port_name, port)?;
+    let p = port.as_mut().unwrap();
+    // 提速到 921600（USB CDC 波特率只是名义值，桥接芯片
+    // 一般也支持）；失败就留在 115200 继续，不中断烧录
+    let mut baud_data = Vec::new();
+    baud_data.extend_from_slice(&921600u32.to_le_bytes());
+    baud_data.extend_from_slice(&0u32.to_le_bytes());
+    if esp_command(p, ESP_CMD_CHANGE_BAUDRATE, &baud_data, 0,
+                   Duration::from_secs(2)).is_ok() {
+        let _ = p.set_baud_rate(921600);
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = p.clear(serialport::ClearBuffer::Input);
+    }
+    // 挂载 SPI Flash 并设参数（S3 等新芯片 ROM 必需）
+    let _ = esp_command(p, ESP_CMD_SPI_ATTACH, &[0; 8], 0,
+                        Duration::from_secs(2));
+    let total_size = ((firmware.len() as u32)
+        .div_ceil(1024 * 1024) * 1024 * 1024).max(4 * 1024 * 1024);
+    let mut params = Vec::new();
+    for v in [0, total_size, 64 * 1024, 4 * 1024, 256, 0xFFFF] {
+        params.extend_from_slice(&v.to_le_bytes());
+    }
+    let _ = esp_command(p, ESP_CMD_SPI_SET_PARAMS, &params, 0,
+                        Duration::from_secs(2));
+    // FLASH_BEGIN 会擦除目标区，大镜像要等几秒
+    let blocks = firmware.len().div_ceil(ESP_FLASH_BLOCK);
+    let mut begin = Vec::new();
+    for v in [firmware.len() as u32, blocks as u32,
+              ESP_FLASH_BLOCK as u32, 0, 0] {
+        begin.extend_from_slice(&v.to_le_bytes());
+    }
+    send_progress(tx, 40, "擦除并写入 ESP32 内核固件");
+    esp_command(p, ESP_CMD_FLASH_BEGIN, &begin, 0,
+                Duration::from_secs(60))?;
+    for seq in 0..blocks {
+        let start = seq * ESP_FLASH_BLOCK;
+        let end = (start + ESP_FLASH_BLOCK).min(firmware.len());
+        let mut block = firmware[start..end].to_vec();
+        block.resize(ESP_FLASH_BLOCK, 0xFF);
+        let checksum = esp_flash_checksum(&block) as u32;
+        let mut data = Vec::with_capacity(16 + ESP_FLASH_BLOCK);
+        for v in [ESP_FLASH_BLOCK as u32, seq as u32, 0, 0] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.extend_from_slice(&block);
+        esp_command(p, ESP_CMD_FLASH_DATA, &data, checksum,
+                    Duration::from_secs(5)).map_err(|e| {
+            format!("写入第 {}/{} 块失败：{e}", seq + 1, blocks)
+        })?;
+        let pct = 40 + ((seq + 1) * 35 / blocks) as u8;
+        send_progress(tx, pct, format!(
+            "写入 ESP32 内核固件 {}/{} 字节", end, firmware.len()));
+    }
+    // FLASH_END 参数 0 = 烧完重启进内核
+    let _ = esp_command(p, ESP_CMD_FLASH_END,
+                        &0u32.to_le_bytes(), 0,
+                        Duration::from_secs(5));
+    // 重启后原生 USB COM 口消失再出现：关旧连接重开
+    *port = None;
+    std::thread::sleep(Duration::from_millis(500));
+    *port = Some(reopen_serial(port_name).map_err(|e| {
+        format!("固件已烧录，但串口重连失败：{e}，\
+                 在串口菜单重新选端口后点下载")
+    })?);
+    Ok(format!("ESP32 内核固件已烧录（{} 字节）", firmware.len()))
+}
+
+// ---------- STM32 串口 bootloader（AN3155） ----------
+
+const STM32_ACK: u8 = 0x79;
+const STM32_NACK: u8 = 0x1F;
+const STM32_FLASH_ADDR: u32 = 0x0800_0000;
+
+pub(crate) fn stm32_checksum(data: &[u8]) -> u8 {
+    data.iter().fold(0u8, |acc, b| acc ^ b)
+}
+
+fn stm32_read_byte(port: &mut Box<dyn serialport::SerialPort>,
+                   timeout: Duration) -> Result<u8, String> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 1];
+    while Instant::now() < deadline {
+        match port.read(&mut buf) {
+            Ok(1) => return Ok(buf[0]),
+            Ok(_) => std::thread::sleep(Duration::from_millis(2)),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => return Err(format!("串口读取失败：{e}")),
+        }
+    }
+    Err("timeout".into())
+}
+
+fn stm32_wait_ack(port: &mut Box<dyn serialport::SerialPort>,
+                  timeout: Duration, what: &str)
+    -> Result<(), String> {
+    // 跳过杂字节等 ACK/NACK
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return Err(format!("STM32 bootloader {what}无响应"));
+        }
+        match stm32_read_byte(port, remain) {
+            Ok(STM32_ACK) => return Ok(()),
+            Ok(STM32_NACK) => return Err(
+                format!("STM32 bootloader {what}被拒绝（NACK）")),
+            Ok(_) => continue,
+            Err(e) if e == "timeout" => return Err(
+                format!("STM32 bootloader {what}无响应")),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn stm32_command(port: &mut Box<dyn serialport::SerialPort>,
+                 cmd: u8, what: &str) -> Result<(), String> {
+    write_all(port, &[cmd, !cmd])?;
+    stm32_wait_ack(port, Duration::from_secs(2), what)
+}
+
+fn stm32_send_addr(port: &mut Box<dyn serialport::SerialPort>,
+                   addr: u32, what: &str) -> Result<(), String> {
+    let bytes = addr.to_be_bytes();
+    let mut data = bytes.to_vec();
+    data.push(stm32_checksum(&bytes));
+    write_all(port, &data)?;
+    stm32_wait_ack(port, Duration::from_secs(2), what)
+}
+
+/// STM32 内置烧录：AN3155 串口 bootloader（115200 偶校验）。
+/// 进 bootloader 需要 BOOT0 高电平复位：先试 DTR/RTS
+/// （部分板子接了 BOOT0/NRST），不行就真报错让用户手动
+/// 把 BOOT0 接高、按 RST。进度按真实写入字节。
+fn stm32_flash(port_name: &str,
+               port: &mut Option<Box<dyn serialport::SerialPort>>,
+               firmware: &[u8], tx: &Sender<DownloadEvent>)
+    -> Result<String, String> {
+    if port.is_none() {
+        *port = Some(reopen_serial(port_name)?);
+    }
+    let p = port.as_mut().unwrap();
+    let result = stm32_flash_inner(p, firmware, tx);
+    // 无论成败恢复串口参数，后续字节码走 115200 无校验
+    let _ = p.set_parity(serialport::Parity::None);
+    let _ = p.set_baud_rate(115200);
+    let _ = p.write_data_terminal_ready(false);
+    let _ = p.write_request_to_send(false);
+    result
+}
+
+fn stm32_flash_inner(p: &mut Box<dyn serialport::SerialPort>,
+                     firmware: &[u8], tx: &Sender<DownloadEvent>)
+    -> Result<String, String> {
+    send_progress(tx, 38, "STM32 进入串口 bootloader");
+    let _ = p.set_baud_rate(115200);
+    let _ = p.set_parity(serialport::Parity::Even);
+    let _ = p.set_timeout(Duration::from_millis(100));
+    // 试 DTR=BOOT0 高、RTS=NRST 复位（接了线的板子直接进）
+    let _ = p.write_data_terminal_ready(true);
+    let _ = p.write_request_to_send(true);
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = p.write_request_to_send(false);
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = p.clear(serialport::ClearBuffer::Input);
+    let mut synced = false;
+    for _ in 0..3 {
+        write_all(p, &[0x7F])?;
+        if stm32_wait_ack(p, Duration::from_millis(800),
+                          "同步").is_ok() {
+            synced = true;
+            break;
+        }
+    }
+    if !synced {
+        return Err("STM32 进不了串口 bootloader：把 BOOT0 接高电平、\
+            按 RST 后再点下载（烧完 BOOT0 接回低电平）；\
+            确认串口接的是 USART1（PA9/PA10）".into());
+    }
+    // 整片擦除：F103 用 Erase(0x43) 0xFF 全擦；
+    // 新芯片用 Extended Erase(0x44) 0xFFFF 全擦，先试后者
+    send_progress(tx, 40, "擦除 STM32 Flash");
+    let erased = (|| -> Result<(), String> {
+        stm32_command(p, 0x44, "扩展擦除命令")?;
+        write_all(p, &[0xFF, 0xFF, 0x00])?;
+        stm32_wait_ack(p, Duration::from_secs(30), "整片擦除")
+    })().or_else(|_| -> Result<(), String> {
+        stm32_command(p, 0x43, "擦除命令")?;
+        write_all(p, &[0xFF, 0x00])?;
+        stm32_wait_ack(p, Duration::from_secs(30), "整片擦除")
+    });
+    erased?;
+    // Write Memory(0x31)：每块最多 256 字节，4 字节对齐
+    let chunks = firmware.len().div_ceil(256);
+    for i in 0..chunks {
+        let start = i * 256;
+        let end = (start + 256).min(firmware.len());
+        let mut block = firmware[start..end].to_vec();
+        while block.len() % 4 != 0 { block.push(0xFF); }
+        stm32_command(p, 0x31, "写命令")?;
+        stm32_send_addr(p, STM32_FLASH_ADDR + start as u32,
+                        "写地址")?;
+        let mut data = Vec::with_capacity(block.len() + 2);
+        data.push((block.len() - 1) as u8);
+        data.extend_from_slice(&block);
+        let checksum = stm32_checksum(&data);
+        data.push(checksum);
+        write_all(p, &data)?;
+        stm32_wait_ack(p, Duration::from_secs(5), "写入")
+            .map_err(|e| format!(
+                "写入第 {}/{} 块失败：{e}", i + 1, chunks))?;
+        let pct = 40 + ((i + 1) * 35 / chunks) as u8;
+        send_progress(tx, pct, format!(
+            "写入 STM32 内核固件 {}/{} 字节", end, firmware.len()));
+    }
+    // Go(0x21) 跳转到内核运行（BOOT0 还高着也不用再复位）
+    stm32_command(p, 0x21, "跳转命令")?;
+    stm32_send_addr(p, STM32_FLASH_ADDR, "跳转地址")?;
+    Ok(format!("STM32 内核固件已烧录（{} 字节）", firmware.len()))
 }

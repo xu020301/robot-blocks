@@ -1,6 +1,6 @@
 # RobotBlocks
 
-开源图形化机器人编程软件，全 Rust 原生实现，当前版本 v1.05。
+开源图形化机器人编程软件，全 Rust 原生实现，当前版本 v1.06。
 
 RobotBlocks 面向机器人教育与创客场景：不用先学代码语法，拖拽积木拼出程序，
 预览生成的代码，一键下载到开发板运行。它放弃 Scratch 的舞台动画，
@@ -50,7 +50,15 @@ Black Pill/Nucleo、Raspberry Pi Pico、Teensy、micro:bit 等。
 
 在串口菜单点当前板子名打开开发板选择器，选好目标后点「下载」：
 
-- **选开发板（PlatformIO 后端）**：积木生成 Arduino C++ 代码，
+- **ESP32 / STM32 开发板（内核后端）**：积木编译成几 KB
+  字节码经串口发给板端 Rust 内核执行，电脑端零工具链。
+  板子没烧内核时点「下载」自动用软件内置固件烧录
+  （ESP32 ROM 协议 / STM32 串口 bootloader），烧完再下
+  程序，用户不用装任何烧录软件。STM32 首次烧录需 BOOT0
+  接高电平按 RST 进串口 bootloader（DTR/RTS 接了
+  BOOT0/NRST 的板子自动进）。固件由 GitHub Actions
+  「Kernel」工作流云端编译并嵌进 exe。
+- **其他开发板（PlatformIO 后端）**：积木生成 Arduino C++ 代码，
   由 PlatformIO 编译并上传。已装 PlatformIO（含 VS Code 插件的
   `~/.platformio`）直接共用工具链缓存；未装时自动安装
   （需要 Python 3.9+）。ESP32 框架走乐鑫国内源、pip 走清华源，

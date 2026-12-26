@@ -564,6 +564,11 @@ impl App {
         let kernel = self.download_target
             == DownloadTarget::Esp32Kernel
             || kernel_board.is_some();
+        // 内核种类按芯片家族：ESP32/STM32 版型各一份固件，
+        // 无内核响应时自动烧录对应固件再下字节码
+        let kernel_kind = kernel_board
+            .and_then(|b| KernelKind::for_platform(&b.platform))
+            .unwrap_or(KernelKind::Esp32);
         // 不支持 arduino 框架的板子（选择器里灰显，旧
         // settings 残留也可能选到）下载前真报错点名，
         // 不生成代码、不启动线程、不碰串口
@@ -669,7 +674,8 @@ impl App {
                             let payload: Vec<u8> = code.chars()
                                 .map(|c| c as u8).collect();
                             let (result, conn, baud) = kernel_download(
-                                &port, baud, &payload, &tx, existing);
+                                kernel_kind, &port, baud, &payload,
+                                &tx, existing);
                             match result {
                                 Ok(msg) => Ok((msg, conn, baud)),
                                 Err(e) => Err((e, conn, baud)),

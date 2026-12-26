@@ -4188,6 +4188,40 @@
                              [255, 159, 10], "90");
         assert!(kernel_compile(&[bad]).is_err());
     }
+
+    #[test]
+    fn kernel_flash_protocol_helpers() {
+        // 芯片家族 -> 内核种类
+        assert_eq!(KernelKind::for_platform("espressif32"),
+                   Some(KernelKind::Esp32));
+        assert_eq!(KernelKind::for_platform("ststm32"),
+                   Some(KernelKind::Stm32));
+        assert_eq!(KernelKind::for_platform("atmelavr"), None);
+        // SLIP 转义：0xC0->DB DC，0xDB->DB DD，帧头尾 0xC0
+        assert_eq!(slip_encode(&[0x01, 0xC0, 0xDB, 0x02]),
+                   vec![0xC0, 0x01, 0xDB, 0xDC, 0xDB, 0xDD,
+                        0x02, 0xC0]);
+        // ESP32 FLASH_DATA 校验种子 0xEF 逐字节 XOR
+        assert_eq!(esp_flash_checksum(&[]), 0xEF);
+        assert_eq!(esp_flash_checksum(&[0xEF]), 0x00);
+        assert_eq!(esp_flash_checksum(&[1, 2, 3]), 0xEF ^ 1 ^ 2 ^ 3);
+        // STM32 AN3155 校验逐字节 XOR
+        assert_eq!(stm32_checksum(&[0x08, 0x00, 0x00, 0x00]), 0x08);
+        assert_eq!(stm32_checksum(&[0xFF, 0xFF]), 0x00);
+        // 固件合法性：空/拿错文件烧录前点名
+        assert!(validate_firmware(KernelKind::Esp32, &[]).is_err());
+        assert!(validate_firmware(
+            KernelKind::Esp32, &[0x00, 1, 2]).is_err());
+        assert!(validate_firmware(
+            KernelKind::Esp32, &[0xE9, 1, 2]).is_ok());
+        assert!(validate_firmware(
+            KernelKind::Stm32, &[0xE9, 1, 2, 3, 4, 5, 6, 7]).is_err());
+        let mut stm = vec![0u8; 16];
+        stm[..4].copy_from_slice(&0x2000_5000u32.to_le_bytes());
+        assert!(validate_firmware(KernelKind::Stm32, &stm).is_ok());
+        assert!(validate_firmware(
+            KernelKind::Stm32, &vec![0u8; 64 * 1024 + 4]).is_err());
+    }
     #[test]
     fn wait_delay_unit_ms_seconds() {
         // 默认毫秒、旧存档空单位=毫秒；切秒后各后端换算

@@ -4,9 +4,12 @@
 第一次烧进板子后，RobotBlocks 里选「ESP32 内核」下载，
 积木编译成几 KB 字节码经串口发送执行，电脑端零工具链。
 
-## 编译烧录（手动，内置烧录未做）
+## 编译烧录（云端编译 + 软件内置烧录）
 
-需要 espup 安装的 Rust esp 工具链和 espflash：
+正常使用不用手动烧：GitHub Actions「Kernel」工作流
+云端编译合并镜像 kernel-esp32s3.bin 并嵌进 exe，
+RobotBlocks 点「下载」无内核响应时自动烧录。
+本地手动编译需要 espup 工具链和 espflash：
 
 ```sh
 cargo install espup espflash
