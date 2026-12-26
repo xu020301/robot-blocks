@@ -2,7 +2,7 @@
 
 use crate::*;
 
-pub(crate) const VERSION: &str = "1.03";
+pub(crate) const VERSION: &str = "1.04";
 
 /// AI 悬浮助手与模块面板共用启动开关：开启后显示右下角入口，
 /// 对话、查错与代码生成均与「AI 助手配置」使用同一模型和流程。
@@ -2458,16 +2458,12 @@ impl eframe::App for App {
                                 .spawn().is_ok() {
                                 std::process::exit(0);
                             } else if self.update_manual {
-                                self.update_status = Some(UpdateStatus::Failed(
-                                    "更新失败：无法启动新版本，请手动重新打开",
-                                    "Update failed: could not start the new version; reopen it manually"));
+                                self.update_status = Some(UpdateStatus::Failed("更新失败：无法启动新版本，请手动重新打开".into(), "Update failed: could not start the new version; reopen it manually".into()));
                             }
                         } else {
                             let _ = std::fs::remove_file(&tmp);
                             if self.update_manual {
-                                self.update_status = Some(UpdateStatus::Failed(
-                                    "更新失败：无法替换程序文件",
-                                    "Update failed: could not replace the program file"));
+                                self.update_status = Some(UpdateStatus::Failed("更新失败：无法替换程序文件".into(), "Update failed: could not replace the program file".into()));
                             }
                         }
                         self.update_manual = false;
@@ -2498,9 +2494,7 @@ impl eframe::App for App {
                 && self.update_rx.is_some() {
                 self.update_rx = None;
                 if self.update_manual {
-                    self.update_status = Some(UpdateStatus::Failed(
-                        "更新失败：更新任务中断",
-                        "Update failed: update task interrupted"));
+                    self.update_status = Some(UpdateStatus::Failed("更新失败：更新任务中断".into(), "Update failed: update task interrupted".into()));
                 }
                 self.update_manual = false;
             }

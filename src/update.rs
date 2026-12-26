@@ -25,7 +25,7 @@ pub(crate) enum UpdateEvent {
     Progress(u8),
     ReadyToRestart(std::path::PathBuf),
     UpToDate,
-    Failed(&'static str, &'static str),
+    Failed(String, String),
 }
 
 /// 通道断开是否算任务中断：检测/下载线程发完终局事件
@@ -46,7 +46,7 @@ pub(crate) enum UpdateStatus {
     Found(String),
     Downloading(u8),
     Restarting,
-    Failed(&'static str, &'static str),
+    Failed(String, String),
 }
 
 /// 检测接口 HTTP 状态对应的失败文案：限流/无发布/服务器错误
@@ -102,29 +102,23 @@ fn check_latest_version_once() -> (UpdateEvent, bool) {
                             Some((url, size)) => UpdateEvent::Available {
                                 tag, url, size,
                             },
-                            None => UpdateEvent::Failed(
-                                "检测失败：新版本没有可下载的程序",
-                                "Check failed: no downloadable program in the new release"),
+                            None => UpdateEvent::Failed("检测失败：新版本没有可下载的程序".into(), "Check failed: no downloadable program in the new release".into()),
                         }
                     }
                     Some(_) => UpdateEvent::UpToDate,
-                    None => UpdateEvent::Failed(
-                        "检测失败：无法读取版本信息",
-                        "Check failed: could not read version information"),
+                    None => UpdateEvent::Failed("检测失败：无法读取版本信息".into(), "Check failed: could not read version information".into()),
                 };
                 (ev, false)
             }
-            Err(_) => (UpdateEvent::Failed(
-                "检测失败：无法读取版本信息",
-                "Check failed: could not read version information"), true),
+            Err(_) => (UpdateEvent::Failed("检测失败：无法读取版本信息".into(), "Check failed: could not read version information".into()), true),
         },
         Err(ureq::Error::Status(code, _)) => {
             let (zh, en) = update_check_status_failure(code);
-            (UpdateEvent::Failed(zh, en), false)
+            (UpdateEvent::Failed(zh.into(), en.into()), false)
         }
-        Err(_) => (UpdateEvent::Failed(
-            "检测失败：无法连接更新服务器",
-            "Check failed: could not connect to the update server"), true),
+        Err(e) => (UpdateEvent::Failed(
+            format!("检测失败：无法连接更新服务器（{e}）"),
+            format!("Check failed: could not connect to the update server ({e})")), true),
     }
 }
 
@@ -247,7 +241,7 @@ pub(crate) fn download_update(url: &str, size: u64,
             }
             Err((zh, en, retryable)) => {
                 if !retryable || attempt >= 2 {
-                    let _ = tx.send(UpdateEvent::Failed(zh, en));
+                    let _ = tx.send(UpdateEvent::Failed(zh.into(), en.into()));
                     return;
                 }
                 attempt += 1;
@@ -322,12 +316,33 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel::<UpdateEvent>();
         self.update_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(check_latest_version());
+            // 线程 panic 也要发终局事件带真实原因，
+            // 不能只断通道让界面报「更新任务中断」
+            let ev = std::panic::catch_unwind(check_latest_version)
+                .unwrap_or_else(|e| {
+                    let msg = e.downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| e.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "未知错误".into());
+                    UpdateEvent::Failed(
+                        format!("检测失败：{msg}"),
+                        format!("Check failed: {msg}"))
+                });
+            let _ = tx.send(ev);
         });
     }
     pub(crate) fn start_update_download(&mut self, url: String, size: u64) {
         let (tx, rx) = std::sync::mpsc::channel::<UpdateEvent>();
         self.update_rx = Some(rx);
-        std::thread::spawn(move || download_update(&url, size, &tx));
+        std::thread::spawn(move || {
+            let tx2 = tx.clone();
+            if std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(
+                    || download_update(&url, size, &tx2))).is_err() {
+                let _ = tx.send(UpdateEvent::Failed(
+                    "下载更新失败：下载线程异常退出".into(),
+                    "Download failed: download thread exited abnormally".into()));
+            }
+        });
     }
 }
