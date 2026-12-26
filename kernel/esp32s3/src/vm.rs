@@ -1,7 +1,7 @@
 //! 字节码 VM（no_std 固定栈，esp-hal 裸机）：
 //! 操作码同 src/kernel.rs。GPIO 用 Flex 动态引脚，
 //! PWM 用 LEDC，模拟读 ADC1（GPIO1-10），LED 为
-//! WS2812 位带。输出走 USB Serial/JTAG。
+//! WS2812 位带。输出回发帧的串口（UART0 或 USB）。
 
 use esp_hal::analog::adc::{Adc, AdcConfig, Attenuation};
 use esp_hal::delay::Delay;
@@ -11,8 +11,6 @@ use esp_hal::ledc::timer::{self, TimerIFace};
 use esp_hal::ledc::{LSGlobalClkSource, Ledc, LowSpeed};
 use esp_hal::rng::Rng;
 use esp_hal::time::{Instant, Rate};
-use esp_hal::usb::usb_serial_jtag::UsbSerialJtagTx;
-use esp_hal::Blocking;
 
 mod op {
     pub const HALT: u8 = 0; pub const PUSH: u8 = 1;
@@ -70,6 +68,9 @@ impl Vm {
     }
     fn flex(&mut self, pin: u8) -> Result<&mut Flex<'static>, &'static str> {
         if pin > 48 { return Err("引脚越界"); }
+        if matches!(pin, 19 | 20 | 43 | 44) {
+            return Err("引脚为串口保留");
+        }
         if self.pins[pin as usize].is_none() {
             // SAFETY: 同一引脚只建一个 Flex 并缓存
             let any = unsafe { AnyPin::steal(pin) };
@@ -133,6 +134,9 @@ impl Vm {
     }
     fn pwm_write(&mut self, pin: u8, duty: u32) -> Result<(), &'static str> {
         if pin > 48 { return Err("引脚越界"); }
+        if matches!(pin, 19 | 20 | 43 | 44) {
+            return Err("引脚为串口保留");
+        }
         self.pins[pin as usize] = None;
         // SAFETY: 引脚已从 Flex 缓存移除，LEDC 独占
         let any = unsafe { AnyPin::steal(pin) };
@@ -173,7 +177,7 @@ impl Vm {
         Ok(())
     }
     pub fn run(&mut self, payload: &[u8],
-               tx: &mut UsbSerialJtagTx<'static, Blocking>)
+               tx: &mut dyn crate::Out)
         -> Result<(), &'static str> {
         if payload.len() < 2 { return Err("字节码为空"); }
         let slots = u16::from_le_bytes([payload[0], payload[1]]) as usize;
@@ -247,10 +251,10 @@ impl Vm {
                 op::DUP => { let v = stack[sp - 1]; push!(v); }
                 op::OUT => {
                     let v = pop!();
-                    crate::write_all(tx, b"RBK OUT ");
+                    tx.write_all(b"RBK OUT ");
                     write_num(tx, v);
-                    crate::write_all(tx, b"\n");
-                    let _ = tx.flush();
+                    tx.write_all(b"\n");
+                    tx.flush();
                 }
                 op::DELAY_MS => {
                     let ms = pop!().max(0.0) as u64;
@@ -345,12 +349,12 @@ fn libm_pow(a: f64, b: f64) -> f64 {
         r
     } else { a }
 }
-fn write_num(tx: &mut UsbSerialJtagTx<'static, Blocking>, v: f64) {
+fn write_num(tx: &mut dyn crate::Out, v: f64) {
     let mut n = v as i64;
-    if n < 0 { crate::write_all(tx, b"-"); n = -n; }
+    if n < 0 { tx.write_all(b"-"); n = -n; }
     let mut buf = [0u8; 20];
     let mut i = 0;
     if n == 0 { buf[0] = b'0'; i = 1; }
     while n > 0 { buf[i] = b'0' + (n % 10) as u8; n /= 10; i += 1; }
-    while i > 0 { i -= 1; crate::write_all(tx, &buf[i..i + 1]); }
+    while i > 0 { i -= 1; tx.write_all(&buf[i..i + 1]); }
 }

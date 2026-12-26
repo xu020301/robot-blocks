@@ -1,5 +1,8 @@
 //! RobotBlocks ESP32-S3 内核（Rust / esp-hal no_std 裸机，
-//! 不用 esp-idf）：USB Serial/JTAG 收字节码帧并执行。
+//! 不用 esp-idf）：双串口收字节码帧并执行——
+//! UART0（GPIO43=TX / GPIO44=RX，115200，板载 USB 转串口
+//! 的 COM 口）与 USB Serial/JTAG（GPIO19/20，原生 USB 口）
+//! 任一口发帧都行，回行只回发帧的那个口；READY 两个口都发。
 //! 帧：magic "RBK1" + u32 小端长度 + payload +
 //! u16 CRC16-CCITT。回行：RBK READY / RBK OK /
 //! RBK OUT ... / RBK ERR ... / RBK DONE。
@@ -11,12 +14,12 @@ mod vm;
 
 use esp_hal::clock::CpuClock;
 use esp_hal::main;
+use esp_hal::uart::{Config as UartConfig, Uart, UartRx, UartTx};
 use esp_hal::usb::usb_serial_jtag::{
     Config as UsbConfig, UsbSerialJtag, UsbSerialJtagRx, UsbSerialJtagTx,
 };
 use esp_hal::Blocking;
 esp_bootloader_esp_idf::esp_app_desc!();
-
 
 const MAX_PAYLOAD: usize = 16 * 1024;
 
@@ -42,28 +45,111 @@ fn crc16(data: &[u8]) -> u16 {
     crc
 }
 
-pub fn write_all(tx: &mut UsbSerialJtagTx<'static, Blocking>, mut data: &[u8]) {
-    while !data.is_empty() {
-        match tx.write(data) {
-            Ok(n) if n > 0 => data = &data[n..],
-            _ => core::hint::spin_loop(),
+/// VM 输出口：只回发帧的那个串口
+pub trait Out {
+    fn write_all(&mut self, data: &[u8]);
+    fn flush(&mut self);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Chan {
+    Uart,
+    Usb,
+}
+
+/// 双串口链路：UART0（COM 口）+ USB Serial/JTAG（原生 USB 口）
+struct Link {
+    uart_rx: UartRx<'static, Blocking>,
+    uart_tx: UartTx<'static, Blocking>,
+    usb_rx: UsbSerialJtagRx<'static, Blocking>,
+    usb_tx: UsbSerialJtagTx<'static, Blocking>,
+}
+
+impl Link {
+    /// 非阻塞读一字节，无数据返回 None
+    fn try_read(&mut self, chan: Chan) -> Option<u8> {
+        let mut buf = [0u8; 1];
+        match chan {
+            Chan::Uart => {
+                if self.uart_rx.read_ready()
+                    && self.uart_rx.read(&mut buf) == Ok(1)
+                {
+                    Some(buf[0])
+                } else {
+                    None
+                }
+            }
+            Chan::Usb => {
+                if self.usb_rx.read_ready()
+                    && self.usb_rx.read(&mut buf) == Ok(1)
+                {
+                    Some(buf[0])
+                } else {
+                    None
+                }
+            }
         }
+    }
+
+    /// 阻塞读一字节（帧头锁定通道后读帧体用）
+    fn read_byte(&mut self, chan: Chan) -> u8 {
+        loop {
+            if let Some(b) = self.try_read(chan) {
+                return b;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn write_all(&mut self, chan: Chan, mut data: &[u8]) {
+        while !data.is_empty() {
+            let n = match chan {
+                Chan::Uart => self.uart_tx.write(data).unwrap_or(0),
+                Chan::Usb => self.usb_tx.write(data).unwrap_or(0),
+            };
+            if n > 0 {
+                data = &data[n..];
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    fn flush(&mut self, chan: Chan) {
+        match chan {
+            Chan::Uart => {
+                let _ = self.uart_tx.flush();
+            }
+            Chan::Usb => {
+                let _ = self.usb_tx.flush();
+            }
+        }
+    }
+
+    fn reply(&mut self, chan: Chan, line: &str) {
+        self.write_all(chan, line.as_bytes());
+        self.write_all(chan, b"\n");
+        self.flush(chan);
+    }
+
+    fn reply_both(&mut self, line: &str) {
+        self.reply(Chan::Uart, line);
+        self.reply(Chan::Usb, line);
     }
 }
 
-fn reply(tx: &mut UsbSerialJtagTx<'static, Blocking>, line: &str) {
-    write_all(tx, line.as_bytes());
-    write_all(tx, b"\n");
-    let _ = tx.flush();
+/// 把 VM 的 OUT 输出绑到发帧的通道
+struct ChanOut<'a> {
+    link: &'a mut Link,
+    chan: Chan,
 }
 
-fn read_byte(rx: &mut UsbSerialJtagRx<'static, Blocking>) -> u8 {
-    let mut buf = [0u8; 1];
-    loop {
-        match rx.read(&mut buf) {
-            Ok(1) => return buf[0],
-            _ => core::hint::spin_loop(),
-        }
+impl Out for ChanOut<'_> {
+    fn write_all(&mut self, data: &[u8]) {
+        self.link.write_all(self.chan, data);
+    }
+    fn flush(&mut self) {
+        self.link.flush(self.chan);
     }
 }
 
@@ -72,6 +158,16 @@ fn main() -> ! {
     let config = esp_hal::Config::default()
         .with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+    // UART0：GPIO43=TX / GPIO44=RX，115200 8N1（COM 口）
+    let uart = Uart::new(
+        peripherals.UART0,
+        UartConfig::default().with_baudrate(115_200),
+    )
+    .expect("UART0 配置错误")
+    .with_tx(peripherals.GPIO43)
+    .with_rx(peripherals.GPIO44);
+    let (uart_rx, uart_tx) = uart.split();
+    // USB Serial/JTAG：GPIO20=D+ / GPIO19=D-（原生 USB 口）
     let usb = UsbSerialJtag::new(
         peripherals.USB_DEVICE,
         peripherals.GPIO20,
@@ -79,45 +175,66 @@ fn main() -> ! {
         UsbConfig::default(),
     )
     .expect("USB Serial/JTAG 引脚错误");
-    let (mut rx, mut tx) = usb.split();
-    // VM 需要 LEDC/ADC1，USB 已拆走，余下外设整体传入
+    let (usb_rx, usb_tx) = usb.split();
+    let mut link = Link { uart_rx, uart_tx, usb_rx, usb_tx };
+    // VM 需要 LEDC/ADC1，串口已拆走，余下外设整体传入
     let rest = unsafe { esp_hal::peripherals::Peripherals::steal() };
     let mut vm = vm::Vm::new(rest);
-    reply(&mut tx, "RBK READY");
+    link.reply_both("RBK READY");
     let mut payload = [0u8; MAX_PAYLOAD];
+    let mut last_ready = esp_hal::time::Instant::now();
     loop {
-        // 等帧头时每秒重发 READY：烧录后 host 重连较慢，
+        // 双口轮询等帧头，哪个口先凑齐 "RBK1" 就锁定哪个口；
+        // 等待时每秒两口都重发 READY：烧录后 host 重连较慢，
         // 只发一次会被错过，看起来像内核没启动
-        let mut matched = 0usize;
-        let mut last_ready = esp_hal::time::Instant::now();
-        while matched < 4 {
-            if matched == 0 && !rx.read_ready() {
+        let mut matched = [0usize; 2];
+        let chan = loop {
+            let mut got = false;
+            for (i, c) in [Chan::Uart, Chan::Usb].into_iter().enumerate() {
+                if let Some(b) = link.try_read(c) {
+                    got = true;
+                    if b == b"RBK1"[matched[i]] {
+                        matched[i] += 1;
+                        if matched[i] == 4 {
+                            break;
+                        }
+                    } else {
+                        matched[i] = if b == b'R' { 1 } else { 0 };
+                    }
+                }
+            }
+            if matched[0] == 4 {
+                break Chan::Uart;
+            }
+            if matched[1] == 4 {
+                break Chan::Usb;
+            }
+            if !got {
+                // 两口都无数据时才计时重发 READY；
+                // 有数据在收（哪怕是启动日志回显）就不打扰
                 if last_ready.elapsed()
-                    > esp_hal::time::Duration::from_secs(1) {
-                    reply(&mut tx, "RBK READY");
+                    > esp_hal::time::Duration::from_secs(1)
+                {
+                    // 仅在两口都没在凑帧头时重发，避免插进帧中间
+                    if matched == [0, 0] {
+                        link.reply_both("RBK READY");
+                    }
                     last_ready = esp_hal::time::Instant::now();
                 }
                 core::hint::spin_loop();
-                continue;
             }
-            let b = read_byte(&mut rx);
-            if b == b"RBK1"[matched] {
-                matched += 1;
-            } else {
-                matched = if b == b'R' { 1 } else { 0 };
-            }
-        }
+        };
         let mut len_buf = [0u8; 4];
         for i in 0..4 {
-            len_buf[i] = read_byte(&mut rx);
+            len_buf[i] = link.read_byte(chan);
         }
         let len = u32::from_le_bytes(len_buf) as usize;
         if len == 0 || len > MAX_PAYLOAD {
-            reply(&mut tx, "RBK ERR 字节码长度不合法");
+            link.reply(chan, "RBK ERR 字节码长度不合法");
             continue;
         }
         for i in 0..len + 2 {
-            let b = read_byte(&mut rx);
+            let b = link.read_byte(chan);
             if i < len {
                 payload[i] = b;
             } else if i == len {
@@ -128,15 +245,19 @@ fn main() -> ! {
         }
         let crc = u16::from_le_bytes([len_buf[0], len_buf[1]]);
         if crc16(&payload[..len]) != crc {
-            reply(&mut tx, "RBK ERR CRC 校验失败");
+            link.reply(chan, "RBK ERR CRC 校验失败");
             continue;
         }
-        reply(&mut tx, "RBK OK");
-        match vm.run(&payload[..len], &mut tx) {
-            Ok(()) => reply(&mut tx, "RBK DONE"),
+        link.reply(chan, "RBK OK");
+        let result = {
+            let mut out = ChanOut { link: &mut link, chan };
+            vm.run(&payload[..len], &mut out)
+        };
+        match result {
+            Ok(()) => link.reply(chan, "RBK DONE"),
             Err(e) => {
-                write_all(&mut tx, b"RBK ERR ");
-                reply(&mut tx, e);
+                link.write_all(chan, b"RBK ERR ");
+                link.reply(chan, e);
             }
         }
     }

@@ -26,7 +26,10 @@ target 与 MCU。串口监视看到 `RBK READY` 即就绪。
 帧：`RBK1` + u32 小端 payload 长度 + payload +
 u16 CRC16-CCITT。payload = u16 变量槽数 + 字节码。
 回行：`RBK READY / RBK OK / RBK OUT <输出> /
-RBK ERR <错误> / RBK DONE`，115200。
+RBK ERR <错误> / RBK DONE`，115200。双串口：
+UART0（GPIO43/44，板载 USB 转串口的 COM 口）与
+USB Serial/JTAG（GPIO19/20，原生 USB 口）任一口
+发帧都行，回行只回发帧的口，READY 两口都发。
 
 支持：变量/运算/比较/逻辑/如果/循环/延时/输出/
 GPIO 模式读写/模拟读/PWM/WS2812 LED 颜色亮度开关/
