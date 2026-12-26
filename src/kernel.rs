@@ -868,10 +868,11 @@ fn kernel_send_once(
     }
 }
 
-/// 一体化下载：先发字节码；无内核响应就自动用内置固件
-/// 烧录内核（ESP32 ROM SLIP 协议 / STM32 AN3155 串口
-/// bootloader），烧完重发字节码。用户不用装任何烧录软件。
-/// 内核固定 115200，不跟随串口监视波特率。
+/// 一体化下载：先监听内核 READY，见到直接发字节码；
+/// 没见到才自动用内置固件烧录内核（ESP32 ROM SLIP 协议 /
+/// STM32 AN3155 串口 bootloader），烧完等 READY 再发字节码。
+/// 用户不用装任何烧录软件。内核固定 115200，不跟随串口
+/// 监视波特率。
 pub(crate) fn kernel_download(
     kind: KernelKind, port_name: &str, baud: u32,
     payload: &[u8], tx: &Sender<DownloadEvent>,
@@ -885,81 +886,152 @@ pub(crate) fn kernel_download(
             Err(e) => return (Err(e), None, baud),
         },
     };
-    // 开局硬复位进正常启动（同 esptool hard_reset 终态
-    // DTR/RTS 均释放）：极性核对无误，false=释放、GPIO0/EN
-    // 回高。只释放不够——上次烧录/监视残留 DTR 置位时板子
-    // 已进 ROM 下载模式，释放 DTR 没有复位边沿，板子仍静默
-    // 等 SLIP，全程 0 字节；手动按 RST 却能看到 READY。
-    // reset_normal 先释放 DTR（GPIO0 高）再 RTS 脉冲拉 EN，
-    // 释放 EN 时 GPIO0 高，正常启动进内核
-    let mut diag: Vec<String> = vec![format!("端口 {port_name} 控制线：硬复位(DTR释放/RTS拉低200ms/释放)")];
+    // 开局不硬复位：USB Serial/JTAG 板复位会让 COM 口消失
+    // 重枚举（COM 号还可能变），旧连接句柄失效、全程 0 字节，
+    // 这是之前多版「内核已 READY 但下载无响应」的根源。
+    // 只释放 DTR/RTS（GPIO0/EN 回高，不产生复位边沿），
+    // 监听 READY 3 秒：内核等待帧时每秒重发 READY，见到
+    // 就说明内核在跑，直接发帧，不烧录、不复位。
+    let mut diag: Vec<String> = vec![format!(
+        "端口 {port_name} 控制线：只释放DTR/RTS不复位")];
+    let mut active_port = port_name.to_string();
     if let Some(p) = port.as_mut() {
-        reset_normal(p);
+        let _ = p.write_data_terminal_ready(false);
+        let _ = p.write_request_to_send(false);
     }
-    // 先等 READY 再发帧：刚释放控制线可能触发复位，启动期
-    // 发的帧会被丢掉，旧实现直接发帧、5 秒无 OK 就误判无
-    // 内核并重烧。等不到也照常发一次（旧内核可能不发 READY）
+    let ready = match port.as_mut() {
+        Some(p) => wait_kernel_ready_diag(
+            p, Duration::from_secs(3), &mut diag, "首次"),
+        None => false,
+    };
+    if ready {
+        match send_with_recovery(
+            port.as_mut().unwrap(), payload, tx, 30, 60, &mut diag) {
+            KernelSend::Done(msg) => return (Ok(msg), port, baud),
+            KernelSend::Failed(e) => return (Err(e), port, baud),
+            KernelSend::ReadyNoOk(seen) => return (Err(format!(
+                "内核已就绪（{port_name} 收到 READY）但字节码帧未被确认，                 等 READY 重发仍失败；收到：{seen}；诊断：{}",
+                diag.join("；"))), port, baud),
+            // READY 后发帧又无任何响应：连接可能刚失效，
+            // 落到下面烧录流程（进下载模式会重开串口）
+            KernelSend::NoResponse(_) => {}
+        }
+    }
+    // 3 秒没见到 READY：板上没内核（或在 ROM 下载模式
+    // 静默），走自动烧录
+    send_progress(tx, 35, format!(
+        "未检测到 {} 内核，自动烧录固件", kind.label()));
+    if let Err(e) = kernel_flash_firmware(
+        kind, port_name, &mut port, tx) {
+        return (Err(format!(
+            "未收到 READY，自动烧录失败：{e}；诊断：{}",
+            diag.join("；"))), port, baud);
+    }
+    // 烧录后看门狗全复位进内核：原生 USB 口会消失重枚举，
+    // 旧句柄失效、COM 号可能变。先在原连接等 READY，
+    // 等不到就扫描端口重开、逐个听 READY 认领新口，
+    // 全程不再硬复位（复位只会再触发一次重枚举）
+    wait_ready_after_flash(&mut port, port_name,
+                           &mut active_port, &mut diag);
+    let Some(p) = port.as_mut() else {
+        return (Err(format!(
+            "内核固件已烧录，但串口重连失败：扫描端口未找到设备，             在串口菜单重新选端口后点下载；诊断：{}",
+            diag.join("；"))), None, baud);
+    };
+    match send_with_recovery(p, payload, tx, 80, 90, &mut diag) {
+        KernelSend::Done(msg) => (Ok(format!(
+            "已自动烧录 {} 内核固件，{msg}", kind.label())),
+            port, baud),
+        KernelSend::Failed(e) => (Err(format!(
+            "内核固件已烧录，但字节码下载失败：{e}；诊断：{}",
+            diag.join("；"))), port, baud),
+        KernelSend::ReadyNoOk(seen2) => (Err(format!(
+            "内核固件已烧录且已就绪（{active_port} 收到 READY），             但字节码帧未被确认，等 READY 重发仍失败；             收到：{seen2}；诊断：{}", diag.join("；"))),
+            port, baud),
+        KernelSend::NoResponse(seen2) => (Err(format!(
+            "内核固件已烧录，但内核仍无响应：端口 {active_port}、             波特率 115200；收到：{seen2}；诊断：{}",
+            diag.join("；"))), port, baud),
+    }
+}
+
+/// 烧录后等 READY：先用原连接等 5 秒（经典 UART 板口不
+/// 变、看门狗复位后启动日志+READY 都在这条连接上）；
+/// 等不到说明口已失效（原生 USB 重枚举，旧句柄读不到
+/// 字节、COM 号可能已变），扫描端口逐个重开听 READY：
+/// 原端口名优先，其次 USB 口，再次其余口；哪个口收到
+/// READY 就认领哪个（active_port 同步新口名）。重枚举
+/// 需要时间，扫描重试到 15 秒截止。重开只释放 DTR/RTS，
+/// 不复位。始终没等到 READY 时保留最后一个能打开的口，
+/// 让上层照常发帧尝试并带完整诊断报错。
+fn wait_ready_after_flash(
+    port: &mut Option<Box<dyn serialport::SerialPort>>,
+    port_name: &str, active_port: &mut String,
+    diag: &mut Vec<String>,
+) -> bool {
     if let Some(p) = port.as_mut() {
-        wait_kernel_ready_diag(p, Duration::from_millis(2500), &mut diag, "首次");
+        if wait_kernel_ready_diag(
+            p, Duration::from_secs(5), diag, "烧录后原连接") {
+            return true;
+        }
     }
-    match send_with_recovery(port.as_mut().unwrap(), payload, tx, 30, 60, &mut diag) {
-        KernelSend::Done(msg) => (Ok(msg), port, baud),
-        KernelSend::Failed(e) => (Err(e), port, baud),
-        KernelSend::ReadyNoOk(seen) => (Err(format!(
-            "内核已就绪（{port_name} 收到 READY）但字节码帧未被确认，\
-             复位重发仍失败；收到：{seen}；诊断：{}", diag.join("；"))), port, baud),
-        KernelSend::NoResponse(seen) => {
-            send_progress(tx, 35, format!(
-                "未检测到 {} 内核，自动烧录固件", kind.label()));
-            if let Err(e) = kernel_flash_firmware(
-                kind, port_name, &mut port, tx) {
-                return (Err(format!(
-                    "内核无响应，自动烧录失败：{e}；首次收到：{seen}；诊断：{}", diag.join("；"))),
-                    port, baud);
-            }
-            // 烧完板子重启：等 RBK READY（等不到也继续发帧，
-            // 内核主循环会自己找帧头）
-            if let Some(p) = port.as_mut() {
-                if !wait_kernel_ready_diag(p, Duration::from_secs(5), &mut diag, "烧录后第1轮") {
-                    diag.push("烧录后第2轮：复位(DTR释放/RTS拉低200ms/释放)".into());
-                    reset_normal(p);
-                    if !wait_kernel_ready_diag(p, Duration::from_secs(5), &mut diag, "烧录后第2轮") {
-                        // 兜底：关/重开串口再复位。Windows 驱动
-                        // 可能残留控制线状态把板子按在复位，
-                        // 同一连接怎么等都收不到字节
-                        drop(port.take());
-                        if let Ok(p2) = reopen_serial(port_name) {
-                            port = Some(p2);
-                        }
-                        diag.push("烧录后第3轮：关/重开串口后复位".into());
-                        if let Some(p) = port.as_mut() {
-                            reset_normal(p);
-                            wait_kernel_ready_diag(p, Duration::from_secs(5), &mut diag, "烧录后第3轮");
-                        }
-                    }
+    diag.push("烧录后原连接无READY，扫描端口重开".into());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(ports) = serialport::available_ports() {
+            // 原口名优先，然后 USB 口，最后其余口
+            let mut usb: Vec<String> = Vec::new();
+            let mut rest: Vec<String> = Vec::new();
+            for info in &ports {
+                if info.port_name == port_name {
+                    candidates.push(info.port_name.clone());
+                } else if matches!(info.port_type,
+                    serialport::SerialPortType::UsbPort(_)) {
+                    usb.push(info.port_name.clone());
+                } else {
+                    rest.push(info.port_name.clone());
                 }
             }
-            let Some(p) = port.as_mut() else {
-                return (Err("内核固件已烧录，但串口重连失败：\
-                    在串口菜单重新选端口后点下载".into()), None, baud);
-            };
-            match send_with_recovery(p, payload, tx, 80, 90, &mut diag) {
-                KernelSend::Done(msg) => (Ok(format!(
-                    "已自动烧录 {} 内核固件，{msg}", kind.label())),
-                    port, baud),
-                KernelSend::Failed(e) => (Err(format!(
-                    "内核固件已烧录，但字节码下载失败：{e}")),
-                    port, baud),
-                KernelSend::ReadyNoOk(seen2) => (Err(format!(
-                    "内核固件已烧录且已就绪（{port_name} 收到 READY），\
-                     但字节码帧未被确认，复位重发仍失败；收到：{seen2}；诊断：{}", diag.join("；"))),
-                    port, baud),
-                KernelSend::NoResponse(seen2) => (Err(format!(
-                    "内核固件已烧录，但内核仍无响应：端口 {port_name}、\
-                     波特率 115200；收到：{seen2}；诊断：{}", diag.join("；"))),
-                    port, baud),
+            candidates.extend(usb);
+            candidates.extend(rest);
+        }
+        if candidates.is_empty() {
+            diag.push("扫描端口：暂无可用端口".into());
+        }
+        for name in &candidates {
+            if Instant::now() >= deadline { break; }
+            // 先关旧句柄再开新口：同名口不关开不了，
+            // 失效句柄留着也没用
+            drop(port.take());
+            match open_serial(name, 115200) {
+                Ok(mut p) => {
+                    let _ = p.write_data_terminal_ready(false);
+                    let _ = p.write_request_to_send(false);
+                    let wait = Duration::from_secs(3).min(
+                        deadline.saturating_duration_since(
+                            Instant::now()));
+                    if wait_kernel_ready_diag(
+                        &mut p, wait, diag,
+                        &format!("扫描重开 {name}")) {
+                        diag.push(format!(
+                            "扫描认领端口 {name}（原 {port_name}）"));
+                        *active_port = name.clone();
+                        *port = Some(p);
+                        return true;
+                    }
+                    // 没 READY 先留着这个口（可能是内核
+                    // 还没起来），下一轮扫描会重开它
+                    *active_port = name.clone();
+                    *port = Some(p);
+                }
+                Err(e) => diag.push(format!("扫描重开 {name} 失败：{e}")),
             }
         }
+        if Instant::now() >= deadline {
+            diag.push("扫描端口 15 秒未等到READY".into());
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 
@@ -982,8 +1054,10 @@ fn reset_normal(port: &mut Box<dyn serialport::SerialPort>) {
     let _ = port.write_request_to_send(false); // EN 释放，正常启动
 }
 
-/// 发帧；见 READY 但无 OK 时复位、等 READY、重发（最多
-/// 两轮）。无 READY 直接返回 NoResponse 给上层决定烧录。
+/// 发帧；见 READY 但无 OK 时不复位（复位触发 USB 口
+/// 重枚举、句柄失效），等内核帧超时后重发的 READY
+/// 再重发（最多两轮）。无 READY 直接返回 NoResponse
+/// 给上层决定烧录。
 fn send_with_recovery(
     port: &mut Box<dyn serialport::SerialPort>,
     payload: &[u8], tx: &Sender<DownloadEvent>,
@@ -993,9 +1067,8 @@ fn send_with_recovery(
     let mut result = kernel_send_once(port, payload, tx, send_pct, exec_pct, diag);
     for round in 2..=3 {
         if !matches!(result, KernelSend::ReadyNoOk(_)) { break; }
-        diag.push(format!("发帧第{round}轮：复位(DTR释放/RTS拉低200ms/释放)后等READY"));
-        reset_normal(port);
-        wait_kernel_ready_diag(port, Duration::from_secs(10), diag, "恢复");
+        diag.push(format!("发帧第{round}轮：不复位，等READY重发"));
+        wait_kernel_ready_diag(port, Duration::from_secs(5), diag, "恢复");
         result = kernel_send_once(port, payload, tx, send_pct, exec_pct, diag);
     }
     result
@@ -1015,15 +1088,37 @@ fn wait_kernel_ready_diag(port: &mut Box<dyn serialport::SerialPort>,
     // 等 READY 前先切回来，别拿错波特率干等
     let _ = port.set_baud_rate(115200);
     let _ = port.set_timeout(Duration::from_millis(100));
+    let mut dead_reads = 0u32;
     while Instant::now() < deadline {
         match port.read(&mut chunk) {
             Ok(n) if n > 0 => {
+                dead_reads = 0;
                 raw.extend_from_slice(&chunk[..n]);
                 buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                if buf.contains("RBK READY") { return true; }
+                if buf.contains("RBK READY") {
+                    diag.push(format!(
+                        "{stage}等READY 见READY，收到 {} 字节",
+                        raw.len()));
+                    return true;
+                }
             }
             Ok(_) => std::thread::sleep(Duration::from_millis(5)),
-            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut
+                || e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // 非超时读错误连续多次：口已失效（USB 重枚举后
+            // 旧句柄），早退让上层扫描重开，不干等满时长
+            Err(e) => {
+                dead_reads += 1;
+                if dead_reads >= 5 {
+                    diag.push(format!(
+                        "{stage}等READY 口失效早退（{e}），收到 {} 字节：{}",
+                        raw.len(), diag_preview(&raw)));
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
     diag.push(format!("{stage}等READY {}ms 收到 {} 字节：{}", wait.as_millis(), raw.len(), diag_preview(&raw)));
