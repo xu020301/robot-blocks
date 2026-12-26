@@ -38,9 +38,23 @@ jobs:
           which xtensa-esp32s3-elf-gcc
           xtensa-esp32s3-elf-gcc --version
 
+
+      - name: Check linker scripts
+        working-directory: kernel/esp32s3
+        run: |
+          echo "=== Find linkall.x ==="
+          find target -name "linkall.x" -print
+
+          echo "=== Find ESP HAL output ==="
+          find target -path "*esp-hal*/out/*" -type f
+
+          echo "=== ESP HAL version ==="
+          cargo tree -i esp-hal
+
       - name: Build ESP32-S3 kernel
         working-directory: kernel/esp32s3
         run: cargo build --release
+
 
       - name: Install espflash
         uses: taiki-e/install-action@v2
