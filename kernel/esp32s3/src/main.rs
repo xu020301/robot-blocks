@@ -246,10 +246,11 @@ fn main() -> ! {
                 if last_ready.elapsed()
                     > esp_hal::time::Duration::from_secs(1)
                 {
-                    // 仅在两口都没在凑帧头时重发，避免插进帧中间
-                    if matched == [0, 0] {
-                        link.reply_both("RBK READY");
-                    }
+                    // 空闲 1 秒必重发：噪声字节可能让 matched
+                    // 停在半帧头，旧条件会让 READY 永远不再发，
+                    // host 错过首次 READY 后干等到超时
+                    matched = [0, 0];
+                    link.reply_both("RBK READY");
                     last_ready = esp_hal::time::Instant::now();
                 }
                 core::hint::spin_loop();

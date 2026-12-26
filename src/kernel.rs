@@ -906,9 +906,21 @@ pub(crate) fn kernel_download(
             // 烧完板子重启：等 RBK READY（等不到也继续发帧，
             // 内核主循环会自己找帧头）
             if let Some(p) = port.as_mut() {
-                if !wait_kernel_ready(p, Duration::from_secs(10)) {
+                if !wait_kernel_ready(p, Duration::from_secs(5)) {
                     reset_normal(p);
-                    wait_kernel_ready(p, Duration::from_secs(10));
+                    if !wait_kernel_ready(p, Duration::from_secs(5)) {
+                        // 兜底：关/重开串口再复位。Windows 驱动
+                        // 可能残留控制线状态把板子按在复位，
+                        // 同一连接怎么等都收不到字节
+                        drop(port.take());
+                        if let Ok(p2) = reopen_serial(port_name) {
+                            port = Some(p2);
+                        }
+                        if let Some(p) = port.as_mut() {
+                            reset_normal(p);
+                            wait_kernel_ready(p, Duration::from_secs(5));
+                        }
+                    }
                 }
             }
             let Some(p) = port.as_mut() else {
