@@ -128,14 +128,19 @@ impl Link {
 
     fn write_all(&mut self, chan: Chan, mut data: &[u8]) {
         while !data.is_empty() {
-            let n = match chan {
-                Chan::Uart => self.uart_tx.write(data).unwrap_or(0),
-                Chan::Usb => self.usb_tx.write(data).unwrap_or(0),
+            let r = match chan {
+                Chan::Uart => self.uart_tx.write(data).map_err(|_| ()),
+                Chan::Usb => self.usb_tx.write(data).map_err(|_| ()),
             };
-            if n > 0 {
-                data = &data[n..];
-            } else {
-                core::hint::spin_loop();
+            match r {
+                Ok(n) if n > 0 => data = &data[n..],
+                // 写失败/写 0 直接丢弃剩余数据，绝不自旋重试：
+                // 原生 USB 口没接 host 时，第一次 READY 进 FIFO
+                // 后 flush 超时，之后每次 write 立即返回 Timeout
+                // 错误，旧代码 unwrap_or(0) 自旋死等，内核卡死
+                // 在 reply_both 里永不轮询 RX——host 在 COM 口
+                // 能见一次 READY，发帧却永远没 OK
+                _ => break,
             }
         }
     }
