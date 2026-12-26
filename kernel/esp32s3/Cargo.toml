@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 esp-hal = { version = "1.3", features = ["esp32s3", "unstable", "rt"] }
 libm = "0.2"
+esp-bootloader-esp-idf = { version = "0.7", features = ["esp32s3"] }
 
 [profile.release]
 opt-level = 2

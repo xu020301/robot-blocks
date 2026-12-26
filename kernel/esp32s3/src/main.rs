@@ -15,6 +15,7 @@ use esp_hal::usb::usb_serial_jtag::{
     Config as UsbConfig, UsbSerialJtag, UsbSerialJtagRx, UsbSerialJtagTx,
 };
 use esp_hal::Blocking;
+esp_bootloader_esp_idf::esp_app_desc!();
 
 
 const MAX_PAYLOAD: usize = 16 * 1024;
