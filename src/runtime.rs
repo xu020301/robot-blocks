@@ -4230,6 +4230,28 @@ impl Block {
                 // 通用模块语句试运行为模拟执行：引脚/范围/
                 // 文本真校验报错，不装样子输出动作
                 let def = ext_block_def(&self.kind).unwrap();
+                // 显示屏设置/接线真校验：协议/分辨率/地址/
+                // SPI 引脚非法真报错，不模拟蒙混
+                if self.kind == "ext_display_config" {
+                    if let Err(e) = parse_display_config(
+                        &self.left_text, &self.value) {
+                        out.push(format!("错误：{e}"));
+                        return Flow::Normal;
+                    }
+                }
+                if self.kind == "ext_display_wiring"
+                    && self.input.is_none() {
+                    let ok = parse_display_wiring(
+                        &self.value, false).is_ok()
+                        || parse_display_wiring(
+                            &self.value, true).is_ok();
+                    if !ok {
+                        out.push(format!(
+                            "错误：屏幕接线「{}」不合法，I2C 填地址 0x3C/0x3D，SPI 填引脚如 DC9 CS10 RES8",
+                            self.value.trim()));
+                        return Flow::Normal;
+                    }
+                }
                 // 引脚真校验：单槽引脚块嵌表达式时求值校验，
                 // 其余按槽文本校验（旧程序空引脚回退默认值）
                 if ext_default_pin(&self.kind).is_some() {

@@ -2795,6 +2795,26 @@
     }
 
     #[test]
+    fn inline_popup_led_pin_color_cancel_standard() {
+        // 框内左键不关（色板点选/填引脚可连续改）
+        assert_eq!(inline_popup_action(false, false, true, true, false),
+                   (false, false));
+        // 左键点框外确认
+        assert_eq!(inline_popup_action(false, false, true, false, false),
+                   (true, false));
+        // 右键任意位置/Esc 取消不写回（含框内右键）
+        assert_eq!(inline_popup_action(false, true, false, true, false),
+                   (false, true));
+        assert_eq!(inline_popup_action(false, false, false, true, true),
+                   (false, true));
+        // 打开当帧不判定；无点击不动作
+        assert_eq!(inline_popup_action(true, true, true, false, true),
+                   (false, false));
+        assert_eq!(inline_popup_action(false, false, false, false, false),
+                   (false, false));
+    }
+
+    #[test]
     fn window_cancel_outside_matches_context_menu_style() {
         // 窗口取消同属性框：左右键按下松开都在窗外才取消
         let rect = Some(egui::Rect::from_min_size(
@@ -3909,7 +3929,9 @@
             ("buzzer", vec!["ext_buzzer_beep", "ext_buzzer_stop"]),
             ("motor", vec!["ext_motor_run", "ext_motor_reverse",
                            "ext_motor_stop"]),
-            ("display", vec!["ext_display_text",
+            ("display", vec!["ext_display_config",
+                             "ext_display_wiring",
+                             "ext_display_text",
                              "ext_display_number",
                              "ext_display_clear",
                              "ext_display_brightness"]),
@@ -3966,6 +3988,36 @@
         assert_eq!(wifi.left_text, "MyWiFi");
         assert_eq!(wifi.code(0),
                    "wifi.connect(\"MyWiFi\", \"\")\n");
+        // 显示屏设置/接线默认值与代码
+        let dcfg = cat_block("display", "ext_display_config");
+        assert_eq!(dcfg.left_text, "I2C");
+        assert_eq!(dcfg.value, "128×64");
+        assert_eq!(dcfg.code(0),
+                   "display.config(\"I2C\", \"128×64\")\n");
+        let dwire = cat_block("display", "ext_display_wiring");
+        assert_eq!(dwire.value, "0x3C");
+        assert_eq!(dwire.code(0),
+                   "display.wiring(\"0x3C\")\n");
+        assert_eq!(parse_display_config("SPI", "128×32"),
+                   Ok((true, 128, 32)));
+        assert!(parse_display_config("UART", "128×64").is_err());
+        assert!(parse_display_wiring("0x3D", false).is_ok());
+        assert!(parse_display_wiring("0x3E", false).is_err());
+        assert_eq!(parse_display_wiring("DC9 CS10 RES8", true)
+                   .map(|x| (x.1, x.2, x.3)),
+                   Ok(("9".into(), "10".into(), "8".into())));
+        assert!(parse_display_wiring("0x3C", true).is_err());
+        // 试运行：非法协议/接线真报错
+        let mut bad = dcfg.clone();
+        bad.left_text = "UART".into();
+        let (_, out) = run_block(&bad);
+        assert!(out.iter().any(|l| l.contains("协议")),
+                "{out:?}");
+        let mut bad = dwire.clone();
+        bad.value = "随便".into();
+        let (_, out) = run_block(&bad);
+        assert!(out.iter().any(|l| l.contains("接线")),
+                "{out:?}");
         // MicroPython 下载放行通用模块并注入板端驱动
         let canvas = vec![chain_blocks(vec![
             servo.clone(), beep.clone(), motor.clone(),
@@ -4044,6 +4096,41 @@
         assert!(prog.lib_deps.contains(
             &"madhephaestus/ESP32Servo".to_string()),
             "{:?}", prog.lib_deps);
+        // 显示屏 SPI 128×32：Arduino 构造带引脚，缺接线真报错
+        let mut spi_cfg = dcfg.clone();
+        spi_cfg.left_text = "SPI".into();
+        spi_cfg.value = "128×32".into();
+        let mut spi_wire = dwire.clone();
+        spi_wire.value = "DC9 CS10 RES8".into();
+        let canvas = vec![chain_blocks(vec![
+            spi_cfg.clone(), spi_wire,
+            cat_block("display", "ext_display_text")])];
+        let code = arduino_code_for(&canvas,
+            pio_board_by_id("uno").unwrap()).unwrap();
+        assert!(code.contains(
+            "Adafruit_SSD1306 rb_display(128, 32, &SPI, 9, 8, 10)"),
+            "{code}");
+        assert!(code.contains("#include <SPI.h>"), "{code}");
+        let canvas = vec![chain_blocks(vec![
+            spi_cfg.clone(),
+            cat_block("display", "ext_display_text")])];
+        let err = arduino_code_for(&canvas,
+            pio_board_by_id("uno").unwrap()).unwrap_err();
+        assert!(err.contains("DC/CS"), "{err}");
+        // I2C 0x3D 地址进 Arduino begin
+        let mut wire3d = dwire.clone();
+        wire3d.value = "0x3D".into();
+        let canvas = vec![chain_blocks(vec![
+            wire3d, cat_block("display", "ext_display_clear")])];
+        let code = arduino_code_for(&canvas,
+            pio_board_by_id("uno").unwrap()).unwrap();
+        assert!(code.contains("0x3D"), "{code}");
+        // MicroPython SPI 缺接线下载前真报错
+        let canvas = vec![chain_blocks(vec![
+            spi_cfg, cat_block("display", "ext_display_text")])];
+        let err = micropython_download_code_for(
+            &canvas, &enabled).unwrap_err();
+        assert!(err.contains("SPI"), "{err}");
         // 摇杆 Arduino 表达式：模拟读/数字读布尔
         let mut print = Block::new("text_print", "输出",
                                    [255, 159, 10], "");

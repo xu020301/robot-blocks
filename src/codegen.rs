@@ -928,11 +928,11 @@ hw = _RobotBlocksHW()
 "##;
 
 /// 通用 MicroPython 模块驱动：舵机/LED/蜂鸣器/电机/
-/// 显示屏(I2C SSD1306)/摇杆/WiFi，随 main.py 一起下载
+/// 显示屏(SSD1306 I2C/SPI)/摇杆/WiFi，随 main.py 一起下载
 /// 注入，引脚来自积木参数、不绑定某块开发板。只在画布
 /// 真用到通用模块积木时注入。
 pub(crate) const MICROPYTHON_MODULE_DRIVER: &str = r##"# RobotBlocks 通用模块驱动（随 main.py 下载注入）：
-# 舵机/LED/蜂鸣器/电机/显示屏(I2C SSD1306)/摇杆/WiFi。
+# 舵机/LED/蜂鸣器/电机/显示屏(SSD1306 I2C/SPI)/摇杆/WiFi。
 # 引脚来自积木参数，不绑定某块开发板；各模块按需导入
 # 板端库，缺库时真报错。电机单引脚只能 PWM 调速，
 # 方向由驱动板接线决定（反转块同为 PWM 驱动）。
@@ -1064,42 +1064,120 @@ class _RBMotor:
         _rb_pwm_stop(pin)
 
 class _RBDisplay:
-    # I2C SSD1306 128x64，地址自动探测 0x3C/0x3D，
-    # 用板端默认 I2C 引脚，不写死某块板
+    # SSD1306：协议 I2C/SPI、分辨率 128x64/128x32、
+    # I2C 地址 0x3C/0x3D 或 SPI 引脚 DC/CS/RES 由
+    # 屏幕设置/接线积木决定；无设置块默认 I2C 128x64 0x3C
     def __init__(self):
-        self._i2c = None
+        self._spi = False
+        self._w = 128
+        self._h = 64
         self._addr = 0x3C
+        self._pins = None
+        self._bus = None
+        self._dc = None
+        self._cs = None
         self._fb = None
         self._buf = None
+    def config(self, protocol, resolution):
+        proto = str(protocol).strip().upper()
+        if proto not in ('I2C', 'SPI'):
+            raise ValueError('屏幕协议只能选 I2C 或 SPI')
+        res = str(resolution).strip().replace('x', '×').replace('X', '×')
+        if res not in ('128×64', '128×32'):
+            raise ValueError('屏幕分辨率只能选 128×64 或 128×32')
+        self._spi = proto == 'SPI'
+        self._h = 32 if res == '128×32' else 64
+        self._fb = None
+    def wiring(self, text):
+        t = str(text).strip()
+        if not self._spi:
+            addr = {'0x3c': 0x3C, '60': 0x3C,
+                    '0x3d': 0x3D, '61': 0x3D}.get(t.lower())
+            if addr is None:
+                raise ValueError('I2C 屏幕地址只能填 0x3C 或 0x3D')
+            self._addr = addr
+        else:
+            up = t.upper()
+            pins = {}
+            for name in ('DC', 'CS', 'RES', 'RST'):
+                pos = up.find(name)
+                if pos >= 0:
+                    rest = up[pos + len(name):].lstrip('=: ,')
+                    pin = ''
+                    for ch in rest:
+                        if ch.isalnum():
+                            pin += ch
+                        else:
+                            break
+                    if pin:
+                        pins[name] = pin
+            if 'DC' not in pins or 'CS' not in pins:
+                raise ValueError(
+                    'SPI 屏幕接线请填 DC/CS 引脚，如 DC9 CS10 RES8')
+            self._pins = (pins['DC'], pins['CS'],
+                          pins.get('RES', pins.get('RST')))
+        self._fb = None
     def _ensure(self):
         if self._fb is not None:
             return
         import framebuf
-        self._i2c = _machine.I2C(0)
-        found = self._i2c.scan()
-        if 0x3D in found and 0x3C not in found:
-            self._addr = 0x3D
-        for cmd in (0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00,
+        if self._spi:
+            if self._pins is None:
+                raise ValueError(
+                    'SPI 屏幕未设接线，请加屏幕接线积木填 DC/CS 引脚')
+            dc, cs, res = self._pins
+            self._bus = _machine.SPI(
+                0, baudrate=8000000, polarity=0, phase=0)
+            self._dc = _machine.Pin(_rb_pin_id(dc), _machine.Pin.OUT)
+            self._cs = _machine.Pin(_rb_pin_id(cs), _machine.Pin.OUT)
+            self._cs.value(1)
+            if res:
+                rst = _machine.Pin(_rb_pin_id(res), _machine.Pin.OUT)
+                rst.value(1)
+                rst.value(0)
+                rst.value(1)
+        else:
+            self._bus = _machine.I2C(0)
+            if self._addr not in self._bus.scan():
+                raise OSError(
+                    'I2C 屏幕地址 0x%02X 无响应，检查接线/地址'
+                    % self._addr)
+        mux = 0x3F if self._h == 64 else 0x1F
+        com = 0x12 if self._h == 64 else 0x02
+        for cmd in (0xAE, 0xD5, 0x80, 0xA8, mux, 0xD3, 0x00,
                     0x40, 0x8D, 0x14, 0x20, 0x00, 0xA1, 0xC8,
-                    0xDA, 0x12, 0x81, 0xCF, 0xD9, 0xF1, 0xDB,
+                    0xDA, com, 0x81, 0xCF, 0xD9, 0xF1, 0xDB,
                     0x40, 0xA4, 0xA6, 0xAF):
             self._cmd(cmd)
-        self._buf = bytearray(128 * 64 // 8)
+        self._buf = bytearray(self._w * self._h // 8)
         self._fb = framebuf.FrameBuffer(
-            self._buf, 128, 64, framebuf.MONO_VLSB)
+            self._buf, self._w, self._h, framebuf.MONO_VLSB)
         self.clear()
     def _cmd(self, cmd):
-        self._i2c.writeto(self._addr, bytes([0x00, cmd]))
+        if self._spi:
+            self._dc.value(0)
+            self._cs.value(0)
+            self._bus.write(bytes([cmd]))
+            self._cs.value(1)
+        else:
+            self._bus.writeto(self._addr, bytes([0x00, cmd]))
     def _flush(self):
-        self._cmd(0x21); self._cmd(0); self._cmd(127)
-        self._cmd(0x22); self._cmd(0); self._cmd(7)
-        for i in range(0, len(self._buf), 16):
-            self._i2c.writeto(
-                self._addr, b'\x40' + self._buf[i:i + 16])
+        self._cmd(0x21); self._cmd(0); self._cmd(self._w - 1)
+        self._cmd(0x22); self._cmd(0); self._cmd(self._h // 8 - 1)
+        if self._spi:
+            self._dc.value(1)
+            self._cs.value(0)
+            self._bus.write(self._buf)
+            self._cs.value(1)
+        else:
+            for i in range(0, len(self._buf), 16):
+                self._bus.writeto(
+                    self._addr, b'\x40' + self._buf[i:i + 16])
     def show_text(self, text):
         self._ensure()
         self._fb.fill(0)
-        for i, line in enumerate(str(text).split('\n')[:6]):
+        for i, line in enumerate(
+                str(text).split('\n')[:self._h // 10]):
             self._fb.text(line, 0, i * 10, 1)
         self._flush()
     def show_number(self, number):
@@ -1229,6 +1307,35 @@ pub(crate) fn micropython_download_code_for(
         return Err(format!(
             "{} 没有通用真机驱动，不能下载；请改用硬件/通用模块积木",
             custom.join("、")));
+    }
+    // 显示屏设置/接线下载前真校验：协议/分辨率/地址/
+    // SPI 引脚非法或 SPI 缺接线不写进板子
+    {
+        let setup = display_setup_blocks(canvas);
+        let mut spi = false;
+        let mut has_wiring = false;
+        for b in &setup {
+            if b.kind == "ext_display_config" {
+                spi = parse_display_config(
+                    &b.left_text, &b.value)?.0;
+            }
+        }
+        for b in &setup {
+            if b.kind == "ext_display_wiring" {
+                has_wiring = true;
+                if b.input.is_some() {
+                    return Err(
+                        "屏幕接线只能填固定地址/引脚，不能嵌表达式"
+                            .into());
+                }
+                parse_display_wiring(&b.value, spi)?;
+            }
+        }
+        if spi && !has_wiring {
+            return Err(
+                "屏幕设置选了 SPI 但没有接线，请加屏幕接线积木填 DC/CS 引脚，如 DC9 CS10 RES8"
+                    .into());
+        }
     }
     let use_modules = ext_kinds_in_canvas(canvas)
         .iter().filter_map(|k| ext_block_def(k))

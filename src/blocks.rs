@@ -54,6 +54,10 @@ pub(crate) const HW_TRIGGERS: &[&str] =
     &["上升沿", "下降沿", "双边沿", "高电平", "低电平"];
 pub(crate) const HW_BUS0: &[&str] = &["0"];
 pub(crate) const HW_TIMERS: &[&str] = &["0", "1", "2"];
+/// 显示屏协议/分辨率下拉（SSD1306 通用模块）
+pub(crate) const DISPLAY_PROTOCOLS: &[&str] = &["I2C", "SPI"];
+pub(crate) const DISPLAY_RESOLUTIONS: &[&str] =
+    &["128×64", "128×32"];
 
 /// 数学函数中文名 -> 英文显示名（value 仍存中文，逻辑不变）
 pub(crate) fn math_func_en(zh: &str) -> &'static str {
@@ -468,6 +472,78 @@ pub(crate) fn ext_default_pin(kind: &str) -> Option<&'static str> {
     })
 }
 
+/// 显示屏设置解析（试运行/Arduino/MicroPython 校验共用）：
+/// 协议 I2C/SPI、分辨率 128×64/128×32，空值回退
+/// I2C 128×64（旧程序无设置块时的默认），非法真报错。
+pub(crate) fn parse_display_config(protocol: &str, resolution: &str)
+    -> Result<(bool, u32, u32), String> {
+    let spi = match protocol.trim().to_ascii_uppercase().as_str() {
+        "" | "I2C" => false,
+        "SPI" => true,
+        other => return Err(format!(
+            "屏幕协议「{other}」不支持，只能选 I2C 或 SPI")),
+    };
+    let (w, h) = match resolution.trim()
+        .replace('x', "×").replace('X', "×").as_str() {
+        "" | "128×64" => (128, 64),
+        "128×32" => (128, 32),
+        other => return Err(format!(
+            "屏幕分辨率「{other}」不支持，只能选 128×64 或 128×32")),
+    };
+    Ok((spi, w, h))
+}
+
+/// 显示屏接线解析：I2C 填地址 0x3C/0x3D；SPI 填引脚
+/// 「DC9 CS10 RES8」（RES 可省，-1 表示无复位脚）。
+/// 返回 (地址, DC, CS, RES) 引脚为归一文本。
+pub(crate) fn parse_display_wiring(text: &str, spi: bool)
+    -> Result<(u32, String, String, String), String> {
+    let t = text.trim();
+    if !spi {
+        let addr = match t.to_ascii_lowercase().as_str() {
+            "" | "0x3c" | "60" => 0x3C,
+            "0x3d" | "61" => 0x3D,
+            _ => return Err(format!(
+                "I2C 屏幕地址「{t}」不支持，只能填 0x3C 或 0x3D")),
+        };
+        return Ok((addr, String::new(), String::new(),
+                   String::new()));
+    }
+    let up = t.to_ascii_uppercase();
+    let pin_of = |names: &[&str]| -> Option<String> {
+        for name in names {
+            if let Some(pos) = up.find(name) {
+                let rest = up[pos + name.len()..]
+                    .trim_start_matches(['=', ':', ' ', ',']);
+                let pin: String = rest.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                if !pin.is_empty() { return Some(pin); }
+            }
+        }
+        None
+    };
+    let (dc, cs) = (pin_of(&["DC"]), pin_of(&["CS"]));
+    let res = pin_of(&["RES", "RST"]).unwrap_or_else(|| "-1".into());
+    match (dc, cs) {
+        (Some(dc), Some(cs)) => {
+            for pin in [&dc, &cs] {
+                if Block::hw_pin_key(pin).is_none() {
+                    return Err(format!(
+                        "SPI 屏幕引脚「{pin}」不合法，可填数字/D9/GPIO2 等"));
+                }
+            }
+            if res != "-1" && Block::hw_pin_key(&res).is_none() {
+                return Err(format!(
+                    "SPI 屏幕引脚「{res}」不合法，可填数字/D8/GPIO4 等"));
+            }
+            Ok((0x3C, dc, cs, res))
+        }
+        _ => Err(format!(
+            "SPI 屏幕接线「{t}」不完整，请填 DC/CS 引脚，如 DC9 CS10 RES8")),
+    }
+}
+
 /// 内置扩展：通用功能模块（舵机/LED/蜂鸣器/电机/显示屏/
 /// 摇杆/WiFi）。积木自带引脚参数、无板型指向；没有可读
 /// 状态的不设假传感块，传感块试运行模拟值明说。
@@ -515,8 +591,12 @@ pub(crate) fn builtin_extensions() -> Vec<Extension> {
             ]},
         ]},
         Extension { id: "display".into(), name: "显示屏".into(),
-            description: "I2C SSD1306 通用显示屏：文本/数字/清屏/亮度".into(), category: "声光显示".into(), icon: "屏".into(), tags: "显示屏 屏幕 OLED SSD1306 I2C 文本 display".into(),
+            description: "SSD1306 通用显示屏：协议 I2C/SPI、分辨率、地址/引脚可设，文本/数字/清屏/亮度".into(), category: "声光显示".into(), icon: "屏".into(), tags: "显示屏 屏幕 OLED SSD1306 I2C SPI 分辨率 地址 引脚 文本 display".into(),
             available: true, colour: [0, 150, 136], sections: vec![
+            ExtensionSection { title: "屏幕设置".into(), blocks: vec![
+                ExtensionBlock::stmt_text("ext_display_config", "屏幕设置 协议 分辨率", "display.config(\"{pin}\", {param})").with_default("128×64"),
+                ExtensionBlock::stmt_text("ext_display_wiring", "屏幕接线 地址/引脚", "display.wiring({param})").with_default("0x3C"),
+            ]},
             ExtensionSection { title: "屏幕显示".into(), blocks: vec![
                 ExtensionBlock::stmt_text("ext_display_text", "屏幕显示文本", "display.show_text({param})").with_default("Hello"),
                 ExtensionBlock::stmt("ext_display_number", "屏幕显示数字", "display.show_number({param})").with_default("0"),
@@ -807,6 +887,24 @@ pub(crate) fn collect_ext_kinds(block: &Block, out: &mut Vec<String>) {
                   &block.input, &block.input2] {
         if let Some(c) = child { collect_ext_kinds(c, out); }
     }
+}
+
+/// 画布上全部显示屏设置/接线块（下载前校验用）
+pub(crate) fn display_setup_blocks(canvas: &[Block])
+    -> Vec<&Block> {
+    fn walk<'a>(b: &'a Block, out: &mut Vec<&'a Block>) {
+        if matches!(b.kind.as_str(),
+                    "ext_display_config" | "ext_display_wiring") {
+            out.push(b);
+        }
+        for child in [&b.next, &b.body, &b.body2,
+                      &b.input, &b.input2] {
+            if let Some(c) = child { walk(c, out); }
+        }
+    }
+    let mut out = Vec::new();
+    for b in canvas { walk(b, &mut out); }
+    out
 }
 
 pub(crate) fn ext_kinds_in_canvas(canvas: &[Block]) -> Vec<String> {
@@ -2900,6 +2998,8 @@ impl Block {
             | ("hw_spi_write", Left) | ("hw_spi_transfer", Left) => HW_BUS0,
             ("hw_timer_start", Left) | ("hw_timer_read", Left)
             | ("hw_timer_stop", Value) => HW_TIMERS,
+            ("ext_display_config", Left) => DISPLAY_PROTOCOLS,
+            ("ext_display_config", Value) => DISPLAY_RESOLUTIONS,
             _ => return None,
         })
     }
@@ -2995,7 +3095,9 @@ impl Block {
             | ("hw_i2c_scan", Left) | ("hw_spi_init", Left)
             | ("hw_spi_write", Left) | ("hw_spi_transfer", Left)
             | ("hw_timer_start", Left) | ("hw_timer_read", Left)
-            | ("hw_timer_stop", Value))
+            | ("hw_timer_stop", Value)
+            | ("ext_display_config", Left)
+            | ("ext_display_config", Value))
     }
     /// 锁定槽默认值（旧存档/导入时槽里误嵌表达式、文本已被顶掉时恢复）
     fn locked_slot_default(&self, field: EditField) -> &'static str {
@@ -3005,6 +3107,8 @@ impl Block {
             ("hw_digital_write", Value) => "高电平",
             ("hw_serial_init", Value) => "115200",
             ("hw_interrupt_enable", Value) => "上升沿",
+            ("ext_display_config", Left) => "I2C",
+            ("ext_display_config", Value) => "128×64",
             _ => "0", // 总线号 / 定时器编号
         }
     }
@@ -3302,7 +3406,7 @@ impl Block {
             | "ext_servo_angle" | "ext_servo_speed"
             | "ext_buzzer_beep"
             | "ext_motor_run" | "ext_motor_reverse"
-            | "ext_wifi_connect")
+            | "ext_wifi_connect" | "ext_display_config")
     }
     /// 单槽表达式（非/长度/绝对值/取整/调用表达式）
     pub(crate) fn is_unary_expr(&self) -> bool {
@@ -3461,6 +3565,7 @@ impl Block {
             "ext_motor_run" => "电机转动 引脚".into(),
             "ext_motor_reverse" => "电机反转 引脚".into(),
             "ext_wifi_connect" => "连接WiFi 名称".into(),
+            "ext_display_config" => "屏幕设置 协议".into(),
             "hw_pin" => tr("引脚", "pin").into(),
             "hw_pin_mode" => tr("将引脚", "set pin").into(),
             "hw_digital_write" | "hw_pwm_write" | "hw_pwm_frequency"
@@ -3598,6 +3703,7 @@ impl Block {
             "ext_buzzer_beep" => "频率",
             "ext_motor_run" | "ext_motor_reverse" => "速度",
             "ext_wifi_connect" => "密码",
+            "ext_display_config" => "分辨率",
             _ => tr("添加", "add"),
         }
     }
@@ -4008,6 +4114,8 @@ impl Extension {
                     if blk.is_two_slot() || blk.is_unary_expr() {
                         if b.kind == "ext_wifi_connect" {
                             blk.left_text = "MyWiFi".into();
+                        } else if b.kind == "ext_display_config" {
+                            blk.left_text = "I2C".into();
                         } else if let Some(pin) =
                             ext_default_pin(&b.kind) {
                             blk.left_text = pin.into();

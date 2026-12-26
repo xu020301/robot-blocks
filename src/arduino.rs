@@ -34,6 +34,12 @@ pub(crate) fn arduino_program_for(canvas: &[Block],
     // 库/辅助函数/变量，组装时再把头文件与声明补在前面
     let functions = gen.gen_modules(canvas);
     let main_body = gen.gen_main(canvas);
+    if gen.use_display && gen.display_spi
+        && gen.display_dc.is_empty() {
+        gen.errors.push(
+            "「屏幕设置」选了 SPI 但没有 DC/CS 引脚，请加屏幕接线积木填如 DC9 CS10 RES8"
+                .into());
+    }
     if !gen.errors.is_empty() {
         return Err(format!(
             "以下积木不能下载到 {}：{}",
@@ -44,10 +50,10 @@ pub(crate) fn arduino_program_for(canvas: &[Block],
     out += &format!("// RobotBlocks Arduino 程序（{}）\n",
                     board.name);
     out += "#include <Arduino.h>\n";
-    if gen.use_wire || gen.use_display {
+    if gen.use_wire || (gen.use_display && !gen.display_spi) {
         out += "#include <Wire.h>\n";
     }
-    if gen.use_spi {
+    if gen.use_spi || (gen.use_display && gen.display_spi) {
         out += "#include <SPI.h>\n";
     }
     if gen.use_neopixel {
@@ -74,8 +80,18 @@ pub(crate) fn arduino_program_for(canvas: &[Block],
         out += &format!("static Servo rb_servo_{pin};\n");
     }
     if gen.use_display {
-        // I2C SSD1306 128x64，地址 0x3C（通用模块约定）
-        out += "static Adafruit_SSD1306 rb_display(128, 64, &Wire, -1);\n";
+        // SSD1306 协议/分辨率/地址或 SPI 引脚来自
+        // 屏幕设置/接线积木，默认 I2C 128x64 0x3C
+        if gen.display_spi {
+            out += &format!(
+                "static Adafruit_SSD1306 rb_display({}, {}, &SPI, {}, {}, {});\n",
+                gen.display_w, gen.display_h,
+                gen.display_dc, gen.display_res, gen.display_cs);
+        } else {
+            out += &format!(
+                "static Adafruit_SSD1306 rb_display({}, {}, &Wire, -1);\n",
+                gen.display_w, gen.display_h);
+        }
     }
     if !gen.servo_pins.is_empty() || gen.use_display {
         out += "\n";
@@ -119,8 +135,18 @@ pub(crate) fn arduino_program_for(canvas: &[Block],
         out += &format!("  rb_servo_{pin}.attach({pin});\n");
     }
     if gen.use_display {
-        out += "  Wire.begin();\n";
-        out += "  rb_display.begin(SSD1306_SWITCHCAPVCC, 0x3C);\n";
+        if gen.display_spi {
+            out += "  SPI.begin();\n";
+            if gen.use_spi_helpers {
+                out += "  rb_spi_started = true;\n";
+            }
+            out += "  rb_display.begin(SSD1306_SWITCHCAPVCC);\n";
+        } else {
+            out += "  Wire.begin();\n";
+            out += &format!(
+                "  rb_display.begin(SSD1306_SWITCHCAPVCC, 0x{:02X});\n",
+                gen.display_addr);
+        }
         out += "  rb_display.clearDisplay();\n";
         out += "  rb_display.display();\n";
     }
@@ -203,6 +229,15 @@ struct ArduinoGen {
     use_servo: bool,
     servo_pins: Vec<String>,
     use_display: bool,
+    display_spi: bool,
+    display_w: u32,
+    display_h: u32,
+    display_addr: u32,
+    display_dc: String,
+    display_cs: String,
+    display_res: String,
+    display_config_seen: Option<String>,
+    display_wiring_seen: Option<String>,
     use_wifi: bool,
     use_pwm: bool,
     irq_isrs: Vec<(String, String)>,    // (引脚代码, ISR 名)
@@ -239,6 +274,15 @@ impl ArduinoGen {
             use_servo: false,
             servo_pins: Vec::new(),
             use_display: false,
+            display_spi: false,
+            display_w: 128,
+            display_h: 64,
+            display_addr: 0x3C,
+            display_dc: String::new(),
+            display_cs: String::new(),
+            display_res: "-1".into(),
+            display_config_seen: None,
+            display_wiring_seen: None,
             use_wifi: false,
             use_pwm: false,
             irq_isrs: Vec::new(),
@@ -2069,6 +2113,69 @@ impl ArduinoGen {
                 } else {
                     format!("{pad}analogWrite({pin}, 0);\n")
                 }
+            }
+            "ext_display_config" => {
+                self.use_display = true;
+                let key = format!("{}|{}",
+                    block.left_text.trim(), block.value.trim());
+                if let Some(prev) = &self.display_config_seen {
+                    if *prev != key {
+                        self.err(block,
+                            "屏幕设置有多块且不一致，只保留一块");
+                    }
+                    return String::new();
+                }
+                self.display_config_seen = Some(key);
+                match parse_display_config(
+                    &block.left_text, &block.value) {
+                    Ok((spi, w, h)) => {
+                        self.display_spi = spi;
+                        self.display_w = w;
+                        self.display_h = h;
+                    }
+                    Err(e) => self.err(block, e),
+                }
+                String::new()
+            }
+            "ext_display_wiring" => {
+                self.use_display = true;
+                if block.input.is_some() {
+                    self.err(block,
+                        "屏幕接线只能填固定地址/引脚，不能嵌表达式");
+                    return String::new();
+                }
+                let key = block.value.trim().to_string();
+                if let Some(prev) = &self.display_wiring_seen {
+                    if *prev != key {
+                        self.err(block,
+                            "屏幕接线有多块且不一致，只保留一块");
+                    }
+                    return String::new();
+                }
+                self.display_wiring_seen = Some(key);
+                // 接线块可能排在设置块前：先按两种协议
+                // 试解析存下，组装时按最终协议取用；两种
+                // 都不合法真报错。协议已定则严格按协议验
+                let parsed = if self.display_config_seen.is_some() {
+                    parse_display_wiring(
+                        &block.value, self.display_spi)
+                } else {
+                    parse_display_wiring(&block.value, false)
+                        .or_else(|_| parse_display_wiring(
+                            &block.value, true))
+                };
+                match parsed {
+                    Ok((addr, dc, cs, res)) => {
+                        self.display_addr = addr;
+                        if !dc.is_empty() {
+                            self.display_dc = dc;
+                            self.display_cs = cs;
+                            self.display_res = res;
+                        }
+                    }
+                    Err(e) => self.err(block, e),
+                }
+                String::new()
             }
             "ext_display_text" => {
                 self.use_display = true;

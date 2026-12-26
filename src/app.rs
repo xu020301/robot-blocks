@@ -2,7 +2,7 @@
 
 use crate::*;
 
-pub(crate) const VERSION: &str = "1.01";
+pub(crate) const VERSION: &str = "1.02";
 
 /// AI 悬浮助手与模块面板共用启动开关：开启后显示右下角入口，
 /// 对话、查错与代码生成均与「AI 助手配置」使用同一模型和流程。
@@ -453,6 +453,20 @@ pub(crate) fn inline_dropdown_cancel(just_opened: bool,
     pointer_in_popup: bool) -> bool {
     !just_opened && (secondary_clicked
         || (primary_clicked && !pointer_in_popup))
+}
+
+/// 内联选择框确认/取消判定（LED 引脚/颜色、范围滑块统一）：
+/// 框内左键不关可连续改；左键点框外确认；右键任意位置或
+/// Esc 取消不写回；打开当帧不判定。返回 (确认, 取消)。
+pub(crate) fn inline_popup_action(just_opened: bool,
+    secondary_clicked: bool, primary_clicked: bool,
+    pointer_in_popup: bool, esc: bool) -> (bool, bool) {
+    if just_opened { return (false, false); }
+    if esc || secondary_clicked { return (false, true); }
+    if primary_clicked && !pointer_in_popup {
+        return (true, false);
+    }
+    (false, false)
 }
 
 /// 窗口取消判定（与右键属性框同一样式）：左键或右键按下与
@@ -1412,7 +1426,7 @@ pub(crate) fn block_search_alias(kind: &str) -> &'static str {
     if kind.starts_with("ext_led") { return "LED 灯 光 颜色 亮度 灯带 引脚"; }
     if kind.starts_with("ext_buzzer") { return "蜂鸣器 声音 频率 引脚"; }
     if kind.starts_with("ext_motor") { return "电机 马达 转动 反转 PWM 引脚"; }
-    if kind.starts_with("ext_display") { return "显示屏 屏幕 OLED SSD1306 文本"; }
+    if kind.starts_with("ext_display") { return "显示屏 屏幕 OLED SSD1306 I2C SPI 分辨率 地址 引脚 文本"; }
     if kind.starts_with("ext_joy") { return "摇杆 按键 手柄 引脚"; }
     if kind.starts_with("ext_wifi") { return "WiFi 物联网 网络 连接 信号"; }
     if kind.starts_with("ext_servo") { return "舵机 角度 速度 引脚"; }
@@ -1924,6 +1938,10 @@ pub(crate) struct App {
     /// 属性框 LED 色值 HEX 输入缓冲（跨帧持久，目标变化时重置）
     pub(crate) context_color_hex: String,
     pub(crate) context_color_key: Option<(usize, Vec<u8>)>,
+    /// 属性框打开时 LED 引脚/色值原值：右键/Esc 取消时回退，
+    /// 左键点框外确认保留（与内联选择同一取消模式）
+    pub(crate) context_led_orig:
+        Option<((usize, Vec<u8>), String, String)>,
     pub(crate) serial_ports: Vec<String>,
     pub(crate) serial_selected: String,
     pub(crate) serial_baud: u32,
@@ -2155,6 +2173,7 @@ impl Default for App {
                context_custom_pin_key: None,
                context_color_hex: String::new(),
                context_color_key: None,
+               context_led_orig: None,
                serial_ports: vec![], serial_selected: String::new(),
                serial_baud: 115200,
                serial_conn: None,
@@ -5867,13 +5886,21 @@ impl eframe::App for App {
                 let is_color = b.kind == "ext_led_color"
                     && edit.field == EditField::Value
                     && b.input.is_none();
+                // LED 引脚槽（双槽左槽/单槽值）：与颜色同一
+                // 取消模式，不走普通文本失焦即确认
+                let is_led_pin = b.kind.starts_with("ext_led_")
+                    && ((b.is_two_slot()
+                         && edit.field == EditField::Left)
+                        || (b.is_ext_pin_only()
+                            && edit.field == EditField::Value));
                 let inline_area = egui::Area::new(egui::Id::new("inline_edit"))
                 .order(egui::Order::Foreground)
                     .fixed_pos(screen.min)
                     .show(ctx, |ui| {
                         if is_color {
-                            // LED 色值：调色板+RGB+HEX，色板点选
-                            // 立即确认，滑块/HEX 改缓冲点外确认
+                            // LED 色值：调色板+RGB+HEX，框内点选
+                            // 不关可连续改，左键点外确认，
+                            // 右键/Esc 取消不写回
                             egui::Frame::popup(ui.style())
                                 .inner_margin(egui::Margin::same(8.0))
                                 .show(ui, |ui| {
@@ -5883,11 +5910,9 @@ impl eframe::App for App {
                                             parse_led_color(&edit.text));
                                         edit.text = edit.custom.clone();
                                     }
-                                    let (picked, _) =
-                                        color_palette_editor(ui,
-                                            &mut edit.text,
-                                            &mut edit.custom, 250.0);
-                                    if picked { confirm = true; }
+                                    let _ = color_palette_editor(ui,
+                                        &mut edit.text,
+                                        &mut edit.custom, 250.0);
                                 });
                         } else if let Some(options) = dropdown {
                             egui::Frame::popup(ui.style())
@@ -5956,17 +5981,20 @@ impl eframe::App for App {
                                 if ctx.input(|i|
                                     i.key_pressed(egui::Key::Enter)) {
                                     confirm = true;
-                                } else if !esc {
+                                } else if !esc && !is_led_pin {
                                     confirm = true; // 点别处失焦也确认
                                 }
+                                // LED 引脚失焦不确认：左键点外
+                                // 由下方统一判定确认，右键取消
                             }
                         }
                     });
                 // 下拉选择框：右键任意位置或左键点框外空白取消
                 // （与属性框一致），不写回；文本内联编辑保持失焦确认。
-                // 范围滑块框：右键取消，左键点框外确认（同失焦）。
+                // LED 引脚/颜色、范围滑块：框内不关，左键点外
+                // 确认，右键/Esc 取消不写回（统一取消模式）。
                 if (dropdown.is_some() || range.is_some()
-                    || is_color) && !confirm {
+                    || is_color || is_led_pin) && !confirm {
                     let pointer_in_popup = ctx.pointer_latest_pos()
                         .map(|pointer| inline_area.response.rect
                             .contains(pointer))
@@ -5978,14 +6006,14 @@ impl eframe::App for App {
                             pointer_in_popup) {
                             cancel = true;
                         }
-                    } else if !edit.just_opened {
-                        if ctx.input(|i| i.pointer.secondary_clicked()) {
-                            cancel = true;
-                        } else if ctx.input(|i|
-                            i.pointer.primary_clicked())
-                            && !pointer_in_popup {
-                            confirm = true;
-                        }
+                    } else {
+                        let (c, x) = inline_popup_action(
+                            edit.just_opened,
+                            ctx.input(|i| i.pointer.secondary_clicked()),
+                            ctx.input(|i| i.pointer.primary_clicked()),
+                            pointer_in_popup, esc);
+                        confirm = c;
+                        cancel = x;
                     }
                 }
                 edit.just_opened = false;
@@ -6054,6 +6082,20 @@ impl eframe::App for App {
                 };
                 let has_note = self.canvas[head].get_path(&path)
                     .map(|b| b.has_note()).unwrap_or(false);
+                // LED 属性框取消回退：首次打开记引脚/色值原值，
+                // 右键/Esc 关闭回退，左键点外确认保留
+                if let Some(b) = self.canvas[head].get_path(&path) {
+                    if b.kind.starts_with("ext_led_") {
+                        let key = (head, path.clone());
+                        if self.context_led_orig.as_ref()
+                            .map(|(k, _, _)| k) != Some(&key) {
+                            self.context_led_orig = Some((key,
+                                b.left_text.clone(), b.value.clone()));
+                        }
+                    } else {
+                        self.context_led_orig = None;
+                    }
+                }
                 let has_param = self.canvas[head].get_path(&path)
                     .map(|b| (b.has_param() || b.kind == "logic_bool"
                               || b.kind == "hw_pin")
@@ -6344,6 +6386,8 @@ impl eframe::App for App {
                                                 if en { "Bus:" } else { "总线:" },
                                             "hw_timer_start" =>
                                                 if en { "Timer:" } else { "定时器:" },
+                                            "ext_display_config" =>
+                                                if en { "Protocol:" } else { "协议:" },
                                             _ => if en { "Pin:" } else { "引脚:" },
                                         });
                                         if let Some(options) =
@@ -6555,13 +6599,16 @@ impl eframe::App for App {
                     }
                     ctx.data_mut(|d| d.insert_temp(drag_id, blank_drag));
                 }
-                // 关闭判定：改下拉/填参数都在菜单框内，不关闭，可连续改；
-                // 右键点击（任意位置）或左键点菜单外（非属性框）才取消。
+                // 关闭判定：框内点击不关闭，可连续改；左键点
+                // 框外确认关闭；右键/Esc 取消关闭，LED 引脚/
+                // 色值回退打开时原值（同内联选择取消模式）。
+                let mut cancel_close = false;
                 if self.context_menu_just_opened {
                     self.context_menu_just_opened = false;
                 } else {
                     if ctx.input(|i| i.pointer.secondary_clicked()) {
                         close = true;
+                        cancel_close = true;
                     }
                     if ctx.input(|i| i.pointer.primary_clicked()) {
                         if let Some(pointer) = ctx.pointer_latest_pos() {
@@ -6572,6 +6619,27 @@ impl eframe::App for App {
                     }
                     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                         close = true;
+                        cancel_close = true;
+                    }
+                }
+                if close {
+                    if cancel_close {
+                        if let Some((key, left, value)) =
+                            self.context_led_orig.take() {
+                            if key == (head, path.clone()) {
+                                if let Some(b) = self.canvas[head]
+                                    .get_mut_path(&path) {
+                                    b.left_text = left;
+                                    b.value = value.clone();
+                                }
+                                self.context_color_hex =
+                                    format_led_color(
+                                        parse_led_color(&value));
+                                self.context_color_key = None;
+                            }
+                        }
+                    } else {
+                        self.context_led_orig = None;
                     }
                 }
                 match menu_action {

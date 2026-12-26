@@ -690,7 +690,7 @@ impl App {
     fn restore_download_conn(&mut self,
                              conn: Option<DownloadPort>,
                              baud: u32, now: f64, resync: bool) {
-        self.show_serial_monitor = true;
+        // 下载完不自动弹串口监视
         self.serial_monitor_just_opened = true;
         match conn {
             Some(mut conn) => {
@@ -727,7 +727,7 @@ impl App {
     /// 不停在假的「已连接」。
     fn schedule_serial_reopen(&mut self, baud: u32, now: f64,
                               resync: bool) {
-        self.show_serial_monitor = true;
+        // 下载完不自动弹串口监视
         self.serial_monitor_just_opened = true;
         self.download_reopen = Some((baud, resync, 0, now));
         self.poll_serial_reopen(now);
@@ -763,7 +763,7 @@ impl App {
                 self.serial_rx_ansi = 0;
                 self.serial_conn = Some(conn);
                 self.serial_msg = format!("已连接 {port} @ {baud}");
-                self.show_serial_monitor = true;
+                // 下载完不自动弹串口监视
                 self.serial_monitor_just_opened = true;
             }
             Err(_) if attempts < 20 => {
@@ -776,7 +776,7 @@ impl App {
                 self.download_reopen = None;
                 self.serial_msg = format!(
                     "串口未连接（下载后重连 {port} 失败：{e}，在串口菜单里手动连接）");
-                self.show_serial_monitor = true;
+                // 下载完不自动弹串口监视
                 self.serial_monitor_just_opened = true;
             }
         }
@@ -852,7 +852,7 @@ impl App {
                 self.schedule_serial_reopen(self.serial_baud, now, false);
             } else {
                 self.serial_msg = "串口未连接".into();
-                self.show_serial_monitor = true;
+                // 下载完不自动弹串口监视
                 self.serial_monitor_just_opened = true;
             }
         }
