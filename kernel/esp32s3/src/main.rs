@@ -23,8 +23,25 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 const MAX_PAYLOAD: usize = 16 * 1024;
 
+/// UART0 寄存器直写（ROM 已配 115200）：esp_hal::init 之前
+/// 和 panic 时都能出日志，定位卡在哪一步
+fn raw_uart(line: &str) {
+    const FIFO: *mut u32 = 0x6000_0000 as *mut u32;
+    const STATUS: *const u32 = 0x6000_001C as *const u32;
+    for &b in line.as_bytes().iter().chain(b"\n") {
+        unsafe {
+            // STATUS[23:16] = TX FIFO 已用字节数，满 120 等待
+            while (core::ptr::read_volatile(STATUS) >> 16) & 0xFF >= 120 {
+                core::hint::spin_loop();
+            }
+            core::ptr::write_volatile(FIFO, b as u32);
+        }
+    }
+}
+
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
+    raw_uart("RBK PANIC");
     loop {
         core::hint::spin_loop();
     }
@@ -155,9 +172,11 @@ impl Out for ChanOut<'_> {
 
 #[main]
 fn main() -> ! {
+    raw_uart("RBK BOOT");
     let config = esp_hal::Config::default()
         .with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+    raw_uart("RBK INIT");
     // UART0：GPIO43=TX / GPIO44=RX，115200 8N1（COM 口）
     let uart = Uart::new(
         peripherals.UART0,
@@ -167,6 +186,7 @@ fn main() -> ! {
     .with_tx(peripherals.GPIO43)
     .with_rx(peripherals.GPIO44);
     let (uart_rx, uart_tx) = uart.split();
+    raw_uart("RBK UART");
     // USB Serial/JTAG：GPIO20=D+ / GPIO19=D-（原生 USB 口）
     let usb = UsbSerialJtag::new(
         peripherals.USB_DEVICE,
@@ -176,12 +196,15 @@ fn main() -> ! {
     )
     .expect("USB Serial/JTAG 引脚错误");
     let (usb_rx, usb_tx) = usb.split();
+    raw_uart("RBK USB");
     let mut link = Link { uart_rx, uart_tx, usb_rx, usb_tx };
     // VM 需要 LEDC/ADC1，串口已拆走，余下外设整体传入
     let rest = unsafe { esp_hal::peripherals::Peripherals::steal() };
     let mut vm = vm::Vm::new(rest);
+    raw_uart("RBK VM");
     link.reply_both("RBK READY");
-    let mut payload = [0u8; MAX_PAYLOAD];
+    static mut PAYLOAD: [u8; MAX_PAYLOAD] = [0u8; MAX_PAYLOAD];
+    let payload = unsafe { &mut *core::ptr::addr_of_mut!(PAYLOAD) };
     let mut last_ready = esp_hal::time::Instant::now();
     loop {
         // 双口轮询等帧头，哪个口先凑齐 "RBK1" 就锁定哪个口；

@@ -866,13 +866,26 @@ pub(crate) fn kernel_download(
             // 烧完板子重启：等 RBK READY（等不到也继续发帧，
             // 内核主循环会自己找帧头）
             if let Some(p) = port.as_mut() {
-                wait_kernel_ready(p, Duration::from_secs(5));
+                if !wait_kernel_ready(p, Duration::from_secs(10)) {
+                    // 没等到 READY：正常复位一次再等
+                    let _ = p.write_data_terminal_ready(false);
+                    let _ = p.write_request_to_send(true);
+                    std::thread::sleep(Duration::from_millis(100));
+                    let _ = p.write_request_to_send(false);
+                    wait_kernel_ready(p, Duration::from_secs(10));
+                }
             }
             let Some(p) = port.as_mut() else {
                 return (Err("内核固件已烧录，但串口重连失败：\
                     在串口菜单重新选端口后点下载".into()), None, baud);
             };
-            match kernel_send_once(p, payload, tx, 80, 90) {
+            let mut result = kernel_send_once(p, payload, tx, 80, 90);
+            for _ in 0..4 {
+                if !matches!(result, KernelSend::NoResponse(_)) { break; }
+                std::thread::sleep(Duration::from_millis(500));
+                result = kernel_send_once(p, payload, tx, 80, 90);
+            }
+            match result {
                 KernelSend::Done(msg) => (Ok(format!(
                     "已自动烧录 {} 内核固件，{msg}", kind.label())),
                     port, baud),
@@ -889,7 +902,7 @@ pub(crate) fn kernel_download(
 }
 
 fn wait_kernel_ready(port: &mut Box<dyn serialport::SerialPort>,
-                     wait: Duration) {
+                     wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
     let mut buf = String::new();
     let mut chunk = [0u8; 256];
@@ -898,12 +911,13 @@ fn wait_kernel_ready(port: &mut Box<dyn serialport::SerialPort>,
         match port.read(&mut chunk) {
             Ok(n) if n > 0 => {
                 buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                if buf.contains("RBK READY") { return; }
+                if buf.contains("RBK READY") { return true; }
             }
             Ok(_) => std::thread::sleep(Duration::from_millis(5)),
             Err(_) => std::thread::sleep(Duration::from_millis(5)),
         }
     }
+    false
 }
 
 /// 内置烧录内核固件。port 可能在烧录后被换成重连的新连接
