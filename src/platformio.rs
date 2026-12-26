@@ -284,11 +284,16 @@ pub(crate) fn platformio_ini(board: &PioBoardInfo,
     // espressif32 钉 6.5.0（Arduino core 2.0.x）：最新版
     // 工具链包约 900MB 且镜像下载反复中断，旧版包小很多；
     // 生成代码用版本宏兼容 core 2.x/3.x。C6/H2 等新芯片
-    // 在 6.5.0 不支持 arduino 框架（实测报错），走最新版
+    // 需要 Arduino core 3.x（IDF 5.x），官方 espressif32
+    // 全系列停在 core 2.0.x（6.9.0 也是 2.0.17），钉任何
+    // 官方版本都报 doesn't support arduino；改走社区
+    // pioarduino 平台（core 3.x，支持 C6/H2/P4）
     let mcu = board.mcu.to_uppercase();
     let new_chip = mcu.contains("ESP32C6") || mcu.contains("ESP32H2")
         || mcu.contains("ESP32C61") || mcu.contains("ESP32P4");
-    let platform = if board.platform == "espressif32" && !new_chip {
+    let platform = if board.platform == "espressif32" && new_chip {
+        "https://github.com/pioarduino/platform-espressif32/releases/download/stable/platform-espressif32.zip".to_string()
+    } else if board.platform == "espressif32" {
         "espressif32@6.5.0".to_string()
     } else {
         board.platform.clone()
@@ -296,6 +301,11 @@ pub(crate) fn platformio_ini(board: &PioBoardInfo,
     let mut ini = format!(
         "[env:{}]\nplatform = {}\nboard = {}\nframework = arduino\nmonitor_speed = 115200\n",
         board.env_name(), platform, board.id);
+    // ESP32 框架包走乐鑫官方国内镜像 dl.espressif.cn，
+    // 避免 PlatformIO registry 海外下载反复中断
+    if board.platform == "espressif32" && !new_chip {
+        ini += "platform_packages =\n    framework-arduinoespressif32@https://dl.espressif.cn/github_assets/espressif/arduino-esp32/releases/download/2.0.14/esp32-2.0.14.zip\n";
+    }
     // lib_deps 只在真用到库时加（如 LED 颜色的 NeoPixel），
     // 普通下载不拉无关依赖
     if !lib_deps.is_empty() {

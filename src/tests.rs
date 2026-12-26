@@ -3458,12 +3458,23 @@
     fn platformio_ini_boards() {
         assert_eq!(platformio_ini(
                 pio_board_by_id("esp32-s3-devkitc-1").unwrap(), &[]),
-            "[env:esp32-s3-devkitc-1]\nplatform = espressif32@6.5.0\nboard = esp32-s3-devkitc-1\nframework = arduino\nmonitor_speed = 115200\n");
+            "[env:esp32-s3-devkitc-1]\nplatform = espressif32@6.5.0\nboard = esp32-s3-devkitc-1\nframework = arduino\nmonitor_speed = 115200\nplatform_packages =\n    framework-arduinoespressif32@https://dl.espressif.cn/github_assets/espressif/arduino-esp32/releases/download/2.0.14/esp32-2.0.14.zip\n");
         assert_eq!(platformio_ini(pio_board_by_id("uno").unwrap(), &[]),
             "[env:uno]\nplatform = atmelavr\nboard = uno\nframework = arduino\nmonitor_speed = 115200\n");
         // 通用板子同样按目录生成
         assert_eq!(platformio_ini(pio_board_by_id("pico").unwrap(), &[]),
             "[env:pico]\nplatform = raspberrypi\nboard = pico\nframework = arduino\nmonitor_speed = 115200\n");
+        // C6/H2 需 Arduino core 3.x：官方 espressif32 全系列
+        // core 2.0.x 不支持，走 pioarduino 平台，不钉 6.9.0
+        for id in ["esp32-c6-devkitc-1", "esp32-h2-devkitm-1",
+                   "seeed_xiao_esp32c6"] {
+            let ini = platformio_ini(
+                pio_board_by_id(id).unwrap(), &[]);
+            assert!(ini.contains(
+                "platform = https://github.com/pioarduino/platform-espressif32/releases/download/stable/platform-espressif32.zip"),
+                "{id}: {ini}");
+            assert!(!ini.contains("espressif32@"), "{id}: {ini}");
+        }
         // env 名清洗：+ 和 . 换 -（精选表外 id 构造验证）
         let mut odd = pio_board_by_id("uno").unwrap().clone();
         odd.id = "STC89C516RD+".into();
