@@ -34,7 +34,6 @@ jobs:
       image: espressif/idf-rust:esp32s3_latest
     env:
       HOME: /home/esp
-      IDF_PATH: /opt/esp/idf
       ESP_IDF_TOOLS_INSTALL_DIR: fromenv
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
